@@ -11,6 +11,16 @@ import {
   fileVerdictsOf,
   coverageOf,
   ModelError,
+  allPublished,
+  conclusionViewOf,
+  currentFeedback,
+  deltaOf,
+  freezeSnapshot,
+  latestSnapshotOf,
+  resolveEntries,
+  staleOf,
+  validateEntries,
+  validateResolutions,
 } from '../review-model.js';
 
 const changed = new Set(['src/a.js', 'src/b.js']);
@@ -123,4 +133,118 @@ test('coverageOf counts done analyses and lists unanalyzed files', () => {
 test('severity enum is exactly block and suggest', () => {
   assert.deepEqual([...SEVERITIES], ['block', 'suggest']);
   assert.ok(ModelError);
+});
+
+const findings = [
+  { id: 'f-block', file: 'src/a.js', line: 3, severity: 'block', problem: '会崩', fix: '判空' },
+  { id: 'f-suggest', file: 'src/b.js', line: 9, severity: 'suggest', problem: '补测试', fix: '' },
+];
+
+test('resolveEntries defaults to severity order and validates explicit entries', () => {
+  const byDefault = resolveEntries({ summary: '', nextSteps: [], entries: null }, findings, [{ file: 'src/b.js' }, { file: 'src/a.js' }]);
+  assert.deepEqual(byDefault.blockers.map((item) => item.finding.id), ['f-block']);
+  assert.deepEqual(byDefault.suggestions.map((item) => item.finding.id), ['f-suggest']);
+
+  const explicit = resolveEntries({
+    summary: '',
+    nextSteps: [],
+    entries: [
+      { findingId: 'f-suggest', text: '建议先补测试', hidden: true },
+      { findingId: 'f-block' },
+    ],
+  }, findings, []);
+  assert.equal(explicit.all[0].text, '建议先补测试');
+  assert.equal(explicit.all[0].hidden, true);
+  assert.equal(explicit.all[1].text, '会崩');
+
+  assert.throws(() => validateEntries([{ findingId: 'f-missing' }], findings), /findingId/);
+  assert.throws(() => validateEntries([{ findingId: 'f-block' }, { findingId: 'f-block' }], findings), /重复/);
+});
+
+test('conclusionViewOf groups blockers and suggestions and keeps verdict derived', () => {
+  const view = conclusionViewOf({ summary: 's', nextSteps: ['n'], entries: null }, findings, []);
+  assert.equal(view.verdict, 'block');
+  assert.deepEqual(view.summary, 's');
+  assert.deepEqual(view.blockers.map((item) => item.finding.id), ['f-block']);
+  assert.deepEqual(view.suggestions.map((item) => item.finding.id), ['f-suggest']);
+});
+
+test('validateResolutions checks baseline ids, status and current links', () => {
+  const baseline = [{ id: 'f-old', file: 'src/a.js', line: 1, severity: 'block', problem: '旧', fix: '' }];
+  const current = [{ id: 'f-new', file: 'src/a.js', line: 1, severity: 'block', problem: '新', fix: '' }];
+  assert.deepEqual(
+    validateResolutions([{ previousFindingId: 'f-old', status: 'still-open', currentFindingId: 'f-new', evidence: 'src/a.js:1' }], baseline, current),
+    [{ previousFindingId: 'f-old', status: 'still-open', currentFindingId: 'f-new', evidence: 'src/a.js:1' }],
+  );
+  assert.throws(() => validateResolutions([{ previousFindingId: 'f-nope', status: 'fixed' }], baseline, current), /previousFindingId/);
+  assert.throws(() => validateResolutions([{ previousFindingId: 'f-old', status: 'maybe' }], baseline, current), /status/);
+  assert.throws(() => validateResolutions([{ previousFindingId: 'f-old', status: 'still-open', currentFindingId: 'f-nope' }], baseline, current), /currentFindingId/);
+});
+
+test('deltaOf uses resolutions and lists unlinked current findings as new', () => {
+  const baselineFindings = [
+    { id: 'f-1', file: 'src/a.js', line: 1, severity: 'block', problem: '一', fix: '' },
+    { id: 'f-2', file: 'src/a.js', line: 2, severity: 'suggest', problem: '二', fix: '' },
+    { id: 'f-3', file: 'src/a.js', line: 3, severity: 'suggest', problem: '三', fix: '' },
+  ];
+  const currentFindings = [
+    { id: 'f-4', file: 'src/a.js', line: 1, severity: 'block', problem: '一', fix: '' },
+    { id: 'f-5', file: 'src/a.js', line: 9, severity: 'suggest', problem: '新', fix: '' },
+  ];
+  const resolutions = [
+    { previousFindingId: 'f-1', status: 'still-open', currentFindingId: 'f-4', evidence: 'src/a.js:1' },
+    { previousFindingId: 'f-2', status: 'fixed', evidence: 'src/a.js:2' },
+  ];
+  const delta = deltaOf({ baselineRound: 1, baselineFindings, resolutions, currentFindings });
+  assert.deepEqual(delta.resolved.map((item) => item.id), ['f-2']);
+  assert.deepEqual(delta.stillOpen.map((item) => item.id), ['f-1']);
+  assert.deepEqual(delta.undetermined.map((item) => item.id), ['f-3']);
+  assert.deepEqual(delta.newFindings.map((item) => item.id), ['f-5']);
+});
+
+test('staleOf compares the latest snapshot with every canonical timestamp', () => {
+  const snapshot = { createdAt: 100, version: 1 };
+  const base = {
+    rounds: [{ snapshots: [snapshot] }],
+    findingsUpdatedAt: 100,
+    analysesUpdatedAt: 100,
+    reportUpdatedAt: 100,
+    conclusionUpdatedAt: 100,
+  };
+  assert.equal(staleOf(base), false);
+  assert.equal(staleOf({ ...base, findingsUpdatedAt: 101 }), true);
+  assert.equal(staleOf({ ...base, rounds: [{ snapshots: [] }] }), false);
+});
+
+test('freezeSnapshot copies canonical data and derives the verdict', () => {
+  const snapshot = freezeSnapshot({
+    findings,
+    report: { summary: 'r', order: [] },
+    conclusion: { summary: 'c', nextSteps: ['n'], entries: null },
+    coverage: { analyzed: 2, total: 2, unanalyzed: [] },
+    resolutions: [],
+    source: 'model',
+    previousVersion: null,
+    now: 123,
+  });
+  assert.equal(snapshot.version, 1);
+  assert.equal(snapshot.createdAt, 123);
+  assert.equal(snapshot.verdict, 'block');
+  assert.deepEqual(snapshot.findings, findings);
+  assert.equal(snapshot.findings[0] === findings[0], false);
+
+  const record = { rounds: [{ snapshots: [] }, { snapshots: [snapshot] }] };
+  assert.equal(latestSnapshotOf(record), snapshot);
+});
+
+test('allPublished and currentFeedback read from rounds', () => {
+  const record = {
+    rounds: [
+      { published: [{ id: 1 }], feedback: { comments: [] } },
+      { published: [{ id: 2 }], feedback: null },
+    ],
+  };
+  assert.deepEqual(allPublished(record).map((item) => item.id), [1, 2]);
+  assert.equal(currentFeedback(record), null);
+  assert.equal(currentFeedback({ rounds: [{ published: [], feedback: { comments: [{ id: 1 }] } }] }).comments[0].id, 1);
 });

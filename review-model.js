@@ -174,3 +174,190 @@ export function coverageOf(analyses, files) {
   }
   return { analyzed, total: list.length, unanalyzed };
 }
+
+/** Sort findings for the default entry list: severity, reading order, line, id. */
+function defaultEntryOrder(findings, order) {
+  const rank = new Map((Array.isArray(order) ? order : []).map((item, index) => [item.file, index]));
+  const weight = (severity) => (severity === 'block' ? 0 : 1);
+  return [...(Array.isArray(findings) ? findings : [])]
+    .sort((a, b) => weight(a.severity) - weight(b.severity)
+      || (rank.get(a.file) ?? Number.MAX_SAFE_INTEGER) - (rank.get(b.file) ?? Number.MAX_SAFE_INTEGER)
+      || a.line - b.line
+      || a.id.localeCompare(b.id));
+}
+
+/** Validate explicit entries: existing finding id, no duplicate id. */
+export function validateEntries(entries, findings) {
+  const ids = new Set((Array.isArray(findings) ? findings : []).map((item) => item.id));
+  const seen = new Set();
+  const output = [];
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    if (entry === null || typeof entry !== 'object') throw new ModelError('entries 每条必须是对象');
+    if (typeof entry.findingId !== 'string' || !ids.has(entry.findingId)) {
+      throw new ModelError(`entries 引用了不存在的 findingId：${String(entry.findingId)}`);
+    }
+    if (seen.has(entry.findingId)) throw new ModelError(`entries 重复引用 findingId：${entry.findingId}`);
+    seen.add(entry.findingId);
+    if (entry.text !== undefined && (typeof entry.text !== 'string' || entry.text.length > MAX_TEXT_CHARS)) {
+      throw new ModelError(`entries.text 必须是字符串且不超过 ${MAX_TEXT_CHARS} 字`);
+    }
+    if (entry.hidden !== undefined && typeof entry.hidden !== 'boolean') {
+      throw new ModelError('entries.hidden 必须是布尔值');
+    }
+    output.push({
+      findingId: entry.findingId,
+      ...(typeof entry.text === 'string' ? { text: entry.text } : {}),
+      ...(entry.hidden === true ? { hidden: true } : {}),
+    });
+  }
+  return output;
+}
+
+/**
+ * Resolve the conclusion's entry list against the current findings.
+ * `entries === null` means the default full list; an array is explicit order/overrides.
+ */
+export function resolveEntries(conclusion, findings, order = []) {
+  const list = Array.isArray(findings) ? findings : [];
+  const byId = new Map(list.map((item) => [item.id, item]));
+  let entries;
+  if (conclusion?.entries === null || conclusion?.entries === undefined) {
+    entries = defaultEntryOrder(list, order).map((item) => ({ findingId: item.id }));
+  } else {
+    entries = validateEntries(conclusion.entries, list);
+  }
+  const resolved = entries.map((entry) => {
+    const finding = byId.get(entry.findingId);
+    return {
+      finding,
+      findingId: entry.findingId,
+      text: typeof entry.text === 'string' ? entry.text : finding.problem,
+      hidden: entry.hidden === true,
+    };
+  });
+  return {
+    all: resolved,
+    blockers: resolved.filter((item) => item.finding.severity === 'block'),
+    suggestions: resolved.filter((item) => item.finding.severity === 'suggest'),
+  };
+}
+
+/** The conclusion page and the published comment render from this resolved view. */
+export function conclusionViewOf(conclusion, findings, order = []) {
+  const resolved = resolveEntries(conclusion, findings, order);
+  return {
+    verdict: verdictOf(findings),
+    summary: typeof conclusion?.summary === 'string' ? conclusion.summary : '',
+    nextSteps: Array.isArray(conclusion?.nextSteps) ? conclusion.nextSteps : [],
+    all: resolved.all,
+    blockers: resolved.blockers,
+    suggestions: resolved.suggestions,
+  };
+}
+
+/** Validate the current round's per-previous-finding judgements. */
+export function validateResolutions(resolutions, baselineFindings, currentFindings) {
+  const baseline = new Set((Array.isArray(baselineFindings) ? baselineFindings : []).map((item) => item.id));
+  const current = new Set((Array.isArray(currentFindings) ? currentFindings : []).map((item) => item.id));
+  const seen = new Set();
+  const output = [];
+  for (const item of Array.isArray(resolutions) ? resolutions : []) {
+    if (item === null || typeof item !== 'object') throw new ModelError('resolutions 每条必须是对象');
+    if (!baseline.has(item.previousFindingId)) {
+      throw new ModelError(`previousFindingId 不在上一轮 baseline：${String(item.previousFindingId)}`);
+    }
+    if (seen.has(item.previousFindingId)) throw new ModelError(`resolutions 重复 previousFindingId：${item.previousFindingId}`);
+    seen.add(item.previousFindingId);
+    if (!RESOLUTION_STATUSES.includes(item.status)) {
+      throw new ModelError(`resolution status 必须是 fixed / still-open / undetermined：${String(item.status)}`);
+    }
+    if (item.currentFindingId !== undefined && !current.has(item.currentFindingId)) {
+      throw new ModelError(`currentFindingId 不存在：${String(item.currentFindingId)}`);
+    }
+    const evidence = typeof item.evidence === 'string' ? item.evidence.trim() : '';
+    if (evidence.length > MAX_EVIDENCE_CHARS) throw new ModelError(`evidence 超过 ${MAX_EVIDENCE_CHARS} 字`);
+    output.push({
+      previousFindingId: item.previousFindingId,
+      status: item.status,
+      ...(typeof item.currentFindingId === 'string' ? { currentFindingId: item.currentFindingId } : {}),
+      ...(evidence === '' ? {} : { evidence }),
+    });
+  }
+  return output;
+}
+
+/** Previous baseline + resolutions -> resolved / stillOpen / undetermined / new. */
+export function deltaOf({ baselineRound, baselineFindings, resolutions, currentFindings }) {
+  const baseline = Array.isArray(baselineFindings) ? baselineFindings : [];
+  if (baseline.length === 0) return null;
+  const byPrevious = new Map((Array.isArray(resolutions) ? resolutions : []).map((item) => [item.previousFindingId, item]));
+  const resolved = [];
+  const stillOpen = [];
+  const undetermined = [];
+  for (const finding of baseline) {
+    const resolution = byPrevious.get(finding.id);
+    if (resolution === undefined || resolution.status === 'undetermined') {
+      undetermined.push(finding);
+      continue;
+    }
+    if (resolution.status === 'fixed') {
+      resolved.push(finding);
+      continue;
+    }
+    stillOpen.push({ ...finding, currentFindingId: resolution.currentFindingId ?? null });
+  }
+  const linked = new Set(
+    (Array.isArray(resolutions) ? resolutions : [])
+      .map((item) => item.currentFindingId)
+      .filter((id) => typeof id === 'string'),
+  );
+  const newFindings = (Array.isArray(currentFindings) ? currentFindings : [])
+    .filter((item) => !linked.has(item.id));
+  return { baselineRound, resolved, stillOpen, undetermined, newFindings };
+}
+
+/** The newest snapshot of the current round, or null. */
+export function latestSnapshotOf(record) {
+  const round = record?.rounds?.[record.rounds.length - 1];
+  return round?.snapshots?.[round.snapshots.length - 1] ?? null;
+}
+
+/** True when any canonical object changed after the latest snapshot. */
+export function staleOf(record) {
+  const snapshot = latestSnapshotOf(record);
+  if (snapshot === null) return false;
+  const latest = Math.max(
+    record.findingsUpdatedAt ?? 0,
+    record.analysesUpdatedAt ?? 0,
+    record.reportUpdatedAt ?? 0,
+    record.conclusionUpdatedAt ?? 0,
+  );
+  return latest > snapshot.createdAt;
+}
+
+/** Freeze one immutable conclusion version. `now` is injectable for tests. */
+export function freezeSnapshot({ findings, report, conclusion, coverage, resolutions, source, previousVersion, now = Date.now() }) {
+  return {
+    version: (previousVersion?.version ?? 0) + 1,
+    createdAt: now,
+    source: source === 'human' ? 'human' : 'model',
+    findings: JSON.parse(JSON.stringify(Array.isArray(findings) ? findings : [])),
+    report: JSON.parse(JSON.stringify(report ?? { summary: '', order: [] })),
+    conclusion: JSON.parse(JSON.stringify(conclusion ?? { summary: '', nextSteps: [], entries: null })),
+    verdict: verdictOf(findings),
+    coverage: JSON.parse(JSON.stringify(coverage ?? { analyzed: 0, total: 0, unanalyzed: [] })),
+    resolutions: JSON.parse(JSON.stringify(Array.isArray(resolutions) ? resolutions : [])),
+  };
+}
+
+/** Every published comment across every round, in round order. */
+export function allPublished(record) {
+  return (Array.isArray(record?.rounds) ? record.rounds : [])
+    .flatMap((round) => (Array.isArray(round?.published) ? round.published : []));
+}
+
+/** The current round's author feedback (raw comments), or null. */
+export function currentFeedback(record) {
+  const round = record?.rounds?.[record.rounds.length - 1];
+  return round?.feedback ?? null;
+}
