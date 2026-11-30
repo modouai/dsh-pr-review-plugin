@@ -159,14 +159,34 @@ test('resolveEntries defaults to severity order and validates explicit entries',
 
   assert.throws(() => validateEntries([{ findingId: 'f-missing' }], findings), /findingId/);
   assert.throws(() => validateEntries([{ findingId: 'f-block' }, { findingId: 'f-block' }], findings), /重复/);
+  assert.throws(() => validateEntries('not-an-array', findings), /entries/);
+  assert.deepEqual(validateEntries(null, findings), []);
+  assert.throws(() => validateEntries([{ findingId: 'f-block', text: 42 }], findings), /text/);
+  assert.throws(() => validateEntries([{ findingId: 'f-block', text: 'x'.repeat(501) }], findings), /text/);
+  assert.throws(() => validateEntries([{ findingId: 'f-block', hidden: 'yes' }], findings), /hidden/);
 });
 
 test('conclusionViewOf groups blockers and suggestions and keeps verdict derived', () => {
   const view = conclusionViewOf({ summary: 's', nextSteps: ['n'], entries: null }, findings, []);
   assert.equal(view.verdict, 'block');
   assert.deepEqual(view.summary, 's');
+  assert.deepEqual(view.nextSteps, ['n']);
+  assert.deepEqual(view.all.map((item) => item.finding.id), ['f-block', 'f-suggest']);
   assert.deepEqual(view.blockers.map((item) => item.finding.id), ['f-block']);
   assert.deepEqual(view.suggestions.map((item) => item.finding.id), ['f-suggest']);
+
+  const explicit = conclusionViewOf({
+    summary: 's',
+    nextSteps: ['a', 'b'],
+    entries: [
+      { findingId: 'f-suggest', text: '建议先补测试', hidden: true },
+      { findingId: 'f-block' },
+    ],
+  }, findings, []);
+  assert.deepEqual(explicit.all.map((item) => item.findingId), ['f-suggest', 'f-block']);
+  assert.deepEqual(explicit.all.map((item) => item.hidden), [true, false]);
+  assert.deepEqual(explicit.blockers.map((item) => item.findingId), ['f-block']);
+  assert.deepEqual(explicit.suggestions.map((item) => item.findingId), ['f-suggest']);
 });
 
 test('validateResolutions checks baseline ids, status and current links', () => {
@@ -179,6 +199,13 @@ test('validateResolutions checks baseline ids, status and current links', () => 
   assert.throws(() => validateResolutions([{ previousFindingId: 'f-nope', status: 'fixed' }], baseline, current), /previousFindingId/);
   assert.throws(() => validateResolutions([{ previousFindingId: 'f-old', status: 'maybe' }], baseline, current), /status/);
   assert.throws(() => validateResolutions([{ previousFindingId: 'f-old', status: 'still-open', currentFindingId: 'f-nope' }], baseline, current), /currentFindingId/);
+  assert.throws(() => validateResolutions([
+    { previousFindingId: 'f-old', status: 'fixed' },
+    { previousFindingId: 'f-old', status: 'still-open' },
+  ], baseline, current), /重复/);
+  assert.throws(() => validateResolutions([
+    { previousFindingId: 'f-old', status: 'fixed', evidence: 'x'.repeat(501) },
+  ], baseline, current), /evidence/);
 });
 
 test('deltaOf uses resolutions and lists unlinked current findings as new', () => {
@@ -198,8 +225,20 @@ test('deltaOf uses resolutions and lists unlinked current findings as new', () =
   const delta = deltaOf({ baselineRound: 1, baselineFindings, resolutions, currentFindings });
   assert.deepEqual(delta.resolved.map((item) => item.id), ['f-2']);
   assert.deepEqual(delta.stillOpen.map((item) => item.id), ['f-1']);
+  assert.equal(delta.stillOpen[0].currentFindingId, 'f-4');
   assert.deepEqual(delta.undetermined.map((item) => item.id), ['f-3']);
   assert.deepEqual(delta.newFindings.map((item) => item.id), ['f-5']);
+
+  assert.equal(deltaOf({ baselineRound: 1, baselineFindings: [], resolutions: [], currentFindings }), null);
+
+  const similar = deltaOf({
+    baselineRound: 1,
+    baselineFindings: [{ id: 'f-3', file: 'src/a.js', line: 3, severity: 'suggest', problem: '三', fix: '' }],
+    resolutions: [],
+    currentFindings: [{ id: 'f-3b', file: 'src/a.js', line: 3, severity: 'suggest', problem: '三', fix: '' }],
+  });
+  assert.deepEqual(similar.undetermined.map((item) => item.id), ['f-3']);
+  assert.deepEqual(similar.newFindings.map((item) => item.id), ['f-3b']);
 });
 
 test('staleOf compares the latest snapshot with every canonical timestamp', () => {
@@ -213,6 +252,9 @@ test('staleOf compares the latest snapshot with every canonical timestamp', () =
   };
   assert.equal(staleOf(base), false);
   assert.equal(staleOf({ ...base, findingsUpdatedAt: 101 }), true);
+  assert.equal(staleOf({ ...base, analysesUpdatedAt: 101 }), true);
+  assert.equal(staleOf({ ...base, reportUpdatedAt: 101 }), true);
+  assert.equal(staleOf({ ...base, conclusionUpdatedAt: 101 }), true);
   assert.equal(staleOf({ ...base, rounds: [{ snapshots: [] }] }), false);
 });
 
@@ -233,8 +275,48 @@ test('freezeSnapshot copies canonical data and derives the verdict', () => {
   assert.deepEqual(snapshot.findings, findings);
   assert.equal(snapshot.findings[0] === findings[0], false);
 
+  const report = { summary: 'r', order: [] };
+  const conclusion = { summary: 'c', nextSteps: [], entries: null };
+  const coverage = { analyzed: 1, total: 1, unanalyzed: [] };
+  const resolutions = [{ previousFindingId: 'f-block', status: 'fixed' }];
+  const copied = freezeSnapshot({ findings, report, conclusion, coverage, resolutions, source: 'model', previousVersion: null, now: 1 });
+  assert.notEqual(copied.findings, findings);
+  assert.notEqual(copied.report, report);
+  assert.notEqual(copied.conclusion, conclusion);
+  assert.notEqual(copied.coverage, coverage);
+  assert.notEqual(copied.resolutions, resolutions);
+
+  const next = freezeSnapshot({
+    findings,
+    report: { summary: 'r2', order: [] },
+    conclusion: { summary: 'c2', nextSteps: [], entries: null },
+    coverage: { analyzed: 2, total: 2, unanalyzed: [] },
+    resolutions: [],
+    source: 'human',
+    previousVersion: snapshot,
+    now: 456,
+  });
+  assert.equal(next.version, 2);
+  assert.equal(next.createdAt, 456);
+  assert.equal(next.source, 'human');
+
+  const normalized = freezeSnapshot({
+    findings,
+    report: { summary: 'r', order: [] },
+    conclusion: { summary: 'c', nextSteps: [], entries: null },
+    coverage: { analyzed: 1, total: 1, unanalyzed: [] },
+    resolutions: [],
+    source: 'bogus',
+    previousVersion: null,
+    now: 1,
+  });
+  assert.equal(normalized.source, 'model');
+  assert.equal(normalized.version, 1);
+
   const record = { rounds: [{ snapshots: [] }, { snapshots: [snapshot] }] };
   assert.equal(latestSnapshotOf(record), snapshot);
+  assert.equal(latestSnapshotOf({ rounds: [] }), null);
+  assert.equal(latestSnapshotOf({ rounds: [{ snapshots: [] }] }), null);
 });
 
 test('allPublished and currentFeedback read from rounds', () => {

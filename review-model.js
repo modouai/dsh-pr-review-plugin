@@ -188,6 +188,9 @@ function defaultEntryOrder(findings, order) {
 
 /** Validate explicit entries: existing finding id, no duplicate id. */
 export function validateEntries(entries, findings) {
+  if (entries !== null && entries !== undefined && !Array.isArray(entries)) {
+    throw new ModelError('entries 必须是数组或 null');
+  }
   const ids = new Set((Array.isArray(findings) ? findings : []).map((item) => item.id));
   const seen = new Set();
   const output = [];
