@@ -516,115 +516,101 @@ test('migrates a legacy cache into roundHistory and serializes the new fields', 
 
 
 
-test('a file chat applies findingOps to the merged findings list', async () => {
-  const plugin = await setup({
-    llm: llmFromText(JSON.stringify({
-      answer: '好',
-      findingOps: [
-        { op: 'update', index: 2, point: '改写后的第二条', suggestion: '新修法' },
-        { op: 'remove', index: 1 },
-        { op: 'add', point: '新增意见', severity: 'block', line: 9 },
-      ],
-    })),
-    reviews: {
-      1: legacyReview({
-        explanations: [{
-          file: 'src/a.js',
-          status: 'done',
-          error: null,
-          explanation: {
-            verdict: 'suggest',
-            summary: '文件分析',
-            issues: [
-              { severity: 'block', point: '第一条', suggestion: '修法一', line: 1 },
-              { severity: 'suggest', point: '第二条', suggestion: '', line: 2 },
-            ],
-          },
-          chat: [],
-          updatedAt: 150,
-        }],
-      }),
-    },
-  });
+test('chat finding ops map to finding ids and dismiss/remove semantics', async () => {
+  const plugin = await setup({ reviews: { 1: newShapeRecord({ revision: 0 }) } });
   try {
-    const chat = await plugin.call('/pr-review-api/chat', 'POST', { number: 1, message: '第二条不对', path: 'src/a.js' });
-    assert.equal(chat.status, 200);
-    assert.equal(chat.json.applied.length, 3);
-    const review = await plugin.review();
-    const entry = review.explanations.find((item) => item.file === 'src/a.js');
-    assert.deepEqual(entry.explanation.issues, [
-      { severity: 'suggest', point: '改写后的第二条', suggestion: '新修法', line: 2 },
-      { severity: 'block', point: '新增意见', suggestion: '', line: 9 },
-    ]);
-    assert.ok(!('suggestions' in entry.explanation));
-  } finally {
-    await plugin.dispose();
-  }
-});
-
-test('a file chat with legacy suggestionOps still rewrites findings', async () => {
-  const plugin = await setup({
-    llm: llmFromText(JSON.stringify({
-      answer: '好',
-      suggestionOps: [{ op: 'update', index: 1, text: '旧写法改写' }],
-    })),
-    reviews: {
-      1: legacyReview({
-        explanations: [{
-          file: 'src/a.js',
-          status: 'done',
-          error: null,
-          explanation: {
-            verdict: 'suggest',
-            summary: '文件分析',
-            issues: [
-              { severity: 'block', point: '第一条', suggestion: '修法一', line: 1 },
-              { severity: 'suggest', point: '第二条', suggestion: '', line: 2 },
-            ],
-          },
-          chat: [],
-          updatedAt: 150,
-        }],
-      }),
-    },
-  });
-  try {
-    const chat = await plugin.call('/pr-review-api/chat', 'POST', { number: 1, message: '第一条不对', path: 'src/a.js' });
-    assert.equal(chat.status, 200);
-    assert.equal(chat.json.applied.length, 1);
-    const review = await plugin.review();
-    const entry = review.explanations.find((item) => item.file === 'src/a.js');
-    assert.deepEqual(entry.explanation.issues[0], { severity: 'block', point: '旧写法改写', suggestion: '修法一', line: 1 });
-  } finally {
-    await plugin.dispose();
-  }
-});
-
-test('a file chat edits the merged list review_update_analysis wrote and leaves no legacy key', async () => {
-  const plugin = await setup({
-    llm: llmFromText(JSON.stringify({
-      answer: '好',
-      findingOps: [{ op: 'update', index: 1, suggestion: '新修法' }],
-    })),
-  });
-  try {
-    // review_update_analysis 只写合并形状（issues[].suggestion）；随后的文件对话在同一个
-    // 列表上按 1 起始的编号改写，写回仍不得出现 legacy suggestions 键。
     await plugin.runTool('review_update_analysis', {
       path: 'src/a.js',
       revision: 0,
-      summary: '工具改写',
-      issues: [{ point: '人写的问题', suggestion: '', line: 3, severity: 'block' }],
+      findings: [{ file: 'src/a.js', line: 3, severity: 'suggest', problem: '补测试', fix: '' }],
     });
-    const chat = await plugin.call('/pr-review-api/chat', 'POST', { number: 1, message: '第二条补个修法', path: 'src/a.js' });
+    const id = (await plugin.review()).findings[0].id;
+    const ops = await plugin.call('/pr-review-api/finding-ops', 'POST', {
+      number: 1,
+      ops: [
+        { op: 'updateFinding', id, severity: 'block' },
+        { op: 'removeFinding', id, dismiss: true },
+      ],
+    });
+    assert.equal(ops.status, 200);
+    assert.equal(ops.json.applied, 2);
+    assert.equal(ops.json.review.findings.length, 0);
+    assert.equal(ops.json.review.dismissed[0].id, id);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('a file chat applies findingOps by id to the canonical findings list', async () => {
+  const plugin = await setup({ reviews: { 1: newShapeRecord({ revision: 0 }) } });
+  try {
+    await plugin.runTool('review_update_analysis', {
+      path: 'src/a.js',
+      revision: 0,
+      findings: [{ file: 'src/a.js', line: 3, severity: 'suggest', problem: '原问题', fix: '' }],
+    });
+    const id = (await plugin.review()).findings[0].id;
+    plugin.llmState.handler = llmFromText(JSON.stringify({
+      answer: '好',
+      findingOps: [
+        { op: 'updateFinding', id, severity: 'block', problem: '改写后的问题' },
+        { op: 'addFinding', file: 'src/a.js', line: 9, severity: 'suggest', problem: '新增意见', fix: '修法' },
+      ],
+    }));
+    const chat = await plugin.call('/pr-review-api/chat', 'POST', { number: 1, message: '改成阻塞并补一条', path: 'src/a.js' });
     assert.equal(chat.status, 200);
-    assert.equal(chat.json.applied.length, 1);
+    assert.equal(chat.json.applied, 2);
     const review = await plugin.review();
-    const entry = review.explanations.find((item) => item.file === 'src/a.js');
-    assert.ok(!('suggestions' in entry.explanation));
-    assert.deepEqual(entry.explanation.issues, [
-      { severity: 'block', point: '人写的问题', suggestion: '新修法', line: 3 },
-    ]);
+    assert.equal(review.findings.length, 2);
+    const updated = review.findings.find((item) => item.id === id);
+    assert.equal(updated.severity, 'block');
+    assert.equal(updated.problem, '改写后的问题');
+    assert.ok(review.findings.some((item) => item.problem === '新增意见'));
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('an overview chat applies conclusionOps to the entry list', async () => {
+  const plugin = await setup({ reviews: { 1: newShapeRecord({ revision: 0 }) } });
+  try {
+    await plugin.runTool('review_update_analysis', {
+      path: 'src/a.js',
+      revision: 0,
+      findings: [{ file: 'src/a.js', line: 3, severity: 'block', problem: '会崩', fix: '' }],
+    });
+    const id = (await plugin.review()).findings[0].id;
+    plugin.llmState.handler = llmFromText(JSON.stringify({
+      answer: '好',
+      conclusionOps: [
+        { op: 'updateSummary', summary: '新的最终判断' },
+        { op: 'updateNextSteps', nextSteps: ['第一步'] },
+        { op: 'setEntryHidden', findingId: id, hidden: true },
+      ],
+    }));
+    const chat = await plugin.call('/pr-review-api/chat', 'POST', { number: 1, message: '这条不发布' });
+    assert.equal(chat.status, 200);
+    assert.equal(chat.json.applied, 3);
+    const review = await plugin.review();
+    assert.equal(review.conclusion.summary, '新的最终判断');
+    assert.deepEqual(review.conclusion.nextSteps, ['第一步']);
+    assert.deepEqual(review.conclusion.entries, [{ findingId: id, hidden: true }]);
+    assert.equal(review.conclusionView.all[0].hidden, true);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('a chat reply with an unknown op is rejected at the route', async () => {
+  const plugin = await setup();
+  try {
+    plugin.llmState.handler = llmFromText(JSON.stringify({
+      answer: '好',
+      findingOps: [{ op: 'remove', index: 1 }],
+    }));
+    const chat = await plugin.call('/pr-review-api/chat', 'POST', { number: 1, message: '删掉第一条' });
+    assert.equal(chat.status, 500);
+    assert.match(chat.json.error.message, /未知 op/);
   } finally {
     await plugin.dispose();
   }
@@ -1090,7 +1076,8 @@ test('the review-data system prompt section comes from prompts/review-data.md', 
     const section = plugin.promptSections.find((entry) => entry.name === 'pr-review: review-data');
     assert.ok(section !== undefined, 'review-data section is registered');
     assert.equal(section.text, loadPrompt('review-data'));
-    assert.match(section.text, /review_update_overview/);
+    assert.match(section.text, /review_update_finding/);
+    assert.match(section.text, /review_run_agent/);
   } finally {
     await plugin.dispose();
   }

@@ -1,19 +1,23 @@
-## 输出契约
+你可以输出以下 JSON 操作来修改审查数据；没有要改的就输出空数组。
 
-严格输出 JSON（不要 JSON 之外的文字）：
+findingOps 直接修改 finding（必须带 id，id 见 review_get_findings）：
 
 ```json
 {
-  "answer": "给你的回答正文",
-  "suggestionOps": [
-    { "op": "remove", "target": "risk", "index": 1 },
-    { "op": "update", "target": "risk", "index": 1, "text": "改写后的风险描述" },
-    { "op": "add", "target": "risk", "text": "新增风险", "file": "路径或空串", "severity": "block | suggest" },
-    { "op": "remove", "target": "suggestion", "index": 2 },
-    { "op": "update", "target": "blocker", "index": 1, "text": "改写后的阻塞项" },
-    { "op": "add", "target": "nextStep", "text": "新增的下一步" }
+  "findingOps": [
+    { "op": "updateFinding", "id": "f-xxxx", "severity": "suggest", "problem": "改写后的问题", "fix": "修法" },
+    { "op": "removeFinding", "id": "f-yyyy", "dismiss": true },
+    { "op": "addFinding", "file": "src/a.js", "line": 3, "severity": "block", "problem": "问题", "fix": "修法" }
+  ],
+  "conclusionOps": [
+    { "op": "updateSummary", "summary": "改写后的最终判断" },
+    { "op": "updateNextSteps", "nextSteps": ["第一步"] },
+    { "op": "updateEntries", "entries": [{ "findingId": "f-xxxx", "text": "发布措辞", "hidden": false }] },
+    { "op": "setEntryHidden", "findingId": "f-yyyy", "hidden": true },
+    { "op": "rewriteEntry", "findingId": "f-xxxx", "text": "新的发布措辞" },
+    { "op": "reorderEntries", "entries": [{ "findingId": "f-yyyy" }, { "findingId": "f-xxxx" }] }
   ]
 }
 ```
 
-suggestionOps 直接修改总览里已存在的内容：target 取 risk（总体初筛风险）、blocker（最终结论的阻塞项）、suggestion（最终结论的修改建议）、nextStep（下一步）。用户说某条不成立就 remove 对应编号；说要改写就 update；讨论出新内容就 add（add risk/suggestion 时用 file 标注涉及文件，未涉及写空串；add blocker/nextStep 不需要 file）。没有要改的就输出空数组。不要通过 answer 代替操作。
+用户说“这条不成立”用 `removeFinding` + `dismiss: true`；说“这条重复了”用 `removeFinding`（不 dismiss）；说“不发布这条”用 `setEntryHidden` 的 `hidden: true`；说“改成建议/阻塞”用 `updateFinding` 的 `severity`。不要通过 answer 代替操作。

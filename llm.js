@@ -193,53 +193,67 @@ function languageRule(language, compact = false) {
 const FILE_LIST_LIMIT = 80;
 
 
+/** One line per finding; the id is the handle the chat contract edits by. */
+function findingLines(items) {
+  const list = Array.isArray(items) ? items : [];
+  if (list.length === 0) return '（无）';
+  return list.map((item) => {
+    const location = item.file === '' ? '整体' : `${item.file}${Number.isInteger(item.line) && item.line > 0 ? `:${item.line}` : ''}`;
+    const fix = typeof item.fix === 'string' && item.fix !== '' ? `\n   —— 修法：${item.fix}` : '';
+    return `- ${item.id} [${item.severity}] ${location} ${item.problem}${fix}`;
+  }).join('\n');
+}
+
 /** Follow-up conversation about one file (or the whole PR when file is null). */
-export function buildChatPrompt(pull, file, explanation, report, history, question, conclusion, options = {}) {
+export function buildChatPrompt(pull, file, findings, report, history, question, conclusion, options = {}) {
   const transcript = history
     .slice(-8)
     .map((turn) => `${turn.role === 'assistant' ? '助手' : '用户'}：${String(turn.text).slice(0, 3000)}`)
     .join('\n');
   const isFileScope = file !== null && file !== undefined;
-  const currentFindings = findingsOf(explanation);
+  const allFindings = Array.isArray(findings) ? findings : [];
 
   const numbered = (items, mapper) => (items.length === 0 ? '（无）' : items.map(mapper).join('\n'));
   const overviewLines = () => {
-    const lines = ['## 当前总览内容（对话可直接按编号增删改对应区块）'];
-    const risks = Array.isArray(report?.risks) ? report.risks : [];
-    lines.push('### 总体初筛风险（target=risk）');
-    lines.push(numbered(risks, (item, i) => `${i + 1}. [${item.severity}] ${item.file === '' ? '' : `[${item.file}] `}${item.point}`));
+    const lines = ['## 当前总览内容（finding 用 id 引用）'];
+    lines.push('### 改动概述');
+    lines.push(typeof report?.summary === 'string' && report.summary !== '' ? report.summary : '（无）');
+    const order = Array.isArray(report?.order) ? report.order : [];
+    if (order.length > 0) {
+      lines.push('### 阅读顺序');
+      lines.push(numbered(order, (item, i) => `${i + 1}. ${item.file}${item.reason ? `：${item.reason}` : ''}`));
+    }
+    lines.push('### finding 清单');
+    lines.push(findingLines(allFindings));
     if (conclusion !== null && conclusion !== undefined) {
-      const blockers = Array.isArray(conclusion.blockers) ? conclusion.blockers : [];
-      const suggestions = Array.isArray(conclusion.suggestions) ? conclusion.suggestions : [];
+      const entries = Array.isArray(conclusion.all) ? conclusion.all : [];
       const nextSteps = Array.isArray(conclusion.nextSteps) ? conclusion.nextSteps : [];
-      lines.push('### 最终结论（已生成）');
-      lines.push(`总体评价：${conclusion.summary ?? ''}`);
-      lines.push('#### 阻塞项（target=blocker）');
-      lines.push(numbered(blockers, (item, i) => `${i + 1}. ${item.file === '' ? '' : `[${item.file}] `}${item.point}`));
-      lines.push('#### 修改建议（target=suggestion）');
-      lines.push(numbered(suggestions, (item, i) => `${i + 1}. ${item.file === '' ? '' : `[${item.file}] `}${item.point}`));
-      lines.push('#### 下一步（target=nextStep）');
+      lines.push('### 最终结论');
+      lines.push(`总体判断：${conclusion.summary ?? ''}`);
+      lines.push('#### 下一步');
       lines.push(numbered(nextSteps, (item, i) => `${i + 1}. ${item}`));
+      lines.push('#### 发布条目（entries）');
+      lines.push(numbered(entries, (entry, i) => `${i + 1}. ${entry.findingId} [${entry.finding.severity}] ${entry.hidden ? '不发布' : '发布'}：${entry.text}`));
     } else {
-      lines.push('### 最终结论：尚未生成（此时只能修改总体初筛风险；结论区块不参与）');
+      lines.push('### 最终结论：尚未生成（此时只能改 finding）');
     }
     return lines.join('\n');
   };
 
   const scopeSection = isFileScope
-    ? `## 该文件当前的审查意见（编号从 1 开始，用于这次讨论的增删改）\n${numbered(currentFindings, (item, i) => `${i + 1}. [${item.severity}] ${item.point}${item.line > 0 ? `（行 ${item.line}）` : ''}${item.suggestion === '' ? '' : `\n   —— 建议：${item.suggestion}`}`)}`
+    ? `## 该文件当前的 finding（按 id 修改）\n${findingLines(allFindings.filter((item) => item.file === file.path))}`
     : overviewLines();
 
   const user = renderPrompt('chat', {
-    platform: platformLabel(pull.platform),
-    repo: pull.repo,
-    pullNumber: pull.number,
-    title: pull.title,
+    platform: platformLabel(pull?.platform ?? ''),
+    repo: pull?.repo ?? '',
+    pullNumber: pull?.number ?? '',
+    title: pull?.title ?? '',
     scopeLabel: file === null ? '讨论范围：整个 PR（总览）' : `讨论文件：${file.path}`,
-    reportLine: report === null || report === undefined ? '' : `PR 总体结论：${report.verdict ?? ''}；${report.summary ?? ''}`,
-    explanation: explanation === null || explanation === undefined
+    reportLine: report === null || report === undefined ? '' : `PR 报告概述：${report.summary ?? ''}`,
+    explanation: options.analysis === null || options.analysis === undefined
       ? ''
-      : `已有文件分析：\n${JSON.stringify(explanation).slice(0, 8000)}`,
+      : `已有文件分析：\n${JSON.stringify(options.analysis).slice(0, 8000)}`,
     scopeSection,
     transcriptSection: transcript === '' ? '' : `## 已有对话\n${transcript}`,
     question,
@@ -488,50 +502,38 @@ export function parseFeedbackReply(raw) {
   };
 }
 
-/**
- * Normalize the mutations a discussion turn asks for. Overview ops carry a `target`
- * (risk/blocker/suggestion/nextStep) and must bring a non-empty point; file-scope ops
- * act on the merged findings list and may change only severity/suggestion/line. `text`
- * is the legacy field name (overview prompts and older models) and means `point`.
- */
-export function normalizeFindingOps(raw) {
-  if (!Array.isArray(raw)) return [];
-  const ops = [];
-  for (const item of raw) {
-    if (item === null || typeof item !== 'object') continue;
-    const index = typeof item.index === 'number' ? Math.floor(item.index) : 0;
-    const file = typeof item.file === 'string' ? item.file.trim() : '';
-    const severity = item.severity === 'block' ? 'block' : item.severity === 'suggest' ? 'suggest' : '';
-    const line = Number.isInteger(item.line) && item.line > 0 ? Math.floor(item.line) : 0;
-    const suggestion = typeof item.suggestion === 'string' && item.suggestion.trim() !== '' ? item.suggestion.trim() : '';
-    const point = (typeof item.point === 'string' ? item.point : (typeof item.text === 'string' ? item.text : '')).trim();
-    const target = ['risk', 'blocker', 'suggestion', 'nextStep'].includes(item.target) ? item.target : '';
-    const targetField = target === '' ? {} : { target };
-    const scoped = { ...(suggestion === '' ? {} : { suggestion }), ...(line > 0 ? { line } : {}) };
-    const severityField = severity === '' ? {} : { severity };
-    const fileField = file === '' ? {} : { file };
-    if (item.op === 'remove' && index > 0) {
-      ops.push({ op: 'remove', index, ...targetField });
-    } else if (item.op === 'update' && index > 0) {
-      // Overview edits rewrite the text; file-scope edits may touch any subset of fields.
-      if (target !== '' && point === '') continue;
-      if (point === '' && suggestion === '' && severity === '' && line === 0) continue;
-      ops.push({ op: 'update', index, ...(point === '' ? {} : { point }), ...scoped, ...targetField, ...fileField, ...severityField });
-    } else if (item.op === 'add' && point !== '') {
-      ops.push({ op: 'add', point, ...scoped, ...targetField, ...fileField, ...severityField });
+/** Ops the chat contract allows; anything else is a model error, not a silent no-op. */
+export const FINDING_OPS = Object.freeze(['updateFinding', 'removeFinding', 'addFinding']);
+export const CONCLUSION_OPS = Object.freeze([
+  'updateSummary', 'updateNextSteps', 'updateEntries', 'setEntryHidden', 'rewriteEntry', 'reorderEntries',
+]);
+
+function checkedOps(raw, allowed, label) {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) throw new Error(`${label} 必须是数组`);
+  return raw.map((item) => {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) {
+      throw new Error(`${label} 每条必须是对象`);
     }
-  }
-  return ops;
+    if (!allowed.includes(item.op)) {
+      throw new Error(`${label} 含未知 op：${String(item.op)}`);
+    }
+    return item;
+  });
 }
 
-/** Split one chat reply into its answer text and the mutations it asks for. */
+/** Split one chat reply into its answer text and the finding/conclusion mutations it asks for. */
 export function parseChatReply(raw) {
   const fallback = String(raw ?? '').trim();
   const parsed = extractJson(raw);
   if (parsed === null || typeof parsed.answer !== 'string') {
-    return { answer: fallback, ops: [] };
+    return { answer: fallback, findingOps: [], conclusionOps: [] };
   }
-  return { answer: parsed.answer.trim(), ops: normalizeFindingOps(parsed.findingOps ?? parsed.suggestionOps) };
+  return {
+    answer: parsed.answer.trim(),
+    findingOps: checkedOps(parsed.findingOps, FINDING_OPS, 'findingOps'),
+    conclusionOps: checkedOps(parsed.conclusionOps, CONCLUSION_OPS, 'conclusionOps'),
+  };
 }
 
 // ---------- stable item ids, similarity, structured merge, comment rendering ----------

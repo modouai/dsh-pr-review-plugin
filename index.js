@@ -29,7 +29,6 @@ import { parseDiff } from './diff.js';
 import {
   buildChatPrompt,
   buildCommentMarkdown,
-  ensureConclusionIds,
   parseChatReply,
   callModel,
   findingsOf,
@@ -52,6 +51,7 @@ import {
   latestSnapshotOf,
   matchFindings,
   normalizeProblem,
+  resolveEntries,
   staleOf,
   validateEntries,
   validateFinding,
@@ -302,141 +302,107 @@ function reviewSummary(record) {
   };
 }
 
-/**
- * Apply the conversation's mutations directly to the overview's existing content:
- * the report's initial risks and the final conclusion's blockers/suggestions/nextSteps.
- * Same 1-based validation as the file list; unknown or missing targets are ignored.
- * Ops arrive pre-normalized (normalizeFindingOps already mapped legacy `text` to `point`).
- * A conclusion edit appends a `human` version, locks the touched item ids, and marks
- * the conclusion as edited; touching the report calls `onReportTouched`.
- */
-function applyOverviewOps(record, ops, onReportTouched) {
-  const report = record.report;
-  if (report === null || report === undefined) return [];
-  // Work on a copy so earlier history versions stay immutable.
-  const working = latestSnapshotOf(record) === null
-    ? null
-    : ensureConclusionIds(cloneJson(record.conclusion));
-  const listFor = (target) => {
-    if (target === 'risk') return Array.isArray(report.risks) ? report.risks : undefined;
-    if (target === 'blocker') return Array.isArray(working?.blockers) ? working.blockers : undefined;
-    if (target === 'suggestion') return Array.isArray(working?.suggestions) ? working.suggestions : undefined;
-    if (target === 'nextStep') return Array.isArray(working?.nextSteps) ? working.nextSteps : undefined;
-    return undefined;
-  };
-  const applied = [];
-  let touchedRisk = false;
-  let touchedConclusion = false;
-  const touchedIds = new Set();
-  for (const op of Array.isArray(ops) ? ops : []) {
-    const target = typeof op.target === 'string' ? op.target : '';
-    const list = listFor(target);
-    if (list === undefined) continue;
-    const index = typeof op.index === 'number' ? op.index - 1 : -1;
-    const isStep = target === 'nextStep';
-    const kind = target === 'blocker' ? 'blocker' : target === 'suggestion' ? 'suggestion' : '';
-    if (op.op === 'remove') {
-      if (index < 0 || index >= list.length) continue;
-      const [removed] = list.splice(index, 1);
-      applied.push({ op: 'remove', target, index: index + 1 });
-      if (target === 'risk') touchedRisk = true;
-      else touchedConclusion = true;
-      if (kind !== '' && removed !== null && typeof removed === 'object' && typeof removed.id === 'string') {
-        touchedIds.add(removed.id);
-      }
-    } else if (op.op === 'update') {
-      if (index < 0 || index >= list.length) continue;
-      if (isStep) {
-        list[index] = op.point;
-      } else if (target === 'risk') {
-        const before = list[index];
-        list[index] = {
-          severity: op.severity ?? before.severity ?? 'suggest',
-          file: op.file ?? before.file ?? '',
-          point: op.point,
-        };
-      } else {
-        const before = list[index];
-        const file = op.file ?? before?.file ?? '';
-        const id = typeof before?.id === 'string' && before.id !== ''
-          ? before.id
-          : itemId(kind, file, op.point);
-        // Keep the line only when the edit stays on the same file; new items carry line 0.
-        const line = file === (before?.file ?? '') && Number.isInteger(before?.line) && before.line > 0 ? before.line : 0;
-        list[index] = { id, file, point: op.point, line };
-        touchedIds.add(id);
-      }
-      applied.push({ op: 'update', target, index: index + 1 });
-      if (target === 'risk') touchedRisk = true;
-      else touchedConclusion = true;
-    } else if (op.op === 'add') {
-      if (isStep) {
-        list.push(op.point);
-      } else if (target === 'risk') {
-        list.push({
-          severity: op.severity === 'block' ? 'block' : 'suggest',
-          file: typeof op.file === 'string' ? op.file : '',
-          point: op.point,
-        });
-      } else {
-        const file = typeof op.file === 'string' ? op.file : '';
-        const id = itemId(kind, file, op.point);
-        list.push({ id, file, point: op.point, line: 0 });
-        touchedIds.add(id);
-      }
-      applied.push({ op: 'add', target });
-      if (target === 'risk') touchedRisk = true;
-      else touchedConclusion = true;
-    }
-  }
-  if (applied.length > 0) {
-    if (touchedRisk) record.reportUpdatedAt = Date.now();
-    if (touchedConclusion && working !== null) {
-      record.conclusion = working;
-      pushConclusionVersion(record, 'human', working);
-    }
-    if (touchedRisk && typeof onReportTouched === 'function') onReportTouched(record);
-  }
-  return applied;
+/** The default entry list: every current finding, in reading order. */
+function defaultEntriesFor(record) {
+  return resolveEntries(
+    { summary: '', nextSteps: [], entries: null },
+    record.findings,
+    record.report?.order ?? [],
+  ).all.map((entry) => ({ findingId: entry.findingId }));
 }
 
 /**
- * Apply the discussion's finding mutations to one file's merged findings list.
- * Indices are 1-based and validated against the current list, so an out-of-range
- * op from the model is ignored instead of corrupting the data. Update keeps the
- * fields the op does not mention, so a model can rewrite only the suggestion.
+ * Apply one chat/panel batch to the canonical record. Findings are addressed by stable
+ * id; conclusion edits address the entry list, whose items can only reference findings.
+ * Validation errors (ModelError) propagate to the route, which turns them into 400s.
  */
-function applyFindingOps(existing, ops) {
-  const list = findingsOf(existing).map((item) => ({ ...item }));
-  const applied = [];
+function applyChatOps(record, ops) {
+  const changedFiles = new Set((record.files ?? []).map((item) => item.path));
+  let applied = 0;
+  let findingsChanged = false;
+  let conclusionChanged = false;
   for (const op of Array.isArray(ops) ? ops : []) {
-    const index = typeof op.index === 'number' ? op.index - 1 : -1;
-    if (op.op === 'remove') {
-      if (index < 0 || index >= list.length) continue;
-      list.splice(index, 1);
-      applied.push({ op: 'remove', index: index + 1 });
-    } else if (op.op === 'update') {
-      if (index < 0 || index >= list.length) continue;
-      const before = list[index];
-      list[index] = {
-        severity: op.severity === 'block' || op.severity === 'suggest' ? op.severity : before.severity,
-        point: typeof op.point === 'string' && op.point !== '' ? op.point : before.point,
-        suggestion: typeof op.suggestion === 'string' ? op.suggestion : before.suggestion,
-        line: Number.isInteger(op.line) && op.line > 0 ? op.line : before.line,
+    if (op.op === 'updateFinding') {
+      const index = record.findings.findIndex((item) => item.id === op.id);
+      if (index === -1) continue;
+      const current = record.findings[index];
+      const next = {
+        ...validateFinding({
+          file: current.file,
+          line: op.line ?? current.line,
+          severity: op.severity ?? current.severity,
+          problem: op.problem ?? current.problem,
+          fix: op.fix ?? current.fix,
+        }, changedFiles),
+        id: current.id,
       };
-      applied.push({ op: 'update', index: index + 1 });
-    } else if (op.op === 'add') {
-      if (typeof op.point !== 'string' || op.point === '') continue;
-      list.push({
-        severity: op.severity === 'block' ? 'block' : 'suggest',
-        point: op.point,
-        suggestion: typeof op.suggestion === 'string' ? op.suggestion : '',
-        line: Number.isInteger(op.line) && op.line > 0 ? op.line : 0,
-      });
-      applied.push({ op: 'add' });
+      record.findings = record.findings.map((item, i) => (i === index ? next : item));
+      findingsChanged = true;
+      applied += 1;
+    } else if (op.op === 'removeFinding') {
+      const index = record.findings.findIndex((item) => item.id === op.id);
+      if (index === -1) continue;
+      const [removed] = record.findings.splice(index, 1);
+      pruneConclusionEntries(record);
+      if (op.dismiss === true) {
+        record.dismissed = [...(record.dismissed ?? []), {
+          id: removed.id,
+          file: removed.file,
+          line: removed.line,
+          severity: removed.severity,
+          problem: removed.problem,
+          dismissedAt: Date.now(),
+          reason: '',
+        }];
+      }
+      findingsChanged = true;
+      applied += 1;
+    } else if (op.op === 'addFinding') {
+      const finding = { ...validateFinding(op, changedFiles), id: findingId(op.file ?? '', op.problem) };
+      record.findings = [...record.findings, finding];
+      findingsChanged = true;
+      applied += 1;
+    } else if (op.op === 'updateSummary') {
+      record.conclusion = { ...record.conclusion, summary: String(op.summary) };
+      conclusionChanged = true;
+      applied += 1;
+    } else if (op.op === 'updateNextSteps') {
+      record.conclusion = { ...record.conclusion, nextSteps: Array.isArray(op.nextSteps) ? op.nextSteps : [] };
+      conclusionChanged = true;
+      applied += 1;
+    } else if (op.op === 'updateEntries') {
+      record.conclusion = { ...record.conclusion, entries: validateEntries(op.entries, record.findings) };
+      conclusionChanged = true;
+      applied += 1;
+    } else if (op.op === 'setEntryHidden') {
+      const entries = record.conclusion.entries ?? defaultEntriesFor(record);
+      record.conclusion = {
+        ...record.conclusion,
+        entries: validateEntries(entries.map((entry) => (
+          entry.findingId === op.findingId ? { ...entry, hidden: op.hidden === true } : entry
+        )), record.findings),
+      };
+      conclusionChanged = true;
+      applied += 1;
+    } else if (op.op === 'rewriteEntry') {
+      const entries = record.conclusion.entries ?? defaultEntriesFor(record);
+      record.conclusion = {
+        ...record.conclusion,
+        entries: validateEntries(entries.map((entry) => (
+          entry.findingId === op.findingId ? { ...entry, text: String(op.text ?? '') } : entry
+        )), record.findings),
+      };
+      conclusionChanged = true;
+      applied += 1;
+    } else if (op.op === 'reorderEntries') {
+      record.conclusion = { ...record.conclusion, entries: validateEntries(op.entries, record.findings) };
+      conclusionChanged = true;
+      applied += 1;
     }
   }
-  return { list, applied };
+  if (findingsChanged) record.findingsUpdatedAt = Date.now();
+  if (conclusionChanged) record.conclusionUpdatedAt = Date.now();
+  return applied;
 }
 
 /** Depth of the persisted cache directory. */
@@ -1387,7 +1353,6 @@ export function apply(ctx, config) {
     for (const resolve of agentWaiters.splice(0)) resolve();
   }, 'pr-review: agent runs');
 
-  /** Explain one file: deep logic walkthrough + findings. `signal` cancels a batch call. */
   /** Continue the conversation about one file, or about the whole PR. */
   async function chat(number, filePath, question) {
     const record = state.reviews.get(number);
@@ -1398,33 +1363,22 @@ export function apply(ctx, config) {
     const prompt = buildChatPrompt(
       record.pull ?? { number, title: '', repo: provider.repo, platform: provider.platform },
       file,
-      entry ?? null,
+      record.findings,
       record.report,
       history,
       question,
-      record.conclusion ?? null,
-      { language: commentLanguage() },
+      conclusionViewOf(record.conclusion, record.findings, record.report?.order ?? []),
+      { language: commentLanguage(), analysis: entry },
     );
-    const { answer, ops } = parseChatReply(await callModel(ctx, settings, prompt));
-    let applied = [];
+    const { answer, findingOps, conclusionOps } = parseChatReply(await callModel(ctx, settings, prompt));
     if (entry === null) {
       record.pullChat.push({ role: 'user', text: question }, { role: 'assistant', text: answer });
-      if (ops.length > 0) applied = applyOverviewOps(record, ops);
     } else {
       entry.chat.push({ role: 'user', text: question }, { role: 'assistant', text: answer });
       entry.updatedAt = Date.now();
-      if (entry !== null && entry !== undefined && ops.length > 0) {
-        const result = applyFindingOps(entry, ops);
-        if (result.applied.length > 0) {
-          // No in-tree write path produces the legacy `suggestions` key any more, but the
-          // write-back still drops it: a stale out-of-tree cache must not fold straight back
-          // on the next read and double every number the chat prompt shows.
-          const { suggestions: _legacy, ...explanation } = entry;
-          entry = { ...explanation, issues: result.list };
-          applied = result.applied;
-        }
-      }
     }
+    const ops = [...findingOps, ...conclusionOps];
+    const applied = ops.length > 0 ? applyChatOps(record, ops) : 0;
     scheduleSave();
     return { answer, applied };
   }
@@ -1609,6 +1563,31 @@ export function apply(ctx, config) {
       }
       const result = await chat(number, filePath, question);
       sendJson(res, 200, { ok: true, answer: result.answer, applied: result.applied });
+    },
+  });
+
+  route(`${PREFIX}/finding-ops`, {
+    POST: async (req, res) => {
+      await ensureRepoFor(req);
+      const text = await readBoundedBody(req);
+      const body = text === null ? null : parseBody(text);
+      const number = Number(body?.number);
+      if (!Number.isInteger(number) || number <= 0) {
+        sendError(res, 400, 'bad-request', 'number must be a positive integer');
+        return;
+      }
+      const record = state.reviews.get(number);
+      if (record === undefined) {
+        sendError(res, 404, 'not-found', 'review not found');
+        return;
+      }
+      try {
+        const applied = applyChatOps(record, body.ops ?? []);
+        if (applied > 0) scheduleSave();
+        sendJson(res, 200, { ok: true, applied, review: serializeReview(record) });
+      } catch (error) {
+        sendError(res, 400, 'bad-request', error.message);
+      }
     },
   });
 

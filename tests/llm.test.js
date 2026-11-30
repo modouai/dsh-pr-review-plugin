@@ -21,7 +21,6 @@ import {
   itemId,
   normalizeConclusion,
   normalizeExplanation,
-  normalizeFindingOps,
   normalizePreviousVerdicts,
   normalizeVerdict,
   parseChatReply,
@@ -476,59 +475,49 @@ test('findingsOf normalizes issues and folds legacy suggestions for unmigrated r
   assert.deepEqual(findingsOf({ issues: 'nope' }), []);
 });
 
-test('buildChatPrompt file scope lists findings and asks for findingOps', () => {
+test('buildChatPrompt file scope lists findings by id and asks for findingOps', () => {
   const prompt = buildChatPrompt(
     { platform: 'github', repo: 'o/r', number: 1, title: 't' },
     { path: 'a.js', status: 'modified', additions: 1, deletions: 0 },
-    { verdict: 'suggest', summary: 's', issues: [{ severity: 'block', point: '会崩', suggestion: '加判空', line: 3 }] },
-    null,
+    [{ id: 'f-123', file: 'a.js', line: 3, severity: 'block', problem: '会崩', fix: '加判空' }],
+    { summary: '报告' },
     [],
     '第二条不对',
     null,
     {},
   );
   const text = prompt.messages[0].content[0].text;
-  assert.match(text, /该文件当前的审查意见/);
-  assert.ok(!text.includes('改进建议'));
-  assert.match(text, /\[block\] 会崩/);
-  assert.match(text, /—— 建议：加判空/);
+  assert.match(text, /该文件当前的 finding/);
+  assert.match(text, /f-123 \[block\] a\.js:3 会崩/);
+  assert.match(text, /—— 修法：加判空/);
   assert.ok(text.includes('"findingOps"'));
   assert.ok(!text.includes('"suggestionOps"'));
 });
 
-test('normalizeFindingOps maps legacy text to point and accepts field-scoped updates', () => {
-  const ops = normalizeFindingOps([
-    { op: 'remove', index: 2 },
-    { op: 'update', index: 1, text: '旧字段写法' },
-    { op: 'update', index: 3, suggestion: '只改修法', severity: 'suggest', line: 9 },
-    { op: 'update', index: 4 },
-    { op: 'add', point: '新意见', suggestion: '修法', severity: 'block', line: 5 },
-    { op: 'add', text: '旧字段新增' },
-    { op: 'add' },
-  ]);
-  assert.deepEqual(ops, [
-    { op: 'remove', index: 2 },
-    { op: 'update', index: 1, point: '旧字段写法' },
-    { op: 'update', index: 3, suggestion: '只改修法', line: 9, severity: 'suggest' },
-    { op: 'add', point: '新意见', suggestion: '修法', line: 5, severity: 'block' },
-    { op: 'add', point: '旧字段新增' },
-  ]);
+test('parseChatReply reads findingOps and conclusionOps', () => {
+  assert.deepEqual(
+    parseChatReply(JSON.stringify({
+      answer: 'a',
+      findingOps: [{ op: 'removeFinding', id: 'f-1' }],
+      conclusionOps: [{ op: 'updateSummary', summary: 's' }],
+    })),
+    {
+      answer: 'a',
+      findingOps: [{ op: 'removeFinding', id: 'f-1' }],
+      conclusionOps: [{ op: 'updateSummary', summary: 's' }],
+    },
+  );
+  assert.deepEqual(parseChatReply(JSON.stringify({ answer: 'a' })),
+    { answer: 'a', findingOps: [], conclusionOps: [] });
 });
 
-test('parseChatReply reads findingOps with a suggestionOps fallback', () => {
-  assert.deepEqual(parseChatReply(JSON.stringify({ answer: 'a', findingOps: [{ op: 'remove', index: 1 }] })).ops,
-    [{ op: 'remove', index: 1 }]);
-  assert.deepEqual(parseChatReply(JSON.stringify({ answer: 'a', suggestionOps: [{ op: 'add', text: 'x' }] })).ops,
-    [{ op: 'add', point: 'x' }]);
-});
-
-test('normalizeFindingOps trims padded fields and folds invalid severity and line', () => {
-  // The trim here is load-bearing: applyFindingOps writes fields through without trimming.
-  assert.deepEqual(normalizeFindingOps([
-    { op: 'update', index: 1, point: '  改写后的意见  ', suggestion: '  修法  ', severity: 'warn', line: -3 },
-    { op: 'add', point: '  新意见  ', severity: 'warn', line: -3 },
-  ]), [
-    { op: 'update', index: 1, point: '改写后的意见', suggestion: '修法' },
-    { op: 'add', point: '新意见' },
-  ]);
+test('parseChatReply rejects unknown ops instead of silently dropping them', () => {
+  assert.throws(
+    () => parseChatReply(JSON.stringify({ answer: 'a', findingOps: [{ op: 'remove', index: 1 }] })),
+    /未知 op/,
+  );
+  assert.throws(
+    () => parseChatReply(JSON.stringify({ answer: 'a', conclusionOps: [{ op: 'add', target: 'risk' }] })),
+    /未知 op/,
+  );
 });

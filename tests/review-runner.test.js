@@ -245,6 +245,34 @@ test('the task prompt includes the baseline findings, dismissed tombstones and a
   assert.match(prompt, /上一轮：第 1 轮，head old/);
 });
 
+test('task prompt includes PR body, finding ids and dismissed findings', async () => {
+  const record = fakeRecord(['src/a.js']);
+  record.pull = { number: 1, repo: 'acme/demo', platform: 'github', title: '标题', body: '描述正文' };
+  record.rounds = [{
+    round: 2,
+    headSha: 'abc',
+    startedAt: 1,
+    finishedAt: 0,
+    baseline: {
+      round: 1,
+      headSha: 'def',
+      findings: [{ id: 'f-old', file: 'src/a.js', line: 3, severity: 'block', problem: '旧问题', fix: '' }],
+      dismissed: [{ id: 'f-gone', file: 'src/a.js', line: 9, severity: 'suggest', problem: '误报', dismissedAt: 1 }],
+    },
+    snapshots: [],
+    published: [],
+    feedback: null,
+  }];
+  let prompt = '';
+  const ctx = fakeCtx((message) => { prompt = message.content[0].text; });
+  await runnerFor(record, ctx, { reviewCoverageRetries: 0 }).start();
+  assert.match(prompt, /标题/);
+  assert.match(prompt, /描述正文/);
+  assert.match(prompt, /f-old/);
+  assert.match(prompt, /f-gone/);
+  assert.match(prompt, /resolutions/);
+});
+
 test('a same-round retry counts analyses written by the failed attempt', async () => {
   const record = fakeRecord(['src/a.js', 'src/b.js']);
   record.round = 3;

@@ -21,13 +21,6 @@ function allFiles(record) {
   return (Array.isArray(record.files) ? record.files : []).map((file) => file.path);
 }
 
-/** The current round is the last entry of the ascending round list. */
-function currentRound(record) {
-  return Array.isArray(record.rounds) && record.rounds.length > 0
-    ? record.rounds[record.rounds.length - 1]
-    : null;
-}
-
 /** The current round's baseline: the previous round's findings and dismissed tombstones. */
 function currentBaseline(record) {
   const round = record.rounds?.[record.rounds.length - 1];
@@ -65,24 +58,24 @@ function baselinePrompt(record) {
 function taskPrompt(record, cwd, analyzeFiles, cwdNote, retryNote = '') {
   const files = allFiles(record);
   const scope = `全部变更文件（${files.length} 个）`;
+  const baseline = currentBaseline(record);
   return renderPrompt('review-task', {
     pullNumber: record.pull?.number ?? record.number,
     repo: record.pull?.repo ?? '',
     headSha: record.headSha ?? record.pull?.headSha ?? '',
-    previousSection: (() => {
-      const baseline = currentRound(record)?.baseline;
-      return baseline === undefined || baseline === null || !(Number.isInteger(baseline.round) && baseline.round > 0)
-        ? '这是首轮审查，没有上一轮结论。'
-        : `上一轮：第 ${baseline.round} 轮，head ${baseline.headSha || '（未知）'}。复审时先调用 \`review_get_incremental_diff\` 查看上一轮 head 到本轮 head 的增量改动，再逐项核对上一轮结论。`;
-    })(),
+    pullTitle: record.pull?.title ?? '',
+    pullBody: record.pull?.body ?? '',
+    previousSection: baseline.findings.length > 0
+      ? `上一轮：第 ${baseline.round} 轮，head ${baseline.headSha || '（未知）'}。`
+      : '这是首轮审查，没有上一轮 finding。',
     cwd,
     cwdNote: typeof cwdNote === 'string' && cwdNote !== '' ? cwdNote : '本轮工作区已检出 PR head。',
     scope,
     baselineSection: analyzeFiles ? baselinePrompt(record) : '',
     retrySection: typeof retryNote === 'string' ? retryNote : '',
     fileAnalysisStep: analyzeFiles
-      ? '对每个文件：`review_get_file` / `review_get_diff` 获取 PR head 内容；按需读取调用方、定义、测试；分析后调用 `review_update_analysis` 写回。'
-      : '本轮只写总体报告，不逐文件分析；用户点开文件时再分析。',
+      ? '对每个文件：`review_get_file` / `review_get_diff` 获取 PR head 内容；按需读取调用方、定义、测试；分析后调用 `review_update_analysis` 写回叙述与 findings。'
+      : '本轮只写总体报告与结论，不逐文件分析；用户点开文件时再分析。',
     fileAnalysisRules: analyzeFiles
       ? [
           '   - 每分析完一个文件立即调用 `review_update_analysis` 写回，不要攒到最后；上下文压缩可能丢失未写回的内容。',
@@ -91,9 +84,9 @@ function taskPrompt(record, cwd, analyzeFiles, cwdNote, retryNote = '') {
           '   - title 写「段落/函数名 + 一句话作用」，不要写 hunk 编号；detail 2-5 句，讲清这段做了什么、为什么需要、影响谁、有什么风险，面向第一次读这段代码的人；context 写该段所属完整函数/类的 { label, startLine, endLine }（行号基于 PR head 文件），不在任何函数/类内或不确定写 null。',
           '   - `logic` 写给读代码的人看，不是压缩版调用图：先用 1-2 句说这个文件/函数原本做什么、这次整体变成怎样，再按执行顺序分行讲关键步骤与分支，每行只讲一件事。',
           '   - `logic` 里每个标识符第一次出现时说清它是什么（例如「Xxx：读取配置并合并默认值」），不要把多个函数名塞进一句、用分号串成一段；「短路 / 透传 / 兜底 / 三支」这类代码腔换成直白说法。',
-          '   - logic 只写整体链路，walkthrough 只写局部改动，两者不要互相复述；审查意见只写进 issues。',
-          '   - issues 每条只写一个核心问题，写清影响与修法；severity 只有 block / suggest。',
-          '   - 没有发现问题时 issues 写空数组，并在 summary 里说明依据。',
+          '   - logic 只写整体链路，walkthrough 只写局部改动，两者不要互相复述；审查意见只写进 findings。',
+          '   - findings 每条只写一个核心问题：severity 必填（block / suggest），problem 写触发条件与影响，fix 写修法。',
+          '   - 没有发现问题时 findings 写空数组，并在 summary 里说明依据。',
         ].join('\n')
       : '   - 本轮跳过逐文件分析，不需要调用 `review_update_analysis`。',
     coverageRequirement: analyzeFiles

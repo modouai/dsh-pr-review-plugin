@@ -1,16 +1,14 @@
-## 输出契约
-
 严格输出 JSON（不要 JSON 之外的文字）：
 
 ```json
 {
   "answer": "给你的回答正文",
   "findingOps": [
-    { "op": "remove", "index": 1 },
-    { "op": "update", "index": 2, "point": "改写后的问题与影响", "suggestion": "改写后的具体修法（可选）", "severity": "block | suggest", "line": 12 },
-    { "op": "add", "point": "新意见的问题与影响", "suggestion": "可选：具体修法", "severity": "suggest", "line": 0 }
+    { "op": "updateFinding", "id": "f-xxxx", "severity": "block", "problem": "改写后的问题", "fix": "修法" },
+    { "op": "removeFinding", "id": "f-yyyy", "dismiss": true },
+    { "op": "addFinding", "file": "当前文件路径", "line": 3, "severity": "suggest", "problem": "问题", "fix": "修法" }
   ]
 }
 ```
 
-findingOps 只用于按这次讨论修改「该文件当前的审查意见」：某条不成立就 remove 对应编号；要改写就 update（只给要改的字段：point 写问题与影响，suggestion 写具体做法，severity/line 可一并改）；讨论出新意见就 add。没有要改的就输出空数组。不要通过 answer 代替操作。
+findingOps 只用于按 id 修改「该文件当前的 finding」：id 见 review_get_findings；updateFinding / removeFinding 只能操作当前文件的 finding，addFinding 的 file 必须等于当前文件路径。某条不成立用 `removeFinding` + `dismiss: true`；重复条目用 `removeFinding`（不 dismiss）；要改 severity 用 `updateFinding`。没有要改的就输出空数组。不要通过 answer 代替操作。

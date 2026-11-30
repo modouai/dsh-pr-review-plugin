@@ -33,6 +33,21 @@ test('prompts: every prompt and fragment file loads and is non-empty', () => {
   for (const name of FRAGMENT_NAMES) assert.notEqual(fragment(name).trim(), '', name);
 });
 
+test('prompts: the review framework and data guide describe id-based findings', () => {
+  const framework = fragment('review-framework');
+  assert.match(framework, /## 严重度/);
+  assert.match(framework, /## Finding 的写法/);
+  assert.match(framework, /什么输入\/状态下会坏/);
+  assert.match(framework, /`problem`/);
+  assert.match(framework, /`fix`/);
+  assert.doesNotMatch(framework, /issues\/risks/);
+  const data = loadPrompt('review-data');
+  assert.match(data, /review_update_finding/);
+  assert.match(data, /review_remove_finding/);
+  assert.match(data, /review_add_finding/);
+  assert.match(data, /finding id/);
+});
+
 test('prompts: renderPrompt fills placeholders and rejects missing values', () => {
   const text = renderPrompt('reviewer', { reviewFramework: 'FRAME', languageRule: 'LANG' });
   assert.match(text, /FRAME/);
