@@ -169,6 +169,18 @@ function normalizeWalkthrough(raw) {
     }));
 }
 
+/** Drop conclusion entries whose finding no longer exists after a finding write. */
+function pruneConclusionEntries(record) {
+  const entries = record.conclusion?.entries;
+  if (!Array.isArray(entries)) return;
+  const ids = new Set(record.findings.map((item) => item.id));
+  const next = entries.filter((entry) => ids.has(entry.findingId));
+  if (next.length !== entries.length) {
+    record.conclusion = { ...record.conclusion, entries: next };
+    record.conclusionUpdatedAt = Date.now();
+  }
+}
+
 /** JSON response helper (no-store: every answer is a live fact). */
 function sendJson(res, status, payload) {
   res.statusCode = status;
@@ -1826,6 +1838,7 @@ export function apply(ctx, config) {
         sendError(res, 404, 'not-found', 'review not found');
         return;
       }
+      pruneConclusionEntries(record);
       const round = currentRoundEntry(record);
       const previous = round.snapshots[round.snapshots.length - 1] ?? null;
       const now = Date.now();
@@ -2682,6 +2695,7 @@ export function apply(ctx, config) {
           };
           record.analyses.set(args.path, next);
           record.findings = [...record.findings.filter((item) => item.file !== args.path), ...nextFindings];
+          pruneConclusionEntries(record);
           record.analysesUpdatedAt = Date.now();
           record.findingsUpdatedAt = Date.now();
           recordToolAudit(record, exec, 'review_update_analysis', `${args.path}: ${writeSummary(before, next)}`);
@@ -2755,6 +2769,7 @@ export function apply(ctx, config) {
           }
           record.report = next;
           record.findings = [...record.findings.filter((item) => item.file !== ''), ...nextFindings];
+          pruneConclusionEntries(record);
           record.reportUpdatedAt = Date.now();
           record.findingsUpdatedAt = Date.now();
           recordToolAudit(record, exec, 'review_update_report', `报告: ${writeSummary(before, next)}`);
@@ -2849,6 +2864,11 @@ export function apply(ctx, config) {
             throw toolError(TOOL_ERROR.invalidArgs, error.message);
           }
           next = { ...next, id: current.id };
+          const key = `${next.file}\u0000${normalizeProblem(next.problem)}`;
+          if (record.findings.some((item) => item.id !== current.id
+            && `${item.file}\u0000${normalizeProblem(item.problem)}` === key)) {
+            throw toolError(TOOL_ERROR.invalidArgs, '同一条 finding 已存在');
+          }
           record.findings = record.findings.map((item, i) => (i === index ? next : item));
           record.findingsUpdatedAt = Date.now();
           recordToolAudit(record, exec, 'review_update_finding', `${current.id}: ${next.problem}`);
@@ -2878,6 +2898,7 @@ export function apply(ctx, config) {
           const index = record.findings.findIndex((item) => item.id === args.id);
           if (index === -1) throw toolError(TOOL_ERROR.notFound, `finding 不存在：${args.id}`);
           const [removed] = record.findings.splice(index, 1);
+          pruneConclusionEntries(record);
           if (args.dismiss === true) {
             record.dismissed = [...(record.dismissed ?? []), {
               id: removed.id,

@@ -2951,3 +2951,136 @@ test('refreeze creates a human snapshot from live data and clears stale', async 
     await harness.dispose();
   }
 });
+
+test('removing a referenced finding prunes the conclusion entry', async () => {
+  const harness = await setup({ reviews: { 1: newShapeRecord({ files: [{ path: 'src/a.js' }] }) } });
+  try {
+    await harness.runTool('review_update_analysis', {
+      number: 1,
+      path: 'src/a.js',
+      revision: (await harness.review(1)).revision,
+      findings: [{ file: 'src/a.js', line: 3, severity: 'block', problem: '会崩', fix: '判空' }],
+    });
+    let view = await harness.review(1);
+    await harness.runTool('review_update_conclusion', {
+      number: 1,
+      revision: view.revision,
+      summary: 's',
+      entries: [{ findingId: view.findings[0].id }],
+    });
+    view = await harness.review(1);
+    assert.equal(view.conclusionView.all.length, 1);
+
+    await harness.runTool('review_remove_finding', {
+      number: 1,
+      revision: view.revision,
+      id: view.findings[0].id,
+    });
+    const after = await harness.review(1);
+    assert.deepEqual(after.conclusion.entries, []);
+    assert.deepEqual(after.conclusionView.all, []);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test('an analysis replacement that drops a referenced finding prunes the entry', async () => {
+  const harness = await setup({ reviews: { 1: newShapeRecord({ files: [{ path: 'src/a.js' }] }) } });
+  try {
+    await harness.runTool('review_update_analysis', {
+      number: 1,
+      path: 'src/a.js',
+      revision: (await harness.review(1)).revision,
+      findings: [{ file: 'src/a.js', line: 3, severity: 'block', problem: '会崩', fix: '判空' }],
+    });
+    let view = await harness.review(1);
+    await harness.runTool('review_update_conclusion', {
+      number: 1,
+      revision: view.revision,
+      summary: 's',
+      entries: [{ findingId: view.findings[0].id }],
+    });
+    view = await harness.review(1);
+    assert.equal(view.conclusionView.all.length, 1);
+
+    await harness.runTool('review_update_analysis', {
+      number: 1,
+      path: 'src/a.js',
+      revision: view.revision,
+      findings: [],
+    });
+    const after = await harness.review(1);
+    assert.deepEqual(after.conclusion.entries, []);
+    assert.deepEqual(after.conclusionView.all, []);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test('refreeze after pruning writes a snapshot whose entries all exist', async () => {
+  const harness = await setup({ reviews: { 1: newShapeRecord({ files: [{ path: 'src/a.js' }] }) } });
+  try {
+    await harness.runTool('review_update_analysis', {
+      number: 1,
+      path: 'src/a.js',
+      revision: (await harness.review(1)).revision,
+      findings: [
+        { file: 'src/a.js', line: 3, severity: 'block', problem: '会崩', fix: '判空' },
+        { file: 'src/a.js', line: 9, severity: 'suggest', problem: '补测试', fix: '' },
+      ],
+    });
+    let view = await harness.review(1);
+    await harness.runTool('review_update_conclusion', {
+      number: 1,
+      revision: view.revision,
+      summary: 's',
+      entries: view.findings.map((item) => ({ findingId: item.id })),
+    });
+    view = await harness.review(1);
+    await harness.runTool('review_remove_finding', {
+      number: 1,
+      revision: view.revision,
+      id: view.findings[0].id,
+    });
+
+    await harness.call('/pr-review-api/refreeze', 'POST', { number: 1 });
+    const after = await harness.review(1);
+    const snapshot = after.rounds[0].snapshots.at(-1);
+    const snapshotIds = new Set(snapshot.findings.map((item) => item.id));
+    assert.equal(snapshot.conclusion.entries.length, 1);
+    assert.ok(snapshot.conclusion.entries.every((entry) => snapshotIds.has(entry.findingId)));
+    assert.equal(after.stale, false);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test('review_update_finding rejects a duplicate problem', async () => {
+  const harness = await setup({ reviews: { 1: newShapeRecord({ files: [{ path: 'src/a.js' }] }) } });
+  try {
+    await harness.runTool('review_update_analysis', {
+      number: 1,
+      path: 'src/a.js',
+      revision: (await harness.review(1)).revision,
+      findings: [
+        { file: 'src/a.js', line: 3, severity: 'block', problem: '第一个问题', fix: '' },
+        { file: 'src/a.js', line: 9, severity: 'suggest', problem: '第二个问题', fix: '' },
+      ],
+    });
+    const view = await harness.review(1);
+    await assert.rejects(
+      () => harness.runTool('review_update_finding', {
+        number: 1,
+        revision: view.revision,
+        id: view.findings[1].id,
+        problem: ' 第一个问题 ',
+      }),
+      /同一条 finding 已存在/,
+    );
+    const after = await harness.review(1);
+    assert.equal(after.findings[1].problem, '第二个问题');
+    assert.equal(after.revision, view.revision, 'a rejected update writes nothing');
+  } finally {
+    await harness.dispose();
+  }
+});
