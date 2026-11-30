@@ -47,7 +47,7 @@ git checkout -b feat/findings-single-source main
 
 - [ ] **Step 2: 跑全量测试确认基线**
 
-Run: `pnpm test`
+Run: `node scripts/stamp.js --check && node --test tests/*.test.js`
 Expected: 全部通过；`chunk stamp matches`。若基线本身失败，先停下修基线，不要带病重构。
 
 - [ ] **Step 3: 记录基线**
@@ -66,6 +66,7 @@ Expected: 只有 `.playwright-mcp/`、`gwork-architecture-preview.png` 等未跟
 
 **Files:**
 - Create: `review-model.js`
+- Modify: `package.json`（`files` 加入 `review-model.js`）
 - Test: `tests/review-model.test.js`
 
 - [ ] **Step 1: 写失败测试**
@@ -118,19 +119,42 @@ test('matchFindings reuses ids by explicit id, exact problem and similarity', ()
   const existing = [
     { id: 'f-11111111', file: 'src/a.js', line: 1, severity: 'block', problem: '空指针会崩', fix: '判空' },
     { id: 'f-22222222', file: 'src/a.js', line: 2, severity: 'suggest', problem: '补测试', fix: '' },
+    { id: 'f-33333333', file: 'src/a.js', line: 5, severity: 'suggest', problem: '补集成测试', fix: '' },
   ];
   const matched = matchFindings(existing, [
     { id: 'f-11111111', file: 'src/a.js', line: 1, severity: 'block', problem: '空指针会崩', fix: '判空' },
     { id: null, file: 'src/a.js', line: 2, severity: 'suggest', problem: '补测试', fix: '' },
     { id: null, file: 'src/a.js', line: 9, severity: 'block', problem: '空指针会崩溃', fix: '判空' },
+    { id: null, file: 'src/a.js', line: 6, severity: 'suggest', problem: '补集成测试用例', fix: '' },
     { id: null, file: 'src/a.js', line: 4, severity: 'suggest', problem: '新问题', fix: '' },
   ], changed, 'src/a.js');
   assert.deepEqual(matched.map((item) => item.id), [
     'f-11111111',
     'f-22222222',
-    'f-22222222',
+    findingId('src/a.js', '空指针会崩溃'),
+    'f-33333333',
     findingId('src/a.js', '新问题'),
   ]);
+});
+
+test('validateFinding rejects a non-string file', () => {
+  assert.throws(() => validateFinding({ file: 42, severity: 'block', problem: 'x' }, changed), /file/);
+});
+
+test('matchFindings never crosses file scopes; whole-PR only matches whole-PR', () => {
+  const existingB = [{ id: 'f-bbbb', file: 'src/b.js', line: 1, severity: 'suggest', problem: '补测试', fix: '' }];
+  const cross = matchFindings(existingB, [
+    { id: 'f-bbbb', file: 'src/a.js', line: 1, severity: 'suggest', problem: '补测试', fix: '' },
+  ], changed, 'src/a.js');
+  assert.deepEqual(cross.map((item) => item.id), [findingId('src/a.js', '补测试')]);
+
+  const whole = [{ id: 'f-whole', file: '', line: 0, severity: 'suggest', problem: '缺迁移', fix: '' }];
+  const matchedWhole = matchFindings(whole, [
+    { id: null, file: '', line: 0, severity: 'suggest', problem: '缺迁移', fix: '' },
+  ], changed, '');
+  assert.deepEqual(matchedWhole.map((item) => item.id), ['f-whole']);
+
+  assert.throws(() => matchFindings([], [], changed, undefined), /作用域/);
 });
 
 test('matchFindings rejects duplicate normalized problem in one write', () => {
@@ -226,6 +250,9 @@ export function findingId(file, problem) {
  */
 export function validateFinding(input, changedFiles) {
   if (input === null || typeof input !== 'object') throw new ModelError('finding 必须是对象');
+  if (input.file !== undefined && input.file !== null && typeof input.file !== 'string') {
+    throw new ModelError(`file 必须是字符串：${String(input.file)}`);
+  }
   const file = typeof input.file === 'string' ? input.file.trim() : '';
   if (file !== '' && !changedFiles.has(file)) {
     throw new ModelError(`file 不在变更文件里：${file}`);
@@ -278,19 +305,23 @@ function similarity(left, right) {
  * Order: explicit id -> exact normalized problem -> best similarity >= 0.62 -> new id.
  */
 export function matchFindings(existing, incoming, changedFiles, file) {
+  if (typeof file !== 'string') throw new ModelError('matchFindings 需要文件作用域');
+  const pool = (Array.isArray(existing) ? existing : [])
+    .filter((item) => item.file === file);
   const used = new Set();
   const byId = new Map();
   const byProblem = new Map();
-  for (const item of Array.isArray(existing) ? existing : []) {
+  for (const item of pool) {
     byId.set(item.id, item);
-    const key = normalizeProblem(item.problem);
+    const key = `${item.file}\u0000${normalizeProblem(item.problem)}`;
     if (!byProblem.has(key)) byProblem.set(key, []);
     byProblem.get(key).push(item);
   }
   const seenProblems = new Set();
   return (Array.isArray(incoming) ? incoming : []).map((raw) => {
     const candidate = validateFinding(raw, changedFiles);
-    const key = normalizeProblem(candidate.problem);
+    if (candidate.file !== file) throw new ModelError(`finding 的 file 与作用域不一致：${candidate.file}`);
+    const key = `${candidate.file}\u0000${normalizeProblem(candidate.problem)}`;
     if (seenProblems.has(key)) throw new ModelError(`同一次写入内重复的 finding：${candidate.problem}`);
     seenProblems.add(key);
     let match = null;
@@ -304,7 +335,7 @@ export function matchFindings(existing, incoming, changedFiles, file) {
     if (match === null) {
       let best = null;
       let bestScore = 0;
-      for (const item of Array.isArray(existing) ? existing : []) {
+      for (const item of pool) {
         if (used.has(item.id)) continue;
         const score = similarity(item.problem, candidate.problem);
         if (score >= 0.62 && score > bestScore) {
@@ -362,10 +393,15 @@ export function coverageOf(analyses, files) {
 Run: `node --test tests/review-model.test.js`
 Expected: PASS（9 个测试）。
 
-- [ ] **Step 5: 提交**
+- [ ] **Step 5: 打包清单与提交**
+
+把 `"review-model.js"` 加入 `package.json` 的 `files`，然后：
+
+Run: `npm pack --dry-run | grep review-model`
+Expected: 输出包含 `review-model.js`。
 
 ```bash
-git add review-model.js tests/review-model.test.js
+git add review-model.js package.json tests/review-model.test.js
 git commit -m "feat(model): add finding identity, validation and derived verdict"
 ```
 
@@ -509,6 +545,8 @@ test('allPublished and currentFeedback read from rounds', () => {
 });
 ```
 
+> Review 补充的断言（已落到 `tests/review-model.test.js`）：`baselineRound === 0` 返回 null；`baselineRound > 0` 且空 baseline 仍返回结构，并把当前 findings 全列为 `newFindings`；still-open 缺 `currentFindingId` 抛错；fixed/undetermined 带 `currentFindingId` 抛错；非字符串 `evidence` 抛错；默认排序的 file/line/id tiebreak；`entries: []` 返回空数组。
+
 - [ ] **Step 2: 运行测试确认失败**
 
 Run: `node --test tests/review-model.test.js`
@@ -525,11 +563,12 @@ function defaultEntryOrder(findings, order) {
     .sort((a, b) => weight(a.severity) - weight(b.severity)
       || (rank.get(a.file) ?? Number.MAX_SAFE_INTEGER) - (rank.get(b.file) ?? Number.MAX_SAFE_INTEGER)
       || a.line - b.line
-      || a.id.localeCompare(b.id));
+      || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
 
 /** Validate explicit entries: existing finding id, no duplicate id. */
 export function validateEntries(entries, findings) {
+  if (!Array.isArray(entries)) throw new ModelError('entries 必须是数组或 null');
   const ids = new Set((Array.isArray(findings) ? findings : []).map((item) => item.id));
   const seen = new Set();
   const output = [];
@@ -590,7 +629,7 @@ export function conclusionViewOf(conclusion, findings, order = []) {
   return {
     verdict: verdictOf(findings),
     summary: typeof conclusion?.summary === 'string' ? conclusion.summary : '',
-    nextSteps: Array.isArray(conclusion?.nextSteps) ? conclusion.nextSteps : [],
+    nextSteps: Array.isArray(conclusion?.nextSteps) ? [...conclusion.nextSteps] : [],
     all: resolved.all,
     blockers: resolved.blockers,
     suggestions: resolved.suggestions,
@@ -613,8 +652,15 @@ export function validateResolutions(resolutions, baselineFindings, currentFindin
     if (!RESOLUTION_STATUSES.includes(item.status)) {
       throw new ModelError(`resolution status 必须是 fixed / still-open / undetermined：${String(item.status)}`);
     }
-    if (item.currentFindingId !== undefined && !current.has(item.currentFindingId)) {
-      throw new ModelError(`currentFindingId 不存在：${String(item.currentFindingId)}`);
+    if (item.status === 'still-open') {
+      if (typeof item.currentFindingId !== 'string' || !current.has(item.currentFindingId)) {
+        throw new ModelError(`still-open 必须带存在的 currentFindingId：${String(item.currentFindingId)}`);
+      }
+    } else if (item.currentFindingId !== undefined) {
+      throw new ModelError('只有 still-open 可以带 currentFindingId');
+    }
+    if (item.evidence !== undefined && typeof item.evidence !== 'string') {
+      throw new ModelError('evidence 必须是字符串');
     }
     const evidence = typeof item.evidence === 'string' ? item.evidence.trim() : '';
     if (evidence.length > MAX_EVIDENCE_CHARS) throw new ModelError(`evidence 超过 ${MAX_EVIDENCE_CHARS} 字`);
@@ -630,9 +676,11 @@ export function validateResolutions(resolutions, baselineFindings, currentFindin
 
 /** Previous baseline + resolutions -> resolved / stillOpen / undetermined / new. */
 export function deltaOf({ baselineRound, baselineFindings, resolutions, currentFindings }) {
+  if (!Number.isInteger(baselineRound) || baselineRound <= 0) return null;
   const baseline = Array.isArray(baselineFindings) ? baselineFindings : [];
-  if (baseline.length === 0) return null;
-  const byPrevious = new Map((Array.isArray(resolutions) ? resolutions : []).map((item) => [item.previousFindingId, item]));
+  const current = Array.isArray(currentFindings) ? currentFindings : [];
+  const list = Array.isArray(resolutions) ? resolutions : [];
+  const byPrevious = new Map(list.map((item) => [item.previousFindingId, item]));
   const resolved = [];
   const stillOpen = [];
   const undetermined = [];
@@ -646,15 +694,10 @@ export function deltaOf({ baselineRound, baselineFindings, resolutions, currentF
       resolved.push(finding);
       continue;
     }
-    stillOpen.push({ ...finding, currentFindingId: resolution.currentFindingId ?? null });
+    stillOpen.push({ ...finding, currentFindingId: resolution.currentFindingId });
   }
-  const linked = new Set(
-    (Array.isArray(resolutions) ? resolutions : [])
-      .map((item) => item.currentFindingId)
-      .filter((id) => typeof id === 'string'),
-  );
-  const newFindings = (Array.isArray(currentFindings) ? currentFindings : [])
-    .filter((item) => !linked.has(item.id));
+  const linked = new Set(list.map((item) => item.currentFindingId).filter((id) => typeof id === 'string'));
+  const newFindings = current.filter((item) => !linked.has(item.id));
   return { baselineRound, resolved, stillOpen, undetermined, newFindings };
 }
 
@@ -835,6 +878,7 @@ Expected: FAIL，报 `Cannot find module '../review-migrate.js'`。
  */
 import {
   ModelError,
+  coverageOf,
   findingId,
   normalizeProblem,
   verdictOf,
@@ -871,11 +915,13 @@ function analysisOf(entry) {
 }
 
 function findingFromIssue(file, issue, counters) {
+  const problem = typeof issue?.point === 'string' ? issue.point.trim() : '';
+  if (problem === '') return null;
   return {
     file,
     line: Number.isInteger(issue?.line) && issue.line > 0 ? issue.line : 0,
     severity: oldSeverity(issue?.severity, counters),
-    problem: typeof issue?.point === 'string' ? issue.point.trim() : '',
+    problem,
     fix: typeof issue?.suggestion === 'string' ? issue.suggestion.trim() : '',
   };
 }
@@ -889,7 +935,24 @@ export function migrateRecord(saved, key) {
     throw new ModelError('needs-re-review: 无法构造审查记录');
   }
   const number = Number(saved.number ?? key);
-  if (!Number.isFinite(number)) throw new ModelError('needs-re-review: 记录缺少 PR 编号');
+  if (!Number.isInteger(number) || number <= 0) throw new ModelError('needs-re-review: 记录缺少 PR 编号');
+  if (saved.files !== undefined && !Array.isArray(saved.files)) throw new ModelError('needs-re-review: files 必须是数组');
+  if (saved.explanations !== undefined && !Array.isArray(saved.explanations)) throw new ModelError('needs-re-review: explanations 必须是数组');
+  if (saved.report !== undefined && saved.report !== null && (typeof saved.report !== 'object' || Array.isArray(saved.report))) throw new ModelError('needs-re-review: report 必须是对象');
+  if (saved.conclusion !== undefined && saved.conclusion !== null && (typeof saved.conclusion !== 'object' || Array.isArray(saved.conclusion))) throw new ModelError('needs-re-review: conclusion 必须是对象');
+  if (saved.roundHistory !== undefined && !Array.isArray(saved.roundHistory)) throw new ModelError('needs-re-review: roundHistory 必须是数组');
+  if (saved.published !== undefined && !Array.isArray(saved.published)) throw new ModelError('needs-re-review: published 必须是数组');
+  if (saved.feedback !== undefined && saved.feedback !== null && (typeof saved.feedback !== 'object' || Array.isArray(saved.feedback))) throw new ModelError('needs-re-review: feedback 必须是对象');
+  if (Array.isArray(saved.files) && saved.files.some((file) => file === null || typeof file !== 'object' || Array.isArray(file) || typeof file.path !== 'string')) {
+    throw new ModelError('needs-re-review: files 每项需要 path');
+  }
+  if (Array.isArray(saved.published) && saved.published.some((entry) => entry === null || typeof entry !== 'object' || Array.isArray(entry) || !Number.isFinite(entry.id))) {
+    throw new ModelError('needs-re-review: published 每项需要 id');
+  }
+  if (saved.report?.risks !== undefined && !Array.isArray(saved.report.risks)) throw new ModelError('needs-re-review: report.risks 必须是数组');
+  if (saved.conclusion?.blockers !== undefined && !Array.isArray(saved.conclusion.blockers)) throw new ModelError('needs-re-review: conclusion.blockers 必须是数组');
+  if (saved.conclusion?.suggestions !== undefined && !Array.isArray(saved.conclusion.suggestions)) throw new ModelError('needs-re-review: conclusion.suggestions 必须是数组');
+  if (saved.feedback?.comments !== undefined && !Array.isArray(saved.feedback.comments)) throw new ModelError('needs-re-review: feedback.comments 必须是数组');
   const files = Array.isArray(saved.files) ? saved.files : [];
   const counters = { defaultedSeverity: 0 };
   const findings = [];
@@ -901,7 +964,7 @@ export function migrateRecord(saved, key) {
     for (const issue of Array.isArray(entry.explanation?.issues) ? entry.explanation.issues : []) {
       if (issue === null || typeof issue !== 'object') continue;
       const candidate = findingFromIssue(entry.file, issue, counters);
-      if (candidate.problem === '') continue;
+      if (candidate === null) continue;
       pushFinding(findings, seen, candidate);
     }
   }
@@ -928,6 +991,7 @@ export function migrateRecord(saved, key) {
     if (!byProblem.has(key2)) byProblem.set(key2, []);
     byProblem.get(key2).push(finding);
   }
+  const seenEntryIds = new Set();
   const addEntry = (kind, item) => {
     if (item === null || typeof item !== 'object' || typeof item.point !== 'string' || item.point.trim() === '') return;
     const file = typeof item.file === 'string' ? item.file : '';
@@ -943,7 +1007,13 @@ export function migrateRecord(saved, key) {
         fix: '',
       };
       findings.push(finding);
+      const createdKey = `${finding.file}\u0000${normalizeProblem(finding.problem)}`;
+      if (!byProblem.has(createdKey)) byProblem.set(createdKey, []);
+      byProblem.get(createdKey).push(finding);
+      seen.add(createdKey);
     }
+    if (seenEntryIds.has(finding.id)) return;
+    seenEntryIds.add(finding.id);
     const entry = { findingId: finding.id };
     if (item.point.trim() !== finding.problem) entry.text = item.point.trim();
     entries.push(entry);
@@ -956,7 +1026,7 @@ export function migrateRecord(saved, key) {
     nextSteps: Array.isArray(oldConclusion?.nextSteps) ? oldConclusion.nextSteps : [],
     entries: entries.length === 0 ? null : entries,
   };
-  const coverage = { analyzed: analyses.size, total: files.length, unanalyzed: files.filter((file) => analyses.get(file.path)?.status !== 'done').map((file) => file.path) };
+  const coverage = coverageOf(analyses, files);
   const snapshot = {
     version: 1,
     createdAt: saved.conclusionAt || saved.finishedAt || saved.startedAt || Date.now(),
@@ -1346,7 +1416,7 @@ function restoreReviewRecord(saved, key) {
 
 - [ ] **Step 7: 运行测试**
 
-Run: `pnpm test`
+Run: `node scripts/stamp.js --check && node --test tests/*.test.js`
 Expected: 旧测试会大量失败（它们还在断言旧形状）。记录失败清单，Task 2.2–2.4 逐项替换；本任务提交前至少保证 `node --check index.js` 通过。
 
 Run: `node --check index.js`
@@ -3609,7 +3679,7 @@ git commit -m "feat(client): conclusion renders resolved finding references"
 
 - [ ] **Step 3: 全量测试**
 
-Run: `pnpm test`
+Run: `node scripts/stamp.js --check && node --test tests/*.test.js`
 Expected: 全部通过。若 `chunk stamp is stale`，运行 `node scripts/stamp.js` 后再跑。
 
 - [ ] **Step 4: 提交**
@@ -3638,7 +3708,7 @@ git commit -m "refactor: remove the duplicated conclusion and finding write path
 
 - [ ] **Step 3: 全量测试与 stamp**
 
-Run: `pnpm test`
+Run: `node scripts/stamp.js --check && node --test tests/*.test.js`
 Expected: 全部通过，`chunk stamp matches`。
 
 - [ ] **Step 4: 提交并开 PR**

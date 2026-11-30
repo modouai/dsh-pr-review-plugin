@@ -239,7 +239,7 @@ interface ReviewRecord {
 
 ### 5.1 Finding 身份与匹配
 
-- `id = 'f-' + sha1(file + '\u0000' + normalize(problem)).slice(0, 8)`，`normalize` 为小写、折叠空白、去首尾空白。
+- `id = 'f-' + FNV-1a(file + '\u0000' + normalize(problem)) 的 8 位十六进制`（与现有 `itemId` 同一哈希族；id 对用户不透明，只要求稳定），`normalize` 为小写、折叠空白、去首尾空白。
 - 单文件重写按顺序匹配已有 finding：
   1. 显式 `id` 且存在于该文件 → 复用；
   2. 同文件 `normalize(problem)` 完全相同 → 复用；
@@ -252,9 +252,9 @@ interface ReviewRecord {
 
 - `verdictOf(findings)`：见 4.3。
 - `coverageOf(record)`：`analyzed` = `analyses` 中 `status === 'done'` 的数量；`total` = 变更文件数；`unanalyzed` = 差集。
-- `deltaOf(record)`：resolutions 取当前轮最新快照；上一轮 baseline 取开新轮时冻结的上一轮 findings。
+- `deltaOf(record)`：resolutions 取当前轮最新快照；上一轮 baseline 取开新轮时冻结的上一轮 findings。`baselineRound === 0`（没有上一轮）才返回 `null`；上一轮存在但 findings 为空时仍返回结构，`resolved / stillOpen / undetermined` 为空、`newFindings` 为本轮全部 findings。
   - `resolved` = 上一轮 baseline 中 `resolution.status === 'fixed'` 的 finding；
-  - `stillOpen` = `still-open`，带 `currentFindingId` 链接（若有）；
+  - `stillOpen` = `still-open`，带 `currentFindingId` 链接；
   - `undetermined` = `undetermined` 或没有 resolution；
   - `new` = 当前 findings 中未被任何 `resolution.currentFindingId` 链接的条目。
   - 不做跨轮文本相似度匹配。
@@ -303,7 +303,7 @@ interface ReviewRecord {
 - `line` 为 ≥ 0 的整数。
 - `problem` 非空且 ≤ 500 字；`fix` ≤ 1000 字。
 - `entries`：`findingId` 存在、不重复；`text` ≤ 500 字；`hidden` 为布尔。
-- `resolutions`：`previousFindingId` 在上一轮 baseline 中；`status` 枚举内；`currentFindingId` 若给出必须存在；`evidence` ≤ 500 字。
+- `resolutions`：`previousFindingId` 在上一轮 baseline 中；`status` 枚举内；`status === 'still-open'` 必须带 `currentFindingId`，`fixed` / `undetermined` 不得带；`currentFindingId` 必须存在；`evidence` 若给出必须是字符串且 ≤ 500 字。
 - `includeIds` 只能引用非 hidden 条目；引用 hidden 条目报错。
 - 同一次写入内 `(file, normalize(problem))` 不重复。
 
@@ -400,13 +400,13 @@ interface ReviewRecord {
 | `conclusion.blockers` | `entries` + `findings` | 匹配已有 finding → entry 引用，`text` 取旧 point；匹配不到 → 新 finding（severity `block`）再引用 |
 | `conclusion.suggestions` | 同上 | severity `suggest` |
 | `report.verdict` / `conclusion.verdict` / `explanations.verdict` | 丢弃 | 由 findings 派生 |
-| `previousVerdicts`（index） | `resolutions` | index 映射到上一轮 baseline finding id |
+| `previousVerdicts`（index） | 丢弃 | 旧轮已折叠，`resolutions` 为空；`migration` 标记提示历史已折叠，下一轮由 Agent 重新判定 |
 | `humanItemIds` | 丢弃 | 原本只写不读 |
 | `focus` / `changes` | 丢弃 | 无读取方 |
 | `publishedItems` | 发布快照推导 | 不再单独存储 |
-| `feedback.states` | 保留原文，状态派生 | 能映射到 finding id 的保留映射，其余等 Agent 复审 |
+| `feedback.states` | 丢弃旧 states，保留 comments 原文 | 新状态由下一次复审的 `resolutions` 派生 |
 
-迁移成功的记录写 `migration = { from, at, defaultedSeverity }`；结构损坏、无法构造新记录的标记 `needs-re-review`，不静默当成已审查。
+迁移成功的记录写 `migration = { from, at, defaultedSeverity }`；结构损坏、无法构造新记录的标记 `needs-re-review`，不静默当成已审查。多轮 `roundHistory` 折叠为最新一轮，旧轮次不合成快照。
 
 ## 10. 测试与验收
 
