@@ -39,6 +39,9 @@ export function findingId(file, problem) {
  */
 export function validateFinding(input, changedFiles) {
   if (input === null || typeof input !== 'object') throw new ModelError('finding 必须是对象');
+  if (input.file !== undefined && input.file !== null && typeof input.file !== 'string') {
+    throw new ModelError(`file 必须是字符串：${String(input.file)}`);
+  }
   const file = typeof input.file === 'string' ? input.file.trim() : '';
   if (file !== '' && !changedFiles.has(file)) {
     throw new ModelError(`file 不在变更文件里：${file}`);
@@ -91,22 +94,22 @@ function similarity(left, right) {
  * Order: explicit id -> exact normalized problem -> best similarity >= 0.62 -> new id.
  */
 export function matchFindings(existing, incoming, changedFiles, file) {
-  const scope = typeof file === 'string' ? file : null;
-  const pool = (Array.isArray(existing) ? existing : [])
-    .filter((item) => scope === null || item.file === scope);
+  if (typeof file !== 'string') throw new ModelError('matchFindings 需要文件作用域');
+  const pool = (Array.isArray(existing) ? existing : []).filter((item) => item.file === file);
   const used = new Set();
   const byId = new Map();
   const byProblem = new Map();
   for (const item of pool) {
     byId.set(item.id, item);
-    const key = normalizeProblem(item.problem);
+    const key = `${item.file}\u0000${normalizeProblem(item.problem)}`;
     if (!byProblem.has(key)) byProblem.set(key, []);
     byProblem.get(key).push(item);
   }
   const seenProblems = new Set();
   return (Array.isArray(incoming) ? incoming : []).map((raw) => {
     const candidate = validateFinding(raw, changedFiles);
-    const key = normalizeProblem(candidate.problem);
+    if (candidate.file !== file) throw new ModelError(`finding 的 file 与作用域不一致：${candidate.file}`);
+    const key = `${candidate.file}\u0000${normalizeProblem(candidate.problem)}`;
     if (seenProblems.has(key)) throw new ModelError(`同一次写入内重复的 finding：${candidate.problem}`);
     seenProblems.add(key);
     let match = null;

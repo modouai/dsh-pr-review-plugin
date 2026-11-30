@@ -29,6 +29,7 @@ test('validateFinding rejects unknown severity, empty problem and unknown file',
   assert.throws(() => validateFinding({ file: 'src/a.js', line: 3, severity: 'blocker', problem: 'x' }, changed), /severity/);
   assert.throws(() => validateFinding({ file: 'src/a.js', line: 3, severity: 'block', problem: '' }, changed), /problem/);
   assert.throws(() => validateFinding({ file: 'src/zz.js', line: 3, severity: 'block', problem: 'x' }, changed), /变更文件/);
+  assert.throws(() => validateFinding({ file: 42, line: 3, severity: 'block', problem: 'x' }, changed), /file/);
   assert.deepEqual(
     validateFinding({ file: 'src/a.js', line: 3, severity: 'block', problem: ' 会崩 ', fix: ' 判空 ' }, changed),
     { id: null, file: 'src/a.js', line: 3, severity: 'block', problem: '会崩', fix: '判空' },
@@ -69,6 +70,26 @@ test('matchFindings rejects duplicate normalized problem in one write', () => {
     ], changed, 'src/a.js'),
     /重复/,
   );
+});
+
+test('matchFindings enforces a single-file scope', () => {
+  const crossFile = matchFindings(
+    [{ id: 'f-bbbb', file: 'src/b.js', line: 1, severity: 'block', problem: '空指针会崩', fix: '' }],
+    [{ id: 'f-bbbb', file: 'src/a.js', line: 1, severity: 'block', problem: '空指针会崩', fix: '' }],
+    changed,
+    'src/a.js',
+  );
+  assert.deepEqual(crossFile.map((item) => item.id), [findingId('src/a.js', '空指针会崩')]);
+
+  const wholePr = matchFindings(
+    [{ id: 'f-cccc', file: '', line: 0, severity: 'suggest', problem: '缺迁移', fix: '' }],
+    [{ id: null, file: '', line: 0, severity: 'suggest', problem: '缺迁移', fix: '' }],
+    changed,
+    '',
+  );
+  assert.deepEqual(wholePr.map((item) => item.id), ['f-cccc']);
+
+  assert.throws(() => matchFindings([], [], changed, undefined), ModelError);
 });
 
 test('verdictOf is block > suggest > pass', () => {
