@@ -183,7 +183,7 @@ function defaultEntryOrder(findings, order) {
     .sort((a, b) => weight(a.severity) - weight(b.severity)
       || (rank.get(a.file) ?? Number.MAX_SAFE_INTEGER) - (rank.get(b.file) ?? Number.MAX_SAFE_INTEGER)
       || a.line - b.line
-      || a.id.localeCompare(b.id));
+      || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
 
 /** Validate explicit entries: existing finding id, no duplicate id. */
@@ -251,7 +251,7 @@ export function conclusionViewOf(conclusion, findings, order = []) {
   return {
     verdict: verdictOf(findings),
     summary: typeof conclusion?.summary === 'string' ? conclusion.summary : '',
-    nextSteps: Array.isArray(conclusion?.nextSteps) ? conclusion.nextSteps : [],
+    nextSteps: Array.isArray(conclusion?.nextSteps) ? [...conclusion.nextSteps] : [],
     all: resolved.all,
     blockers: resolved.blockers,
     suggestions: resolved.suggestions,
@@ -277,6 +277,15 @@ export function validateResolutions(resolutions, baselineFindings, currentFindin
     if (item.currentFindingId !== undefined && !current.has(item.currentFindingId)) {
       throw new ModelError(`currentFindingId 不存在：${String(item.currentFindingId)}`);
     }
+    if (item.status === 'still-open' && typeof item.currentFindingId !== 'string') {
+      throw new ModelError('still-open 必须关联 currentFindingId');
+    }
+    if (item.status !== 'still-open' && item.currentFindingId !== undefined) {
+      throw new ModelError(`${item.status} 不能携带 currentFindingId`);
+    }
+    if (item.evidence !== undefined && typeof item.evidence !== 'string') {
+      throw new ModelError('evidence 必须是字符串');
+    }
     const evidence = typeof item.evidence === 'string' ? item.evidence.trim() : '';
     if (evidence.length > MAX_EVIDENCE_CHARS) throw new ModelError(`evidence 超过 ${MAX_EVIDENCE_CHARS} 字`);
     output.push({
@@ -291,9 +300,11 @@ export function validateResolutions(resolutions, baselineFindings, currentFindin
 
 /** Previous baseline + resolutions -> resolved / stillOpen / undetermined / new. */
 export function deltaOf({ baselineRound, baselineFindings, resolutions, currentFindings }) {
+  if (!Number.isInteger(baselineRound) || baselineRound <= 0) return null;
   const baseline = Array.isArray(baselineFindings) ? baselineFindings : [];
-  if (baseline.length === 0) return null;
-  const byPrevious = new Map((Array.isArray(resolutions) ? resolutions : []).map((item) => [item.previousFindingId, item]));
+  const current = Array.isArray(currentFindings) ? currentFindings : [];
+  const list = Array.isArray(resolutions) ? resolutions : [];
+  const byPrevious = new Map(list.map((item) => [item.previousFindingId, item]));
   const resolved = [];
   const stillOpen = [];
   const undetermined = [];
@@ -310,12 +321,11 @@ export function deltaOf({ baselineRound, baselineFindings, resolutions, currentF
     stillOpen.push({ ...finding, currentFindingId: resolution.currentFindingId ?? null });
   }
   const linked = new Set(
-    (Array.isArray(resolutions) ? resolutions : [])
+    list
       .map((item) => item.currentFindingId)
       .filter((id) => typeof id === 'string'),
   );
-  const newFindings = (Array.isArray(currentFindings) ? currentFindings : [])
-    .filter((item) => !linked.has(item.id));
+  const newFindings = current.filter((item) => !linked.has(item.id));
   return { baselineRound, resolved, stillOpen, undetermined, newFindings };
 }
 

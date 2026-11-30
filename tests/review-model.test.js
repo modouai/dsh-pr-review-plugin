@@ -206,6 +206,18 @@ test('validateResolutions checks baseline ids, status and current links', () => 
   assert.throws(() => validateResolutions([
     { previousFindingId: 'f-old', status: 'fixed', evidence: 'x'.repeat(501) },
   ], baseline, current), /evidence/);
+  assert.throws(() => validateResolutions([
+    { previousFindingId: 'f-old', status: 'still-open' },
+  ], baseline, current), /currentFindingId/);
+  assert.throws(() => validateResolutions([
+    { previousFindingId: 'f-old', status: 'fixed', currentFindingId: 'f-new' },
+  ], baseline, current), /currentFindingId/);
+  assert.throws(() => validateResolutions([
+    { previousFindingId: 'f-old', status: 'undetermined', currentFindingId: 'f-new' },
+  ], baseline, current), /currentFindingId/);
+  assert.throws(() => validateResolutions([
+    { previousFindingId: 'f-old', status: 'fixed', evidence: 42 },
+  ], baseline, current), /evidence/);
 });
 
 test('deltaOf uses resolutions and lists unlinked current findings as new', () => {
@@ -229,7 +241,17 @@ test('deltaOf uses resolutions and lists unlinked current findings as new', () =
   assert.deepEqual(delta.undetermined.map((item) => item.id), ['f-3']);
   assert.deepEqual(delta.newFindings.map((item) => item.id), ['f-5']);
 
-  assert.equal(deltaOf({ baselineRound: 1, baselineFindings: [], resolutions: [], currentFindings }), null);
+  assert.equal(deltaOf({ baselineRound: 0, baselineFindings: [], resolutions: [], currentFindings }), null);
+  assert.equal(deltaOf({ baselineRound: undefined, baselineFindings, resolutions: [], currentFindings }), null);
+
+  const emptyBaseline = deltaOf({ baselineRound: 1, baselineFindings: [], resolutions: [], currentFindings });
+  assert.deepEqual(emptyBaseline, {
+    baselineRound: 1,
+    resolved: [],
+    stillOpen: [],
+    undetermined: [],
+    newFindings: currentFindings,
+  });
 
   const similar = deltaOf({
     baselineRound: 1,
@@ -329,4 +351,24 @@ test('allPublished and currentFeedback read from rounds', () => {
   assert.deepEqual(allPublished(record).map((item) => item.id), [1, 2]);
   assert.equal(currentFeedback(record), null);
   assert.equal(currentFeedback({ rounds: [{ published: [], feedback: { comments: [{ id: 1 }] } }] }).comments[0].id, 1);
+});
+
+test('resolveEntries orders the default list by severity, reading order, line and id', () => {
+  const list = [
+    { id: 'f-z', file: 'src/a.js', line: 5, severity: 'suggest', problem: 'z', fix: '' },
+    { id: 'f-b', file: 'src/b.js', line: 1, severity: 'block', problem: 'b', fix: '' },
+    { id: 'f-a', file: 'src/a.js', line: 2, severity: 'suggest', problem: 'a', fix: '' },
+    { id: 'f-y', file: 'src/a.js', line: 5, severity: 'suggest', problem: 'y', fix: '' },
+    { id: 'f-x', file: 'src/c.js', line: 1, severity: 'suggest', problem: 'x', fix: '' },
+  ];
+  const order = [{ file: 'src/b.js' }, { file: 'src/c.js' }, { file: 'src/a.js' }];
+  const resolved = resolveEntries({ summary: '', nextSteps: [], entries: null }, list, order);
+  assert.deepEqual(resolved.all.map((item) => item.findingId), ['f-b', 'f-x', 'f-a', 'f-y', 'f-z']);
+});
+
+test('resolveEntries treats an explicit empty array as no entries', () => {
+  const resolved = resolveEntries({ summary: '', nextSteps: [], entries: [] }, findings);
+  assert.deepEqual(resolved.all, []);
+  assert.deepEqual(resolved.blockers, []);
+  assert.deepEqual(resolved.suggestions, []);
 });
