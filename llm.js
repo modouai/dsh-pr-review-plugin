@@ -1,10 +1,11 @@
 /**
  * Model calls and prompts for the PR review plugin.
  *
- * The plugin calls the Host `llm` service directly (no Agent session) and asks
- * for strict JSON so the browser half can render a typed shape. Explanations
- * are deep by design: the model walks the changed logic hunk by hunk instead of
- * only summarizing the diff.
+ * The review itself runs in a read-only Agent session that writes back through the
+ * `review_*` tools; this module builds the Agent/chat prompts, parses the chat reply
+ * into typed finding/conclusion ops, and renders the published comment. Explanations
+ * are deep by design: the Agent walks the changed logic hunk by hunk instead of only
+ * summarizing the diff.
  */
 
 import { fragment, renderPrompt } from './prompts.js';
@@ -281,50 +282,19 @@ function checkedOps(raw, allowed, label) {
 export function parseChatReply(raw) {
   const fallback = String(raw ?? '').trim();
   const parsed = extractJson(raw);
-  if (parsed === null || typeof parsed.answer !== 'string') {
+  if (parsed === null || typeof parsed !== 'object') {
     return { answer: fallback, findingOps: [], conclusionOps: [] };
   }
-  return {
-    answer: parsed.answer.trim(),
-    findingOps: checkedOps(parsed.findingOps, FINDING_OPS, 'findingOps'),
-    conclusionOps: checkedOps(parsed.conclusionOps, CONCLUSION_OPS, 'conclusionOps'),
-  };
-}
-
-const VERDICTS = new Set(['block', 'suggest', 'pass']);
-
-/** Clamp one verdict to the known set; unknown values fall back (never trust a model enum). */
-export function normalizeVerdict(value, fallback = 'suggest') {
-  return VERDICTS.has(value) ? value : fallback;
-}
-
-/**
- * How much of the changed-file list has a finished per-file explanation.
- * `explanations` accepts the record's Map (path → entry or explanation), an array
- * of {file}, or a plain object keyed by path.
- */
-export function conclusionCoverage(explanations, files) {
-  const fileList = (Array.isArray(files) ? files : [])
-    .map((file) => (typeof file === 'string' ? file : file?.path))
-    .filter((file) => typeof file === 'string' && file !== '');
-  const analyzedPaths = new Set();
-  const accept = (filePath, value) => {
-    if (typeof filePath !== 'string' || filePath === '') return;
-    if (value === null || value === undefined) return;
-    if (typeof value === 'object' && typeof value.status === 'string' && value.status !== 'done') return;
-    analyzedPaths.add(filePath);
-  };
-  if (explanations instanceof Map) {
-    for (const [filePath, value] of explanations) accept(filePath, value);
-  } else if (Array.isArray(explanations)) {
-    for (const value of explanations) {
-      if (value !== null && typeof value === 'object') accept(value.file, value);
-    }
-  } else if (explanations !== null && typeof explanations === 'object') {
-    for (const filePath of Object.keys(explanations)) accept(filePath, explanations[filePath]);
+  const findingOps = checkedOps(parsed.findingOps, FINDING_OPS, 'findingOps');
+  const conclusionOps = checkedOps(parsed.conclusionOps, CONCLUSION_OPS, 'conclusionOps');
+  if (typeof parsed.answer === 'string') {
+    return { answer: parsed.answer.trim(), findingOps, conclusionOps };
   }
-  const unanalyzed = fileList.filter((filePath) => !analyzedPaths.has(filePath));
-  return { analyzed: fileList.length - unanalyzed.length, total: fileList.length, unanalyzed };
+  // A contract miss on `answer` must not throw away otherwise valid mutations.
+  if (findingOps.length > 0 || conclusionOps.length > 0) {
+    return { answer: '', findingOps, conclusionOps };
+  }
+  return { answer: fallback, findingOps: [], conclusionOps: [] };
 }
 
 const COMMENT_VERDICT_LABELS = {

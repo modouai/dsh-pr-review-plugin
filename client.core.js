@@ -516,6 +516,7 @@ window.__ModuleLoader__.load({
         file: text(raw?.file),
         point: text(raw?.point),
         line: Number.isFinite(raw?.line) && raw.line > 0 ? Math.floor(raw.line) : 0,
+        hidden: raw?.hidden === true,
       };
     }
 
@@ -532,12 +533,30 @@ window.__ModuleLoader__.load({
       return Array.isArray(items) && items.length > 0 && items.every((item) => item.id !== '');
     }
 
+    /** Default publish selection: visible items only; hidden entries are never included. */
+    function defaultSelectedIdsOf(items) {
+      if (!Array.isArray(items)) return [];
+      return items.filter((item) => item.hidden !== true).map((item) => item.id);
+    }
+
     /** Publish `includeIds`: only a dialog selection the host can honour is sent. */
     function selectionIncludeIds(preview) {
       if (preview === null || preview === undefined) return null;
       if (preview.selectionSupported !== true) return null;
       if (!Array.isArray(preview.selectedIds)) return null;
-      return preview.selectedIds.slice();
+      const hidden = new Set(
+        (Array.isArray(preview.items) ? preview.items : [])
+          .filter((item) => item.hidden === true)
+          .map((item) => item.id),
+      );
+      return preview.selectedIds.filter((id) => !hidden.has(id));
+    }
+
+    /** True while the server has not frozen a conclusion view for the current round. */
+    function conclusionViewMissing(review) {
+      return review !== null
+        && review !== undefined
+        && (review.conclusionView === null || review.conclusionView === undefined);
     }
 
     /** `/comment/preview` body: `includeIds` only when a real selection exists. */
@@ -1143,7 +1162,8 @@ window.__ModuleLoader__.load({
         isRoundVersionPublished, previewConflictOf, roundPillOf, panelSizing, clampColumnWidth,
         sidebarReviewAddress, parseSidebarReviewAddress, actionsBridge, fileContentCache,
         fileContentKey, STAGE_KEY, scrollToNewLine, fileLineLabel, previewItemsOf,
-        previewSelectionSupported, selectionIncludeIds, buildPreviewBody, buildPublishBody, text,
+        previewSelectionSupported, defaultSelectedIdsOf, selectionIncludeIds, conclusionViewMissing,
+        buildPreviewBody, buildPublishBody, text,
         severityLabel, STATUS_KEY, cleanStepTitle,
         parseUnifiedDiff, mapWalkthroughToHunks, hunkRange, CSS,
         findingKey, FEEDBACK_LABEL_KEYS, VerdictPill, Btn, RefreshIcon, FileRow, isAnalyzing,

@@ -18,6 +18,7 @@ window.__ModuleLoader__.load({
         api, postJson, reviewAskContext, scrollToNewLine, formatClock, cleanStepTitle,
         severityLabel, text, CSS, Btn, panelSizing, clampColumnWidth, actionsBridge,
         shouldShowReviewButton, derivePhase, shouldAutoSwitchPhase, staleInfoOf, versionsOf,
+        conclusionViewMissing,
       } = core;
       const {
         DetailHeader, TopBar,
@@ -366,10 +367,12 @@ window.__ModuleLoader__.load({
         // the page never fights the reviewer with background traffic either way.
         React.useEffect(() => {
           if (mode !== 'conclusion') return;
-          if (review === null || review.conclusion === null || review.conclusion === undefined) return;
+          // The server sends conclusionView: null until a snapshot is frozen; prefetching before
+          // that would hit /comment/preview and surface a "generate a conclusion first" error.
+          if (!conclusionViewMissing(review)) return;
           if (preview !== null || previewBusy === true || publishError !== '') return;
           void requestPreview({ quiet: true });
-        }, [mode, review, preview, previewBusy, publishError, requestPreview]);
+        }, [mode, review, preview, previewBusy, publishError, requestPreview, conclusionViewMissing]);
 
         // Scroll the rendered diff to the clicked conclusion item's new-side line. A line that
         // is outside the displayed hunks (or a host without line data) silently keeps the file open.
@@ -522,7 +525,7 @@ window.__ModuleLoader__.load({
           } else if (selectedPull !== null && selectedPull.headSha !== '' && selectedPull.headSha !== review.headSha) {
             roundKey = 'roundNewCommits';
             roundTone = 'pending';
-          } else if (review.conclusion === null || review.conclusion === undefined) {
+          } else if (conclusionViewMissing(review)) {
             roundKey = 'roundReportReady';
             roundTone = 'pending';
           } else {

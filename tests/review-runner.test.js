@@ -245,6 +245,69 @@ test('the task prompt includes the baseline findings, dismissed tombstones and a
   assert.match(prompt, /上一轮：第 1 轮，head old/);
 });
 
+test('a dismissed-only baseline reaches the prompt even without per-file analysis', async () => {
+  const record = fakeRecord(['src/a.js']);
+  record.round = 2;
+  record.rounds.push({
+    round: 2,
+    headSha: 'def',
+    startedAt: 0,
+    finishedAt: 0,
+    baseline: {
+      round: 1,
+      headSha: 'old',
+      findings: [],
+      dismissed: [
+        { id: 'f-gone', severity: 'suggest', file: 'src/a.js', problem: '已否决', line: 4 },
+      ],
+    },
+    snapshots: [],
+    published: [],
+    feedback: null,
+  });
+  let prompt = '';
+  const ctx = fakeCtx((message) => {
+    prompt = message.content[0].text;
+    completeReview(record);
+  });
+  await runnerFor(record, ctx, { reviewCoverageRetries: 0 }, { analyze: false }).start();
+  // Round 1 produced no findings, but the re-review still carries its context.
+  assert.match(prompt, /上一轮（第 1 轮）没有仍未解决的 finding/);
+  assert.match(prompt, /已被审核人否决/);
+  assert.match(prompt, /- f-gone \[suggest\] src\/a\.js:4 已否决/);
+  assert.match(prompt, /上一轮：第 1 轮，head old/);
+  // Only the per-file analysis instructions are skipped when autoAnalyze is off.
+  assert.match(prompt, /本轮只写总体报告/);
+  assert.equal(record.run.status, 'done');
+});
+
+test('an empty frozen summary still counts as a missing conclusion', async () => {
+  const record = fakeRecord(['src/a.js']);
+  const at = Date.now();
+  const conclusion = { summary: '', nextSteps: [], entries: null };
+  record.conclusion = conclusion;
+  record.rounds[0].snapshots.push({
+    version: 1,
+    createdAt: at,
+    source: 'model',
+    findings: [],
+    report: { summary: '', order: [] },
+    conclusion,
+    verdict: 'pass',
+    coverage: { analyzed: 0, total: 0, unanalyzed: [] },
+    resolutions: [],
+  });
+  const ctx = fakeCtx(() => {
+    record.report = { summary: '报告', order: [] };
+    record.reportUpdatedAt = Date.now();
+    // The conclusion was "written" after the run started, but with an empty summary.
+    record.conclusionUpdatedAt = Date.now();
+  });
+  await runnerFor(record, ctx, { reviewCoverageRetries: 0 }, { analyze: false }).start();
+  assert.equal(record.run.status, 'incomplete');
+  assert.deepEqual(record.run.missingSections, ['最终结论（review_update_conclusion）']);
+});
+
 test('task prompt includes PR body, finding ids and dismissed findings', async () => {
   const record = fakeRecord(['src/a.js']);
   record.pull = { number: 1, repo: 'acme/demo', platform: 'github', title: '标题', body: '描述正文' };

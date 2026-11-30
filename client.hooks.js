@@ -10,8 +10,8 @@ window.__ModuleLoader__.load({
     return function createHooks({ core }) {
       const {
         api, postJson, roundsOf, versionsOf, applyRoundSelection, buildPreviewBody,
-        buildPublishBody, previewItemsOf, previewSelectionSupported, selectionIncludeIds,
-        previewConflictOf, isAnalyzing, fileContentCache, fileContentKey,
+        buildPublishBody, previewItemsOf, previewSelectionSupported, defaultSelectedIdsOf,
+        selectionIncludeIds, previewConflictOf, isAnalyzing, fileContentCache, fileContentKey,
       } = core;
 
       /**
@@ -274,9 +274,8 @@ window.__ModuleLoader__.load({
           ? new Set(previous.selectedIds)
           : null;
         const selectedIds = selectionSupported
-          ? items
-            .filter((item) => previousSelected === null || previousSelected.has(item.id))
-            .map((item) => item.id)
+          ? defaultSelectedIdsOf(items)
+            .filter((id) => previousSelected === null || previousSelected.has(id))
           : [];
         return {
           markdown: typeof data?.markdown === 'string' ? data.markdown : (previous?.markdown ?? ''),
@@ -529,10 +528,11 @@ window.__ModuleLoader__.load({
         if (textValue === '') return;
         const path = mode === 'file' ? filePath : '';
         const result = await postJson(withRepo('/pr-review-api/chat'), { number, path, message: textValue });
-        const applied = Array.isArray(result.applied) ? result.applied : [];
+        // The host answers with the number of applied ops (0 when the reply only talks).
+        const applied = Number.isFinite(result.applied) ? result.applied : 0;
         const inFileScope = path !== '';
         setSuggestionNotice(
-          applied.length === 0 ? '' : `${t(inFileScope ? 'suggestionUpdated' : 'overviewUpdated')} ×${applied.length}`,
+          applied === 0 ? '' : `${t(inFileScope ? 'suggestionUpdated' : 'overviewUpdated')} ×${applied}`,
         );
         await loadReview(number);
       }, [filePath, mode, loadReview, t, historicalView]);

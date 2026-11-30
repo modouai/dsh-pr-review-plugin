@@ -180,8 +180,8 @@ window.__ModuleLoader__.load({
         const resolved = Array.isArray(delta.resolved) ? delta.resolved : [];
         const stillOpen = Array.isArray(delta.stillOpen) ? delta.stillOpen : [];
         const undetermined = Array.isArray(delta.undetermined) ? delta.undetermined : [];
-        const pending = Array.isArray(delta.pending) ? delta.pending : [];
-        const describe = (item) => `${text(item?.file) === '' ? '' : `${item.file} — `}${text(item?.point)}`;
+        const newFindings = Array.isArray(delta.newFindings) ? delta.newFindings : [];
+        const describe = (item) => `${text(item?.file) === '' ? '' : `${item.file} — `}${text(item?.problem)}`;
         return h(
           'div',
           null,
@@ -192,7 +192,11 @@ window.__ModuleLoader__.load({
             h(
               'div',
               { className: 'prr-subtle' },
-              `${fill(t('deltaBaseline'), { round: String(delta.baselineRound ?? '?') })}：${t('deltaResolved')} ${resolved.length} · ${t('deltaStillOpen')} ${stillOpen.length + undetermined.length}${pending.length > 0 ? ` · ${t('deltaPending')} ${pending.length}` : ''}`,
+              [
+                `${fill(t('deltaBaseline'), { round: String(delta.baselineRound ?? '?') })}：${t('deltaResolved')} ${resolved.length} · ${t('deltaStillOpen')} ${stillOpen.length}`,
+                undetermined.length > 0 ? ` · ${t('deltaUnjudged')} ${undetermined.length}` : '',
+                newFindings.length > 0 ? ` · ${t('deltaNewFindings')} ${newFindings.length}` : '',
+              ].join(''),
             ),
             resolved.length === 0
               ? null
@@ -209,7 +213,7 @@ window.__ModuleLoader__.load({
                   'ul',
                   { className: 'prr-delta-list' },
                   stillOpen.map((item, index) =>
-                    h('li', { key: `s-${index}` }, `${t('deltaStillOpen')}：${describe(item.previous ?? item)}`),
+                    h('li', { key: `s-${index}` }, `${t('deltaStillOpen')}：${describe(item)}`),
                   ),
                 ),
             undetermined.length === 0
@@ -221,13 +225,13 @@ window.__ModuleLoader__.load({
                     h('li', { key: `u-${index}` }, `${describe(item)}（${t('deltaUnjudged')}）`),
                   ),
                 ),
-            pending.length === 0
+            newFindings.length === 0
               ? null
               : h(
                   'ul',
                   { className: 'prr-delta-list' },
-                  pending.map((item, index) =>
-                    h('li', { key: `p-${index}` }, `${describe(item)}（${t('deltaPending')}）`),
+                  newFindings.map((item, index) =>
+                    h('li', { key: `n-${index}` }, `${t('deltaNewFindings')}：${describe(item)}`),
                   ),
                 ),
           ),

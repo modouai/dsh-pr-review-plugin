@@ -315,7 +315,7 @@ export CODEUP_TOKEN=...    # Codeup（也认 YUNXIAO_TOKEN）
 
 审查结果按仓库缓存在 `~/.dsh/pr-review/<platform>-<repo>.json`（`gitea` 与 `forgejo` 共用 `forgejo` 前缀，两个名字读同一份缓存）。所有结论版本与轮次历史都在缓存里，重启后仍可查看；diff 与文件内容按需重新拉取。
 
-每条记录只有一份 finding 列表（`findings` 数组）；逐文件分析与轮次快照只引用 finding id，不再保存 `explanations`、`publishedItems`、`humanItemIds`、`previousVerdicts` 等旧字段。severity 只在 finding 上（`block` / `suggest`），verdict、fileVerdicts、coverage、delta 与历史快照的 `view` 全部由服务端派生后下发，客户端不做推导。
+每条记录只有一份实时 finding 列表（`findings` 数组）；逐文件分析不引用 finding id，轮次快照则保存 findings 的冻结副本（连同 report、conclusion、verdict、coverage 与 resolutions），历史不会被实时列表改变。severity 只在 finding 上（`block` / `suggest`），verdict、fileVerdicts、coverage、delta 与历史快照的 `view` 全部由服务端派生后下发，客户端不做推导。
 
 缓存格式已随 finding 单一事实源升级：加载时只接受新形状（`findings` / `analyses` / `rounds` 都是数组），旧形状记录直接忽略（等同未审查），下次轮询会按新 head 重新审查；不做旧字段映射，也没有迁移分支。
 

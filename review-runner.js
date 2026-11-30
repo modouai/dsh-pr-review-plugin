@@ -29,26 +29,38 @@ function currentBaseline(record) {
 
 function baselinePrompt(record) {
   const baseline = currentBaseline(record);
-  if (baseline === null || baseline === undefined || baseline.findings.length === 0) return '';
-  const lines = [
-    `上一轮（第 ${baseline.round} 轮）的 finding：`,
-    ...baseline.findings.map((item) => {
+  if (baseline === null || baseline === undefined) return '';
+  const findings = Array.isArray(baseline.findings) ? baseline.findings : [];
+  const dismissed = Array.isArray(baseline.dismissed) ? baseline.dismissed : [];
+  const round = record.rounds?.[record.rounds.length - 1];
+  const feedback = round?.feedback;
+  const comments = feedback !== null && feedback !== undefined && Array.isArray(feedback.comments)
+    ? feedback.comments
+    : [];
+  const baselineRound = Number.isInteger(baseline.round) ? baseline.round : 0;
+  // A re-review carries context even when the previous round had no findings: dismissed
+  // tombstones and author replies must still reach the model.
+  if (baselineRound <= 0 && findings.length === 0 && dismissed.length === 0 && comments.length === 0) return '';
+  const lines = [];
+  if (findings.length === 0) {
+    if (baselineRound > 0) lines.push(`上一轮（第 ${baselineRound} 轮）没有仍未解决的 finding。`);
+  } else {
+    lines.push(`上一轮（第 ${baselineRound} 轮）的 finding：`);
+    for (const item of findings) {
       const line = Number.isInteger(item.line) && item.line > 0 ? `:${item.line}` : '';
-      return `- ${item.id} [${item.severity}] ${item.file ?? ''}${line} ${item.problem}`;
-    }),
-    '逐项写 resolutions：[{ previousFindingId, status, currentFindingId?, evidence }]。status 只能是 fixed / still-open / undetermined；只有读过当前 head 的代码或测试、确认修复才写 fixed；确认仍存在写 still-open 并用 currentFindingId 链接本轮 finding；无法确认写 undetermined。',
-  ];
-  if (baseline.dismissed.length > 0) {
+      lines.push(`- ${item.id} [${item.severity}] ${item.file ?? ''}${line} ${item.problem}`);
+    }
+    lines.push('逐项写 resolutions：[{ previousFindingId, status, currentFindingId?, evidence }]。status 只能是 fixed / still-open / undetermined；只有读过当前 head 的代码或测试、确认修复才写 fixed；确认仍存在写 still-open 并用 currentFindingId 链接本轮 finding；无法确认写 undetermined。');
+  }
+  if (dismissed.length > 0) {
     lines.push('以下 finding 已被审核人否决，不要重报；除非代码变化让它重新成立，并在 problem 里说明原因：');
-    for (const item of baseline.dismissed) {
+    for (const item of dismissed) {
       lines.push(`- ${item.id} [${item.severity}] ${item.file ?? ''}${item.line > 0 ? `:${item.line}` : ''} ${item.problem}`);
     }
   }
-  const round = record.rounds?.[record.rounds.length - 1];
-  const feedback = round?.feedback;
-  if (feedback !== null && feedback !== undefined && feedback.comments.length > 0) {
+  if (comments.length > 0) {
     lines.push('作者对上一份发布评论的回复（复审时逐项核对）：');
-    for (const comment of feedback.comments.slice(-5)) {
+    for (const comment of comments.slice(-5)) {
       lines.push(`- ${comment.author}：${comment.body.slice(0, 300)}`);
     }
   }
@@ -65,13 +77,13 @@ function taskPrompt(record, cwd, analyzeFiles, cwdNote, retryNote = '') {
     headSha: record.headSha ?? record.pull?.headSha ?? '',
     pullTitle: record.pull?.title ?? '',
     pullBody: record.pull?.body ?? '',
-    previousSection: baseline.findings.length > 0
+    previousSection: Number.isInteger(baseline.round) && baseline.round > 0
       ? `上一轮：第 ${baseline.round} 轮，head ${baseline.headSha || '（未知）'}。`
       : '这是首轮审查，没有上一轮 finding。',
     cwd,
     cwdNote: typeof cwdNote === 'string' && cwdNote !== '' ? cwdNote : '本轮工作区已检出 PR head。',
     scope,
-    baselineSection: analyzeFiles ? baselinePrompt(record) : '',
+    baselineSection: baselinePrompt(record),
     retrySection: typeof retryNote === 'string' ? retryNote : '',
     fileAnalysisStep: analyzeFiles
       ? '对每个文件：`review_get_file` / `review_get_diff` 获取 PR head 内容；按需读取调用方、定义、测试；分析后调用 `review_update_analysis` 写回叙述与 findings。'
@@ -101,7 +113,9 @@ function missingSectionsOf(record, beforeReportAt, beforeConclusionAt) {
   if (record.report === null || record.report === undefined || (record.reportUpdatedAt ?? 0) <= beforeReportAt) {
     missing.push('总体报告（review_update_report）');
   }
-  if (latestSnapshotOf(record) === null || (record.conclusionUpdatedAt ?? 0) <= beforeConclusionAt) {
+  const snapshot = latestSnapshotOf(record);
+  const summary = typeof snapshot?.conclusion?.summary === 'string' ? snapshot.conclusion.summary.trim() : '';
+  if (snapshot === null || summary === '' || (record.conclusionUpdatedAt ?? 0) <= beforeConclusionAt) {
     missing.push('最终结论（review_update_conclusion）');
   }
   return missing;

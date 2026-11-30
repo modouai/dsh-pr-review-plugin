@@ -12,23 +12,10 @@ import {
   buildChatPrompt,
   buildCommentMarkdown,
   callModel,
-  conclusionCoverage,
   extractJson,
-  normalizeVerdict,
   parseChatReply,
   platformLabel,
 } from '../llm.js';
-
-test('normalizeVerdict: keeps known verdicts and falls back on anything else', () => {
-  assert.equal(normalizeVerdict('block'), 'block');
-  assert.equal(normalizeVerdict('suggest'), 'suggest');
-  assert.equal(normalizeVerdict('pass'), 'pass');
-  assert.equal(normalizeVerdict('BLOCK'), 'suggest');
-  assert.equal(normalizeVerdict('nonsense'), 'suggest');
-  assert.equal(normalizeVerdict(undefined), 'suggest');
-  assert.equal(normalizeVerdict(null, 'pass'), 'pass');
-  assert.equal(normalizeVerdict('', 'block'), 'block');
-});
 
 test('buildCommentMarkdown: renders path:line, plain path, or no location', () => {
   const view = {
@@ -51,25 +38,6 @@ test('buildCommentMarkdown: renders path:line, plain path, or no location', () =
   assert.match(en, /1\. `src\/b\.js` — 无行号/);
   assert.match(en, /2\. 未定位条目/);
 });
-
-test('conclusionCoverage: counts finished explanations against the changed files', () => {
-  const explanations = new Map([
-    ['a.js', { status: 'done', explanation: { summary: 's' } }],
-    ['b.js', { status: 'error', explanation: null }],
-    ['c.js', { status: 'done', explanation: { summary: 's' } }],
-  ]);
-  const coverage = conclusionCoverage(explanations, [{ path: 'a.js' }, { path: 'b.js' }, { path: 'd.js' }]);
-  assert.deepEqual(coverage, { analyzed: 1, total: 3, unanalyzed: ['b.js', 'd.js'] });
-
-  // Plain string file lists and object/array explanation shapes are accepted too.
-  assert.deepEqual(
-    conclusionCoverage({ 'a.js': { status: 'done' } }, ['a.js', 'b.js']),
-    { analyzed: 1, total: 2, unanalyzed: ['b.js'] },
-  );
-  assert.deepEqual(conclusionCoverage([], []), { analyzed: 0, total: 0, unanalyzed: [] });
-});
-
-
 
 test('buildCommentMarkdown: zh footer, coverage, round title', () => {
   const view = {
@@ -293,6 +261,26 @@ test('parseChatReply reads findingOps and conclusionOps', () => {
   );
   assert.deepEqual(parseChatReply(JSON.stringify({ answer: 'a' })),
     { answer: 'a', findingOps: [], conclusionOps: [] });
+});
+
+test('parseChatReply keeps valid ops when the reply omits answer', () => {
+  assert.deepEqual(
+    parseChatReply(JSON.stringify({
+      findingOps: [{ op: 'removeFinding', id: 'f-1' }],
+      conclusionOps: [{ op: 'updateSummary', summary: 's' }],
+    })),
+    {
+      answer: '',
+      findingOps: [{ op: 'removeFinding', id: 'f-1' }],
+      conclusionOps: [{ op: 'updateSummary', summary: 's' }],
+    },
+  );
+  // A reply with neither answer nor ops still surfaces the raw model text to the user.
+  assert.deepEqual(parseChatReply('只有一句话'), {
+    answer: '只有一句话',
+    findingOps: [],
+    conclusionOps: [],
+  });
 });
 
 test('parseChatReply rejects unknown ops instead of silently dropping them', () => {

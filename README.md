@@ -315,7 +315,7 @@ The last two snippets are partial on purpose: unlisted keys keep their defaults.
 
 Review results are cached per repository under `~/.dsh/pr-review/<platform>-<repo>.json` (`gitea` uses the `forgejo` slug, so both names read the same cache). All conclusion versions and round history live in that cache and survive restarts; diffs and file contents are re-fetched on demand.
 
-Each record has one finding list (the `findings` array); per-file analyses and round snapshots reference finding ids instead of carrying `explanations`, `publishedItems`, `humanItemIds` or `previousVerdicts`. Severity lives only on findings (`block` / `suggest`); verdict, fileVerdicts, coverage, delta and each historical snapshot's `view` are derived by the host and sent to the client, which never re-derives them.
+Each record has one live finding list (the `findings` array); per-file analyses do not reference finding ids, while every round snapshot stores a frozen copy of the findings together with its report, conclusion, verdict, coverage and resolutions, so history never changes under the live list. Severity lives only on findings (`block` / `suggest`); verdict, fileVerdicts, coverage, delta and each historical snapshot's `view` are derived by the host and sent to the client, which never re-derives them.
 
 The cache format was upgraded together with the finding single source: loading accepts only the new shape (`findings` / `analyses` / `rounds` are arrays). Old-shape records are ignored (treated as not reviewed) and the next poll reviews the new head; there is no old-field mapping and no migration branch.
 

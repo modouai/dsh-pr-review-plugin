@@ -72,9 +72,11 @@ const EXPOSED = [
   'fileLineLabel',
   'previewItemsOf',
   'previewSelectionSupported',
+  'defaultSelectedIdsOf',
+  'selectionIncludeIds',
+  'conclusionViewMissing',
   'buildPreviewBody',
   'buildPublishBody',
-  'selectionIncludeIds',
   'scrollToNewLine',
   'derivePhase',
   'shouldAutoSwitchPhase',
@@ -892,7 +894,13 @@ test('round 1 as a historical tab also hides comparison and feedback', () => {
     makeRound(1, { conclusions: [makeVersion(1, '第一轮结论')] }),
     makeRound(2, {
       conclusions: [makeVersion(1, '第二轮结论')],
-      delta: { round: 2, previousRound: 1, resolved: [], stillOpen: [] },
+      delta: {
+        baselineRound: 1,
+        resolved: [],
+        stillOpen: [],
+        undetermined: [],
+        newFindings: [],
+      },
       feedback: { comments: [], states: {}, notes: [] },
     }),
   ];
@@ -937,10 +945,11 @@ test('current round without a report still shows the no-report state', () => {
 test('current round 2 renders the comparison and feedback above the report', () => {
   const client = loadClient();
   const delta = {
-    round: 2,
-    previousRound: 1,
+    baselineRound: 1,
     resolved: [],
-    stillOpen: [{ file: 'src/a.js', point: '仍待处理' }],
+    stillOpen: [{ file: 'src/a.js', line: 3, severity: 'suggest', problem: '仍待处理' }],
+    undetermined: [],
+    newFindings: [{ file: 'src/b.js', line: 7, severity: 'block', problem: '新发现' }],
   };
   const feedback = {
     comments: [{ id: 1, author: 'dev', createdAt: '2024-01-01', body: '反馈正文' }],
@@ -1742,7 +1751,7 @@ test('feedback comments render markdown and explain a missing previous-round bas
 test('feedback can be read before this round is published', () => {
   const client = loadClient();
   const version = makeVersion(1, '第二轮结论');
-  const delta = { round: 2, previousRound: 1, resolved: [], stillOpen: [] };
+  const delta = { baselineRound: 1, resolved: [], stillOpen: [], undetermined: [], newFindings: [] };
   const feedback = { comments: [], states: {}, notes: [] };
   const review = makeReview({
     round: 2,
@@ -1769,10 +1778,11 @@ test('a historical round keeps its feedback but never renders the workspace comp
   const client = loadClient();
   // H1：复审对比只属于审核工作面——即使轮次历史里残留旧的 delta 数据，历史轮也不渲染。
   const delta = {
-    round: 2,
-    previousRound: 1,
+    baselineRound: 1,
     resolved: [],
-    stillOpen: [{ file: 'src/a.js', point: '仍待处理' }],
+    stillOpen: [{ file: 'src/a.js', line: 3, severity: 'suggest', problem: '仍待处理' }],
+    undetermined: [],
+    newFindings: [{ file: 'src/b.js', line: 7, severity: 'block', problem: '新发现' }],
   };
   const feedback = {
     comments: [{ id: 1, author: 'dev', createdAt: '2024-01-01', body: '反馈正文' }],
@@ -2133,6 +2143,40 @@ test('preview items come only from the host payload', () => {
     false,
   );
   assert.equal(parts.previewSelectionSupported([]), false);
+});
+
+test('hidden preview items are never selected by default or published', () => {
+  const { parts } = loadClient();
+  const items = parts.previewItemsOf([
+    { id: 'f-visible', kind: 'blocker', file: 'src/a.js', point: '可见', line: 3 },
+    { id: 'f-hidden', kind: 'suggestion', file: 'src/b.js', point: '隐藏', line: 0, hidden: true },
+  ]);
+  assert.equal(items[0].hidden, false);
+  assert.equal(items[1].hidden, true);
+
+  // Default selection = every visible item; the hidden entry stays unchecked.
+  const selectedIds = parts.defaultSelectedIdsOf(items);
+  assert.deepEqual(Array.from(selectedIds), ['f-visible']);
+  assert.deepEqual(Array.from(parts.buildPublishBody(7, false, selectedIds).includeIds), ['f-visible']);
+
+  // A stale selection that still carries a hidden id is filtered before it reaches the host.
+  const includeIds = parts.selectionIncludeIds({
+    selectionSupported: true,
+    selectedIds: ['f-visible', 'f-hidden'],
+    items,
+  });
+  assert.deepEqual(Array.from(includeIds), ['f-visible']);
+});
+
+test('conclusion pending follows the server conclusionView, not the live draft', () => {
+  const { parts } = loadClient();
+  assert.equal(parts.conclusionViewMissing({ conclusion: { summary: 'draft' }, conclusionView: null }), true);
+  assert.equal(parts.conclusionViewMissing({ conclusion: { summary: 'draft' } }), true);
+  assert.equal(parts.conclusionViewMissing({
+    conclusion: { summary: 'final' },
+    conclusionView: { verdict: 'pass', summary: 'final', nextSteps: [], blockers: [], suggestions: [], all: [] },
+  }), false);
+  assert.equal(parts.conclusionViewMissing(null), false);
 });
 
 
@@ -2844,7 +2888,13 @@ test('ConclusionPage renders the pending card and the resolved conclusion', () =
 
   // The cross-round record (delta) belongs to the overview only: a concluded round 2 with a
   // non-null delta renders the conclusion without any 复审对比 block.
-  const delta = { previousRound: 1, round: 2, resolved: [], stillOpen: [{ file: 'a.js', point: 'x' }] };
+  const delta = {
+    baselineRound: 1,
+    resolved: [],
+    stillOpen: [{ file: 'a.js', line: 1, severity: 'suggest', problem: 'x' }],
+    undetermined: [],
+    newFindings: [],
+  };
   const withDelta = renderConclusionPage(client, makeReview({
     round: 2,
     roundHistory: [makeRound(1), makeRound(2, { conclusions: [makeVersion(1, '第二轮最终结论')], delta })],
@@ -3177,7 +3227,16 @@ test('ConclusionPage keeps its hook order across pending/historical/current tran
     roundHistory: [
       makeRound(1, { conclusions: [older] }),
       // The delta is the overview's cross-round record: the conclusion page renders none of it.
-      makeRound(2, { conclusions: [current], delta: { previousRound: 1, round: 2, resolved: [], stillOpen: [{ file: 'a.js', point: '仍未解决点' }] } }),
+      makeRound(2, {
+        conclusions: [current],
+        delta: {
+          baselineRound: 1,
+          resolved: [],
+          stillOpen: [{ file: 'a.js', line: 1, severity: 'suggest', problem: '仍未解决点' }],
+          undetermined: [],
+          newFindings: [],
+        },
+      }),
     ],
   });
   const result = fake.rerender(parts.ConclusionPage, [

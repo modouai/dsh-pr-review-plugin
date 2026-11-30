@@ -17,6 +17,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 
 import { loadPrompt } from '../prompts.js';
+import { findingId } from '../review-model.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -541,7 +542,15 @@ test('an overview chat applies conclusionOps to the entry list', async () => {
     assert.equal(review.conclusion.summary, '新的最终判断');
     assert.deepEqual(review.conclusion.nextSteps, ['第一步']);
     assert.deepEqual(review.conclusion.entries, [{ findingId: id, hidden: true }]);
-    assert.equal(review.conclusionView.all[0].hidden, true);
+    assert.equal(review.conclusionView, null, 'edits before a snapshot stay pending');
+    // Freezing publishes the live conclusion as the current view.
+    await plugin.runTool('review_update_conclusion', {
+      number: 1,
+      revision: review.revision,
+      summary: review.conclusion.summary,
+    });
+    const frozen = await plugin.review();
+    assert.equal(frozen.conclusionView.all[0].hidden, true);
   } finally {
     await plugin.dispose();
   }
@@ -557,6 +566,86 @@ test('a chat reply with an unknown op is rejected at the route', async () => {
     const chat = await plugin.call('/pr-review-api/chat', 'POST', { number: 1, message: '删掉第一条' });
     assert.equal(chat.status, 500);
     assert.match(chat.json.error.message, /未知 op/);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('chat finding ops are atomic: a later invalid op leaves no changes', async () => {
+  const plugin = await setup({ reviews: { 1: newShapeRecord({ revision: 0 }) } });
+  try {
+    await plugin.runTool('review_update_analysis', {
+      path: 'src/a.js',
+      revision: 0,
+      findings: [{ file: 'src/a.js', line: 3, severity: 'suggest', problem: '原问题', fix: '' }],
+    });
+    const before = await plugin.review();
+    const id = before.findings[0].id;
+    const result = await plugin.call('/pr-review-api/finding-ops', 'POST', {
+      number: 1,
+      ops: [
+        { op: 'updateFinding', id, severity: 'block', problem: '改写后的问题' },
+        { op: 'updateSummary', summary: '不该写入的摘要' },
+        { op: 'addFinding', file: 'src/a.js', line: 9, severity: 'fatal', problem: '坏 op' },
+      ],
+    });
+    assert.equal(result.status, 400);
+    assert.match(result.json.error.message, /severity/);
+    const after = await plugin.review();
+    assert.equal(after.findings.length, 1);
+    assert.equal(after.findings[0].severity, 'suggest', 'the valid update must not stick');
+    assert.equal(after.findings[0].problem, '原问题');
+    assert.equal(after.conclusion.summary, before.conclusion.summary);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('chat finding ops reject duplicate file+normalized-problem keys', async () => {
+  const plugin = await setup({ reviews: { 1: newShapeRecord({ revision: 0 }) } });
+  try {
+    await plugin.runTool('review_update_analysis', {
+      path: 'src/a.js',
+      revision: 0,
+      findings: [
+        { file: 'src/a.js', line: 3, severity: 'suggest', problem: '会崩', fix: '' },
+        { file: 'src/a.js', line: 9, severity: 'suggest', problem: '补测试', fix: '' },
+      ],
+    });
+    const before = await plugin.review();
+    const add = await plugin.call('/pr-review-api/finding-ops', 'POST', {
+      number: 1,
+      ops: [{ op: 'addFinding', file: '  src/a.js  ', line: 7, severity: 'block', problem: '  会崩  ' }],
+    });
+    assert.equal(add.status, 400);
+    assert.match(add.json.error.message, /同一条 finding 已存在/);
+    assert.equal((await plugin.review()).findings.length, before.findings.length);
+
+    const second = before.findings.find((item) => item.problem === '补测试');
+    const update = await plugin.call('/pr-review-api/finding-ops', 'POST', {
+      number: 1,
+      ops: [{ op: 'updateFinding', id: second.id, problem: ' 会崩 ' }],
+    });
+    assert.equal(update.status, 400);
+    assert.match(update.json.error.message, /同一条 finding 已存在/);
+    const after = await plugin.review();
+    assert.equal(after.findings.find((item) => item.id === second.id).problem, '补测试');
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('addFinding derives the id from the validated trimmed file', async () => {
+  const plugin = await setup({ reviews: { 1: newShapeRecord({ revision: 0 }) } });
+  try {
+    const result = await plugin.call('/pr-review-api/finding-ops', 'POST', {
+      number: 1,
+      ops: [{ op: 'addFinding', file: '  src/a.js  ', line: 3, severity: 'suggest', problem: '新问题', fix: '' }],
+    });
+    assert.equal(result.status, 200);
+    const finding = result.json.review.findings.find((item) => item.problem === '新问题');
+    assert.equal(finding.file, 'src/a.js');
+    assert.equal(finding.id, findingId('src/a.js', '新问题'));
   } finally {
     await plugin.dispose();
   }
@@ -1273,6 +1362,26 @@ test('review_update_conclusion creates the first conclusion for a round without 
   }
 });
 
+test('review_update_conclusion requires a summary for the first snapshot', async () => {
+  const plugin = await setup({
+    reviews: { 1: newShapeRecord({ revision: 0 }) },
+  });
+  try {
+    await assert.rejects(
+      () => plugin.runTool('review_update_conclusion', { revision: 0, entries: [] }),
+      /首次写结论需要 summary/,
+    );
+    await assert.rejects(
+      () => plugin.runTool('review_update_conclusion', { revision: 0, summary: '   ' }),
+      /首次写结论需要 summary/,
+    );
+    const review = await plugin.review();
+    assert.deepEqual(review.rounds[0].snapshots, [], 'no snapshot may be frozen without a summary');
+  } finally {
+    await plugin.dispose();
+  }
+});
+
 test('review_update_report creates the first report for a round without one', async () => {
   const plugin = await setup({
     reviews: { 1: newShapeRecord({ revision: 0, report: null }) },
@@ -1374,6 +1483,46 @@ test('review_publish posts the current conclusion as a PR comment', async () => 
     await assert.rejects(() => plugin.runTool('review_publish'), /已经发布过/);
     const forced = await plugin.runTool('review_publish', { force: true });
     assert.match(forced, /已发布审查评论/);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('review_publish allows a summary-only comment when there are no findings', async () => {
+  const conclusion = { summary: '没有发现问题，可以直接合并。', nextSteps: [], entries: null };
+  const captured = [];
+  const plugin = await setup({
+    reviews: {
+      1: legacyReview({
+        findings: [],
+        conclusion,
+        rounds: [roundWithSnapshot([], conclusion)],
+      }),
+    },
+    fetch: async (url, init) => {
+      const target = String(url);
+      if (target.includes('/pulls?state=open')) return jsonResponse(200, []);
+      if (target.includes('/issues/1/comments') && init?.method === 'POST') {
+        captured.push(JSON.parse(String(init.body)));
+        return jsonResponse(201, { id: 904, html_url: 'https://git.example/comment/904' });
+      }
+      throw new Error(`unexpected fetch in summary-only publish test: ${target}`);
+    },
+  });
+  try {
+    const text = await plugin.runTool('review_publish');
+    assert.match(text, /已发布审查评论/);
+    assert.equal(captured.length, 1);
+    assert.match(captured[0].body, /没有发现问题/);
+    assert.match(captured[0].body, /无阻塞项/);
+    const stored = await plugin.review();
+    assert.equal(stored.published.find((entry) => entry.id === 904).itemCount, 0);
+
+    // An explicit empty selection is still a user error.
+    await assert.rejects(
+      () => plugin.runTool('review_publish', { includeIds: [], force: true }),
+      /至少选择一条/,
+    );
   } finally {
     await plugin.dispose();
   }
@@ -2275,10 +2424,51 @@ test('serializeReview sends derived verdict, fileVerdicts, coverage and conclusi
   }
 });
 
+test('serializeReview sends a null conclusionView until a snapshot is frozen', async () => {
+  const harness = await setup({ reviews: { 1: newShapeRecord({ revision: 0 }) } });
+  try {
+    const view = await harness.review(1);
+    assert.equal(view.conclusionView, null, 'pending must be observable by the client');
+    assert.deepEqual(view.rounds[0].snapshots, []);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test('the PR-list verdict follows live findings, not the frozen snapshot', async () => {
+  const liveFinding = { id: 'f-live', severity: 'suggest', file: 'src/a.js', line: 3, problem: '只是建议' };
+  const frozenFinding = { id: 'f-frozen', severity: 'block', file: 'src/a.js', line: 3, problem: '冻结的阻塞' };
+  const conclusion = { summary: 's', nextSteps: [], entries: null };
+  const harness = await setup({
+    reviews: {
+      1: legacyReview({
+        findings: [liveFinding],
+        conclusion,
+        rounds: [roundWithSnapshot([frozenFinding], conclusion)],
+      }),
+    },
+  });
+  try {
+    const list = await harness.call('/pr-review-api/prs');
+    assert.equal(list.status, 200);
+    assert.equal(list.json.reviews['1'].verdict, 'suggest', 'live findings win over the snapshot verdict');
+  } finally {
+    await harness.dispose();
+  }
+});
+
 test('finding severity drives the overview verdict and the conclusion view together', async () => {
   const harness = await setup({ reviews: { 1: newShapeRecord({ revision: 0 }) } });
   try {
     let view = await harness.review(1);
+    // conclusionView is only published after a snapshot exists; freeze an empty one so the
+    // live view stays observable while findings change.
+    await harness.runTool('review_update_conclusion', {
+      number: 1,
+      revision: view.revision,
+      summary: '初始结论',
+    });
+    view = await harness.review(1);
     await harness.runTool('review_add_finding', {
       number: 1,
       revision: view.revision,

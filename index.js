@@ -46,6 +46,7 @@ import {
   freezeSnapshot,
   latestSnapshotOf,
   matchFindings,
+  ModelError,
   normalizeProblem,
   resolveEntries,
   staleOf,
@@ -165,13 +166,13 @@ function normalizeWalkthrough(raw) {
 /** Drop conclusion entries whose finding no longer exists after a finding write. */
 function pruneConclusionEntries(record) {
   const entries = record.conclusion?.entries;
-  if (!Array.isArray(entries)) return;
+  if (!Array.isArray(entries)) return false;
   const ids = new Set(record.findings.map((item) => item.id));
   const next = entries.filter((entry) => ids.has(entry.findingId));
-  if (next.length !== entries.length) {
-    record.conclusion = { ...record.conclusion, entries: next };
-    record.conclusionUpdatedAt = Date.now();
-  }
+  if (next.length === entries.length) return false;
+  record.conclusion = { ...record.conclusion, entries: next };
+  record.conclusionUpdatedAt = Date.now();
+  return true;
 }
 
 /** JSON response helper (no-store: every answer is a live fact). */
@@ -271,7 +272,9 @@ function serializeReview(record) {
     verdict: verdictOf(record.findings),
     fileVerdicts: fileVerdictsOf(record.findings, record.files),
     coverage: coverageOf(record.analyses, record.files),
-    conclusionView: conclusionViewOf(record.conclusion, record.findings, record.report?.order ?? []),
+    conclusionView: snapshot === null
+      ? null
+      : conclusionViewOf(record.conclusion, record.findings, record.report?.order ?? []),
     delta: deltaOf({
       baselineRound: round?.baseline?.round ?? 0,
       baselineFindings: round?.baseline?.findings ?? [],
@@ -300,7 +303,7 @@ function reviewSummary(record) {
   return {
     status: record.status,
     headSha: record.headSha,
-    verdict: latestSnapshotOf(record)?.verdict ?? verdictOf(record.findings),
+    verdict: verdictOf(record.findings),
     updatedAt: record.finishedAt ?? record.startedAt ?? 0,
   };
 }
@@ -317,18 +320,35 @@ function defaultEntriesFor(record) {
 /**
  * Apply one chat/panel batch to the canonical record. Findings are addressed by stable
  * id; conclusion edits address the entry list, whose items can only reference findings.
- * Validation errors (ModelError) propagate to the route, which turns them into 400s.
+ * The batch is atomic: it runs on a working copy and commits only when every op succeeds,
+ * so a later invalid op cannot leave earlier writes behind. Validation errors (ModelError)
+ * propagate to the route, which turns them into 400s.
  */
 function applyChatOps(record, ops) {
   const changedFiles = new Set((record.files ?? []).map((item) => item.path));
+  const working = {
+    findings: (Array.isArray(record.findings) ? record.findings : []).map((item) => ({ ...item })),
+    conclusion: record.conclusion === null || record.conclusion === undefined
+      ? { summary: '', nextSteps: [], entries: null }
+      : {
+          ...record.conclusion,
+          ...(Array.isArray(record.conclusion.entries)
+            ? { entries: record.conclusion.entries.map((entry) => ({ ...entry })) }
+            : {}),
+        },
+    dismissed: (Array.isArray(record.dismissed) ? record.dismissed : []).map((item) => ({ ...item })),
+    report: record.report,
+  };
   let applied = 0;
   let findingsChanged = false;
   let conclusionChanged = false;
+  let dismissedChanged = false;
+  const duplicateKey = (file, problem) => `${file}\u0000${normalizeProblem(problem)}`;
   for (const op of Array.isArray(ops) ? ops : []) {
     if (op.op === 'updateFinding') {
-      const index = record.findings.findIndex((item) => item.id === op.id);
+      const index = working.findings.findIndex((item) => item.id === op.id);
       if (index === -1) continue;
-      const current = record.findings[index];
+      const current = working.findings[index];
       const next = {
         ...validateFinding({
           file: current.file,
@@ -339,16 +359,21 @@ function applyChatOps(record, ops) {
         }, changedFiles),
         id: current.id,
       };
-      record.findings = record.findings.map((item, i) => (i === index ? next : item));
+      const key = duplicateKey(next.file, next.problem);
+      if (working.findings.some((item) => item.id !== current.id
+        && duplicateKey(item.file, item.problem) === key)) {
+        throw new ModelError('同一条 finding 已存在');
+      }
+      working.findings = working.findings.map((item, i) => (i === index ? next : item));
       findingsChanged = true;
       applied += 1;
     } else if (op.op === 'removeFinding') {
-      const index = record.findings.findIndex((item) => item.id === op.id);
+      const index = working.findings.findIndex((item) => item.id === op.id);
       if (index === -1) continue;
-      const [removed] = record.findings.splice(index, 1);
-      pruneConclusionEntries(record);
+      const [removed] = working.findings.splice(index, 1);
+      if (pruneConclusionEntries(working)) conclusionChanged = true;
       if (op.dismiss === true) {
-        record.dismissed = [...(record.dismissed ?? []), {
+        working.dismissed = [...working.dismissed, {
           id: removed.id,
           file: removed.file,
           line: removed.line,
@@ -357,54 +382,68 @@ function applyChatOps(record, ops) {
           dismissedAt: Date.now(),
           reason: '',
         }];
+        dismissedChanged = true;
       }
       findingsChanged = true;
       applied += 1;
     } else if (op.op === 'addFinding') {
-      const finding = { ...validateFinding(op, changedFiles), id: findingId(op.file ?? '', op.problem) };
-      record.findings = [...record.findings, finding];
+      const validated = validateFinding(op, changedFiles);
+      const key = duplicateKey(validated.file, validated.problem);
+      if (working.findings.some((item) => duplicateKey(item.file, item.problem) === key)) {
+        throw new ModelError('同一条 finding 已存在');
+      }
+      // The id must be derived from the validated (trimmed) file, never the raw op.
+      const finding = { ...validated, id: findingId(validated.file, validated.problem) };
+      working.findings = [...working.findings, finding];
       findingsChanged = true;
       applied += 1;
     } else if (op.op === 'updateSummary') {
-      record.conclusion = { ...record.conclusion, summary: String(op.summary) };
+      working.conclusion = { ...working.conclusion, summary: String(op.summary) };
       conclusionChanged = true;
       applied += 1;
     } else if (op.op === 'updateNextSteps') {
-      record.conclusion = { ...record.conclusion, nextSteps: Array.isArray(op.nextSteps) ? op.nextSteps : [] };
+      working.conclusion = { ...working.conclusion, nextSteps: Array.isArray(op.nextSteps) ? op.nextSteps : [] };
       conclusionChanged = true;
       applied += 1;
     } else if (op.op === 'updateEntries') {
-      record.conclusion = { ...record.conclusion, entries: validateEntries(op.entries, record.findings) };
+      working.conclusion = { ...working.conclusion, entries: validateEntries(op.entries, working.findings) };
       conclusionChanged = true;
       applied += 1;
     } else if (op.op === 'setEntryHidden') {
-      const entries = record.conclusion.entries ?? defaultEntriesFor(record);
-      record.conclusion = {
-        ...record.conclusion,
+      const entries = working.conclusion.entries ?? defaultEntriesFor(working);
+      working.conclusion = {
+        ...working.conclusion,
         entries: validateEntries(entries.map((entry) => (
           entry.findingId === op.findingId ? { ...entry, hidden: op.hidden === true } : entry
-        )), record.findings),
+        )), working.findings),
       };
       conclusionChanged = true;
       applied += 1;
     } else if (op.op === 'rewriteEntry') {
-      const entries = record.conclusion.entries ?? defaultEntriesFor(record);
-      record.conclusion = {
-        ...record.conclusion,
+      const entries = working.conclusion.entries ?? defaultEntriesFor(working);
+      working.conclusion = {
+        ...working.conclusion,
         entries: validateEntries(entries.map((entry) => (
           entry.findingId === op.findingId ? { ...entry, text: String(op.text ?? '') } : entry
-        )), record.findings),
+        )), working.findings),
       };
       conclusionChanged = true;
       applied += 1;
     } else if (op.op === 'reorderEntries') {
-      record.conclusion = { ...record.conclusion, entries: validateEntries(op.entries, record.findings) };
+      working.conclusion = { ...working.conclusion, entries: validateEntries(op.entries, working.findings) };
       conclusionChanged = true;
       applied += 1;
     }
   }
-  if (findingsChanged) record.findingsUpdatedAt = Date.now();
-  if (conclusionChanged) record.conclusionUpdatedAt = Date.now();
+  if (findingsChanged) {
+    record.findings = working.findings;
+    record.findingsUpdatedAt = Date.now();
+  }
+  if (conclusionChanged) {
+    record.conclusion = working.conclusion;
+    record.conclusionUpdatedAt = Date.now();
+  }
+  if (dismissedChanged) record.dismissed = working.dismissed;
   return applied;
 }
 
@@ -1621,17 +1660,19 @@ export function apply(ctx, config) {
     }
     const view = conclusionViewOf(snapshot.conclusion, snapshot.findings, snapshot.report.order);
     const includeIds = Array.isArray(options.includeIds) ? options.includeIds : null;
+    const nonHidden = view.all.filter((entry) => entry.hidden !== true);
     const selected = includeIds === null
-      ? view.all.filter((entry) => entry.hidden !== true)
-      : view.all.filter((entry) => entry.hidden !== true && includeIds.includes(entry.findingId));
-    if (selected.length === 0) {
+      ? nonHidden
+      : nonHidden.filter((entry) => includeIds.includes(entry.findingId));
+    // A pass-only (or all-hidden) conclusion still has a summary to publish; only an explicit
+    // empty selection is a user error.
+    if (selected.length === 0 && includeIds !== null) {
       throw new HarnessError('请至少选择一条审查意见再发布。', 'empty-selection');
     }
     const hiddenIds = new Set(view.all.filter((entry) => entry.hidden === true).map((entry) => entry.findingId));
     if (includeIds !== null && includeIds.some((id) => hiddenIds.has(id))) {
       throw new HarnessError('includeIds 不能包含已隐藏的条目', 'hidden-selection');
     }
-    const nonHidden = view.all.filter((entry) => entry.hidden !== true);
     const markdown = buildCommentMarkdown({
       verdict: snapshot.verdict,
       summary: snapshot.conclusion.summary,
@@ -2003,11 +2044,19 @@ export function apply(ctx, config) {
   function reviewSnapshotText(record, focus) {
     const round = focus && Number.isInteger(focus.round) ? focus.round : (record.round ?? 1);
     const latest = latestSnapshotOf(record);
+    const roundEntry = (Array.isArray(record.rounds) ? record.rounds : [])
+      .find((entry) => entry.round === round) ?? currentRoundEntry(record);
+    const roundSnapshots = Array.isArray(roundEntry.snapshots) ? roundEntry.snapshots : [];
+    const snapshot = roundSnapshots.length > 0 ? roundSnapshots[roundSnapshots.length - 1] : latest;
+    // Publication is recorded on the round, per frozen snapshot version.
+    const published = snapshot !== null
+      && (Array.isArray(roundEntry.published) ? roundEntry.published : [])
+        .some((entry) => entry.snapshotVersion === snapshot.version);
     const coverage = toolCoverage(record);
     const lines = [
       '<review-context>',
       `${provider.repo} · PR #${record.number} · ${record.pull?.title ?? ''}`,
-      `head ${String(record.headSha ?? record.pull?.headSha ?? '').slice(0, 8)} · 第 ${round} 轮 · 结论：${latestSnapshotOf(record) === null ? '尚未生成' : `${latestSnapshotOf(record)?.verdict ?? verdictOf(record.findings) ?? ''}（v${latest?.version ?? '?'}，${latest?.published === true ? '已发布' : '未发布'}）`}`,
+      `head ${String(record.headSha ?? record.pull?.headSha ?? '').slice(0, 8)} · 第 ${round} 轮 · 结论：${snapshot === null ? '尚未生成' : `${snapshot.verdict ?? verdictOf(record.findings) ?? ''}（v${snapshot.version ?? '?'}，${published ? '已发布' : '未发布'}）`}`,
       `覆盖率：已分析 ${coverage.analyzed ?? 0}/${coverage.total ?? (record.files ?? []).length} 个文件${staleOf(record) ? ' · 结论之后有新的改动' : ''}`,
     ];
     const view = focus && typeof focus.view === 'string' ? focus.view : 'overview';
@@ -2117,7 +2166,7 @@ export function apply(ctx, config) {
       },
       {
         name: 'review_get_report',
-        description: '读取总体报告：总体评价、摘要、总体初筛风险、审查顺序与审查重点。',
+        description: '读取总体报告：改动概述、阅读顺序与整体性 findings（file 为空的条目）。',
         parameters: { type: 'object', additionalProperties: false, properties: { number: numberProperty } },
         output: textOutput,
         async execute(args, exec) {
@@ -2288,7 +2337,7 @@ export function apply(ctx, config) {
             const published = (Array.isArray(entry.published) ? entry.published : [])
               .some((item) => latest !== undefined && item.snapshotVersion === latest.version);
             lines.push(
-              `- 第 ${entry.round} 轮 · head ${String(entry.headSha ?? '').slice(0, 8)} · 结论 ${latest === undefined ? '无' : `v${latest.version ?? '?'}（${published ? '已发布' : '未发布'}）`} · 反馈状态 ${Object.keys(entry.feedback?.states ?? {}).length} 条`,
+              `- 第 ${entry.round} 轮 · head ${String(entry.headSha ?? '').slice(0, 8)} · 结论 ${latest === undefined ? '无' : `v${latest.version ?? '?'}（${published ? '已发布' : '未发布'}）`} · 反馈状态 ${Array.isArray(entry.feedback?.comments) ? entry.feedback.comments.length : 0} 条`,
             );
           }
           return toolText(lines);
@@ -2768,6 +2817,12 @@ export function apply(ctx, config) {
           assertActiveRunnerWrite(record, exec.agent);
           assertToolRevision(record, args.revision);
           const before = record.conclusion ?? { summary: '', nextSteps: [], entries: null };
+          // The first frozen conclusion carries the decision; an empty summary would freeze
+          // a version that cannot be published as a meaningful comment.
+          if (latestSnapshotOf(record) === null
+            && (typeof args.summary !== 'string' || args.summary.trim() === '')) {
+            throw toolError(TOOL_ERROR.invalidArgs, '首次写结论需要 summary');
+          }
           const next = {
             summary: args.summary ?? before.summary,
             nextSteps: args.nextSteps === undefined
@@ -2842,7 +2897,7 @@ export function apply(ctx, config) {
           if (isReviewRunnerAgent(record, exec.agent)) {
             throw toolError(TOOL_ERROR.conflict, '审查 Agent 不能发布评论；发布只能由用户在主对话明确触发。');
           }
-          const includeIds = Array.isArray(args.includeIds) && args.includeIds.length > 0
+          const includeIds = Array.isArray(args.includeIds)
             ? args.includeIds.filter((id) => typeof id === 'string' && id !== '')
             : null;
           const result = await publishReviewComment(record, {
