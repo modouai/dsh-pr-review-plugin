@@ -11,22 +11,12 @@ import {
   PLATFORM_LABELS,
   buildChatPrompt,
   buildCommentMarkdown,
-  buildFeedbackPrompt,
   callModel,
-  commentItems,
-  compareComments,
   conclusionCoverage,
   extractJson,
-  findingsOf,
-  itemId,
-  normalizeConclusion,
-  normalizeExplanation,
-  normalizePreviousVerdicts,
   normalizeVerdict,
   parseChatReply,
-  parseFeedbackReply,
   platformLabel,
-  textSimilarity,
 } from '../llm.js';
 
 test('normalizeVerdict: keeps known verdicts and falls back on anything else', () => {
@@ -38,84 +28,6 @@ test('normalizeVerdict: keeps known verdicts and falls back on anything else', (
   assert.equal(normalizeVerdict(undefined), 'suggest');
   assert.equal(normalizeVerdict(null, 'pass'), 'pass');
   assert.equal(normalizeVerdict('', 'block'), 'block');
-});
-
-test('itemId: stable, kind-prefixed and distinct', () => {
-  const blocker = itemId('blocker', 'src/a.js', '空指针风险');
-  assert.match(blocker, /^b-[0-9a-f]{6}$/);
-  assert.equal(blocker, itemId('blocker', 'src/a.js', '空指针风险'));
-  // Whitespace/case never change the id.
-  assert.equal(blocker, itemId('blocker', ' src/a.js ', '  空指针风险 '));
-  assert.match(itemId('suggestion', 'src/a.js', '补测试'), /^s-[0-9a-f]{6}$/);
-  assert.notEqual(blocker, itemId('suggestion', 'src/a.js', '空指针风险'));
-  assert.notEqual(blocker, itemId('blocker', 'src/a.js', '另一个问题'));
-  assert.notEqual(blocker, itemId('blocker', 'src/b.js', '空指针风险'));
-});
-
-test('normalizeConclusion: drops empty items, dedupes, marks unknown files, keeps unique model ids', () => {
-  const conclusion = normalizeConclusion({
-    verdict: 'block',
-    summary: '  总结  ',
-    blockers: [
-      { file: 'src/a.js', point: '  问题一  ', id: 'model-id-1' },
-      { file: 'src/a.js', point: '问题一' },
-      { file: 'src/missing.js', point: '问题二' },
-      { file: 'src/a.js', point: '   ' },
-      null,
-    ],
-    suggestions: [
-      { file: 'src/b.js', point: '建议一' },
-      { file: 'src/b.js', point: '建议一' },
-    ],
-    nextSteps: [' 第一步 ', '  ', 3],
-  }, { files: ['src/a.js', 'src/b.js'] });
-
-  assert.equal(conclusion.verdict, 'block');
-  assert.equal(conclusion.summary, '总结');
-  // The duplicate (same point, different/no id) is removed.
-  assert.equal(conclusion.blockers.length, 2);
-  assert.equal(conclusion.blockers[0].id, 'model-id-1');
-  assert.equal(conclusion.blockers[0].point, '问题一');
-  assert.equal(conclusion.blockers[0].file, 'src/a.js');
-  // Unknown file is dropped from `file` and marked inside the point.
-  assert.equal(conclusion.blockers[1].file, '');
-  assert.equal(conclusion.blockers[1].point, '（未定位：src/missing.js）问题二');
-  assert.equal(conclusion.suggestions.length, 1);
-  assert.match(conclusion.suggestions[0].id, /^s-[0-9a-f]{6}$/);
-  assert.deepEqual(conclusion.nextSteps, ['第一步']);
-});
-
-test('normalizeConclusion: rejects invalid/duplicate model ids and defaults bad verdicts', () => {
-  const conclusion = normalizeConclusion({
-    verdict: 'whatever',
-    blockers: [
-      { file: 'a.js', point: '一', id: '1' },
-      { file: 'a.js', point: '二', id: '1' },
-      { file: 'a.js', point: '三', id: 'b-abcdef' },
-    ],
-  });
-  assert.equal(conclusion.verdict, 'suggest');
-  // "1" is not a safe id → generated; the second item cannot reuse it.
-  assert.match(conclusion.blockers[0].id, /^b-[0-9a-f]{6}$/);
-  assert.notEqual(conclusion.blockers[1].id, conclusion.blockers[0].id);
-  // A safe unique model id is preserved.
-  assert.equal(conclusion.blockers[2].id, 'b-abcdef');
-});
-
-test('normalizeConclusion: parses line as a positive integer, otherwise 0', () => {
-  const conclusion = normalizeConclusion({
-    blockers: [
-      { file: 'a.js', point: '行号有效', line: 12 },
-      { file: 'a.js', point: '行号为 0', line: 0 },
-      { file: 'a.js', point: '负行号', line: -3 },
-      { file: 'a.js', point: '小数行号', line: 4.7 },
-      { file: 'a.js', point: '字符串行号', line: '9' },
-      { file: 'a.js', point: '缺省行号' },
-    ],
-  });
-  assert.deepEqual(conclusion.blockers.map((item) => item.line), [12, 0, 0, 0, 0, 0]);
-  // line is always present in the item shape, never omitted.
-  for (const item of conclusion.blockers) assert.equal(typeof item.line, 'number');
 });
 
 test('buildCommentMarkdown: renders path:line, plain path, or no location', () => {
@@ -158,40 +70,6 @@ test('conclusionCoverage: counts finished explanations against the changed files
 });
 
 
-
-test('compareComments: reworded items stay open, deleted items resolve, ids win', () => {
-  const previous = [
-    { kind: 'blocker', id: 'b-oldab', file: 'a.js', point: '这里存在空指针风险，可能导致崩溃' },
-    { kind: 'suggestion', file: 'b.js', point: '建议补充单元测试覆盖' },
-    { kind: 'suggestion', file: 'c.js', point: '完全删除的建议' },
-  ];
-  const current = [
-    // Same id, different wording → still open.
-    { kind: 'blocker', id: 'b-oldab', file: 'a.js', point: '换了措辞但仍是那条' },
-    // No id, reworded, high similarity → still open.
-    { kind: 'suggestion', file: 'b.js', point: '建议补充单元测试的覆盖' },
-  ];
-  const { resolved, stillOpen } = compareComments(previous, current);
-  assert.equal(stillOpen.length, 2);
-  assert.equal(resolved.length, 1);
-  assert.equal(resolved[0].point, '完全删除的建议');
-  // Similarity helper itself is sane.
-  assert.equal(textSimilarity('abc', 'abc'), 1);
-  assert.ok(textSimilarity('abcdef', 'abcdeg') > 0.8);
-});
-
-test('commentItems: numbered, keyed and carrying the stable id', () => {
-  const items = commentItems({
-    blockers: [{ id: 'b-abcdef', file: 'a.js', point: '问题' }],
-    suggestions: [{ file: 'b.js', point: '建议' }],
-  });
-  assert.equal(items.length, 2);
-  assert.equal(items[0].id, 'b-abcdef');
-  assert.equal(items[0].index, 1);
-  assert.equal(items[1].index, 2);
-  assert.match(items[1].id, /^s-[0-9a-f]{6}$/);
-  assert.equal(items[0].key, 'blocker|a.js|问题');
-});
 
 test('buildCommentMarkdown: zh footer, coverage, round title', () => {
   const view = {
@@ -303,59 +181,6 @@ test('platformLabel: known aliases, normalization and unknown values', () => {
 
 
 
-test('normalizePreviousVerdicts keeps one valid verdict per baseline index', () => {
-  const verdicts = normalizePreviousVerdicts([
-    { index: 1, status: 'fixed', evidence: ' index.js:42 ' },
-    { index: 1, status: 'still-open', point: '重复认领被丢弃' },
-    { index: 0, status: 'fixed' },
-    { index: 9, status: 'fixed' },
-    { index: 2, status: 'nonsense' },
-    { index: 3, status: 'undetermined', evidence: '无法读取' },
-    { index: 2, status: 'still-open', point: ' 补测试 ', line: 7, severity: 'block', suggestion: '补集成测试' },
-    'junk',
-  ], 3);
-  assert.deepEqual(verdicts, [
-    { index: 1, status: 'fixed', evidence: 'index.js:42' },
-    { index: 3, status: 'undetermined', evidence: '无法读取' },
-    { index: 2, status: 'still-open', point: '补测试', line: 7, severity: 'block', suggestion: '补集成测试' },
-  ]);
-  assert.deepEqual(normalizePreviousVerdicts(undefined, 3), []);
-  assert.deepEqual(normalizePreviousVerdicts([], 0), []);
-});
-
-
-
-test('the feedback prompt uses the compact system, not the full framework', () => {
-  const pull = { repo: 'group/project', number: 1, title: 't' };
-  const compact = buildFeedbackPrompt(pull, [], [], { language: 'zh' }).system;
-  assert.match(compact, /严重度/);
-  assert.doesNotMatch(compact, /化简审查/);
-  assert.doesNotMatch(compact, /六个维度/);
-  assert.doesNotMatch(buildFeedbackPrompt(pull, [], [], { language: 'en' }).system, /使用简体中文/);
-  assert.match(buildFeedbackPrompt(pull, [], [], { language: 'en' }).system, /quoted text verbatim/);
-});
-
-
-test('parseFeedbackReply: regression', () => {
-  const parsed = parseFeedbackReply(JSON.stringify({
-    items: [
-      { index: 1, status: 'fixed-claimed', reason: '已改' },
-      { index: 2, status: 'nonsense', reason: '' },
-      { index: 0, status: 'accepted' },
-    ],
-    notes: ['补充说明'],
-  }));
-  assert.deepEqual(parsed.states, [
-    { index: 1, status: 'fixed-claimed', reason: '已改' },
-    { index: 2, status: 'question', reason: '' },
-  ]);
-  assert.deepEqual(parsed.notes, ['补充说明']);
-  // Unparseable replies keep the raw text and no states.
-  const fallback = parseFeedbackReply('not json');
-  assert.deepEqual(fallback.states, []);
-  assert.equal(fallback.raw, 'not json');
-});
-
 test('extractJson: fenced and prose-wrapped replies', () => {
   assert.deepEqual(extractJson('```json\n{"a":1}\n```'), { a: 1 });
   assert.deepEqual(extractJson('前言 {"a":2} 后记'), { a: 2 });
@@ -433,47 +258,6 @@ test('index.js re-exports buildCommentMarkdown from llm.js', async () => {
 
 
 
-
-test('normalizeExplanation merges legacy suggestions into suggest findings and drops the field', () => {
-  const explanation = normalizeExplanation({
-    verdict: 'suggest',
-    summary: 's',
-    issues: [{ severity: 'block', point: ' 空指针风险 ', suggestion: ' 补空判断 ', line: 12 }, { severity: 'nope', point: '', line: -3 }],
-    // legacy shape 1: plain strings
-    suggestions: ['补齐单测', '   '],
-    // legacy shape 2: { point|text, line } objects
-  });
-  assert.deepEqual(explanation.issues, [
-    { severity: 'block', point: '空指针风险', suggestion: '补空判断', line: 12 },
-    { severity: 'suggest', point: '补齐单测', suggestion: '', line: 0 },
-  ]);
-  assert.equal(explanation.suggestions, undefined);
-});
-
-test('normalizeExplanation folds legacy suggestion objects with point/text and line', () => {
-  const explanation = normalizeExplanation({
-    issues: [],
-    suggestions: [{ point: '抽公共 helper', line: 8 }, { text: '补集成测试', line: 0 }, { line: 3 }, null, '字符串建议'],
-  });
-  assert.deepEqual(explanation.issues, [
-    { severity: 'suggest', point: '抽公共 helper', suggestion: '', line: 8 },
-    { severity: 'suggest', point: '补集成测试', suggestion: '', line: 0 },
-    { severity: 'suggest', point: '字符串建议', suggestion: '', line: 0 },
-  ]);
-});
-
-test('findingsOf normalizes issues and folds legacy suggestions for unmigrated records', () => {
-  assert.deepEqual(findingsOf({
-    issues: [{ severity: 'block', point: 'p', line: 3 }],
-    suggestions: [{ text: '旧建议', line: 5 }],
-  }), [
-    { severity: 'block', point: 'p', suggestion: '', line: 3 },
-    { severity: 'suggest', point: '旧建议', suggestion: '', line: 5 },
-  ]);
-  assert.deepEqual(findingsOf(null), []);
-  assert.deepEqual(findingsOf(undefined), []);
-  assert.deepEqual(findingsOf({ issues: 'nope' }), []);
-});
 
 test('buildChatPrompt file scope lists findings by id and asks for findingOps', () => {
   const prompt = buildChatPrompt(

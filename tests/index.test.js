@@ -462,60 +462,6 @@ async function setup(options = {}) {
   };
 }
 
-test('migrates a legacy cache into roundHistory and serializes the new fields', async () => {
-  const plugin = await setup();
-  try {
-    const review = await plugin.review();
-    assert.equal(review.round, 1);
-    assert.equal(review.roundHistory.length, 1);
-    const round = review.roundHistory[0];
-    assert.equal(round.round, 1);
-    assert.equal(round.headSha, 'abc123');
-    assert.equal(round.startedAt, 100);
-    assert.equal(round.finishedAt, 200);
-    assert.equal(round.conclusions.length, 1);
-    assert.equal(round.conclusions[0].version, 1);
-    assert.equal(round.conclusions[0].source, 'model');
-    assert.equal(round.conclusions[0].createdAt, 500);
-    assert.equal(round.conclusions[0].coverage, null);
-    assert.equal(round.conclusions[0].conclusion.verdict, 'block');
-    // Published ids of the current round move into the round entry.
-    assert.deepEqual(round.publishedIds, [555]);
-    // 复审对比不再挂结论阶段：轮次 entry 上没有 delta 字段。
-    assert.ok(!('delta' in round));
-    assert.equal(round.feedback, null);
-
-    // Legacy items get stable ids; top-level fields mirror the newest version.
-    assert.equal(typeof review.conclusion.blockers[0].id, 'string');
-    assert.match(review.conclusion.blockers[0].id, /^b-[0-9a-f]{6}$/);
-    assert.equal(review.published[0].version, 0);
-    assert.deepEqual(review.humanItemIds, []);
-    assert.equal(review.coverage, null);
-    assert.equal(review.conclusionAt, 500);
-
-    // /prs exposes the new config and prefers the conclusion verdict.
-    const prs = await plugin.call('/pr-review-api/prs');
-    assert.equal(prs.status, 200);
-    assert.equal(prs.json.commentLanguage, 'zh');
-    assert.equal(prs.json.reviews['1'].verdict, 'block');
-  } finally {
-    await plugin.dispose();
-  }
-});
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 test('chat finding ops map to finding ids and dismiss/remove semantics', async () => {
   const plugin = await setup({ reviews: { 1: newShapeRecord({ revision: 0 }) } });
   try {
@@ -641,9 +587,9 @@ test('a failed review is retried in the same round, never as a new round', async
   });
   try {
     const review = await plugin.waitFor(1, (current) => current.status === 'error' && current.finishedAt > 1);
-    assert.equal(review.round, 1, 'retry must stay in round 1');
-    assert.equal(review.roundHistory.length, 1, 'retry must not append a round entry');
-    assert.equal(review.roundHistory[0].conclusions.length, 1, 'the old conclusion version is kept');
+    assert.equal(review.rounds.length, 1, 'retry must not append a round entry');
+    assert.equal(review.rounds[0].round, 1, 'retry must stay in round 1');
+    assert.equal(review.rounds[0].snapshots.length, 1, 'the old conclusion version is kept');
   } finally {
     await plugin.dispose();
   }
@@ -747,7 +693,6 @@ test('registers the read-only review tools on the host registry', async () => {
       'review_run_agent',
       'review_publish',
       'review_get_links',
-      'review_update_overview',
     ]) {
       assert.ok(plugin.tools.has(name), `tool ${name} is registered`);
     }
@@ -818,10 +763,7 @@ test('/active binds a session to the PR the panel shows; tools default to it', a
     finishedAt: 300,
     pull: { ...legacyReview().pull, number: 2, title: '第二个 PR', headSha: 'def789', url: 'https://git.example/acme/demo/pulls/2' },
     files: [{ path: 'src/b.js', previousPath: '', status: 'modified', additions: 2, deletions: 0, changes: 2 }],
-    explanations: [],
     conclusion: null,
-    published: [],
-    publishedItems: [],
     comment: null,
   });
   const plugin = await setup({ reviews: { 1: legacyReview(), 2: second } });
@@ -993,7 +935,7 @@ test('/active binds the panel focus to the runtime-context snapshot', async () =
     assert.match(text, /PR #1/);
     assert.match(text, /第 1 轮/);
     assert.match(text, /当前查看：文件 src\/a\.js/);
-    assert.match(text, /revision：0/);
+    assert.match(text, /revision：1/);
 
     // Another session has no binding, so it contributes nothing.
     assert.equal(plugin.promptContext('session-b'), '');
@@ -1043,7 +985,7 @@ test('/focus makes the snapshot follow the panel', async () => {
       pane: 'diff',
     });
     assert.match(plugin.promptContext('session-a'), /当前查看：文件 src\/a\.js/);
-    assert.match(plugin.promptContext('session-a'), /已分析（1 条意见）/);
+    assert.match(plugin.promptContext('session-a'), /已分析（0 条 finding）/);
     assert.doesNotMatch(plugin.promptContext('session-a'), / \/ 建议/);
   } finally {
     await plugin.dispose();
@@ -1579,212 +1521,6 @@ test('/comment/preview renders the latest snapshot and blocks a stale conclusion
   }
 });
 
-function overviewFixture() {
-  return legacyReview({
-    report: {
-      verdict: 'suggest',
-      summary: '初筛报告',
-      risks: [
-        { severity: 'suggest', file: 'src/a.js', point: '建议级风险' },
-        { severity: 'block', file: 'src/a.js', point: '阻塞级风险' },
-      ],
-      order: [{ file: 'src/a.js', reason: '' }],
-      focus: {},
-    },
-    explanations: [{
-      file: 'src/a.js',
-      status: 'done',
-      error: null,
-      explanation: {
-        verdict: 'suggest',
-        summary: '文件分析',
-        issues: [
-          { severity: 'suggest', point: '建议级意见' },
-          { severity: 'block', point: '阻塞级意见' },
-        ],
-        suggestions: [{ point: '文件建议' }],
-      },
-      chat: [],
-      updatedAt: 150,
-    }],
-    conclusion: {
-      verdict: 'suggest',
-      summary: '旧结论',
-      blockers: [],
-      suggestions: [{ file: 'src/a.js', point: '结论建议' }],
-      nextSteps: ['旧下一步'],
-    },
-  });
-}
-
-test('review_update_overview rewrites the whole overview in one call and clears stale', async () => {
-  const plugin = await setup({ reviews: { 1: overviewFixture() } });
-  try {
-    const written = await plugin.runTool('review_update_overview', {
-      revision: 0,
-      verdict: 'pass',
-      summary: '整体通过',
-      blockers: [],
-      suggestions: [],
-      nextSteps: [],
-      clearFindings: 'all',
-    });
-    assert.match(written, /已更新总览/);
-    assert.match(written, /初筛风险 0 条/);
-    assert.match(written, /逐文件审查意见 0 条/);
-    assert.match(written, /已清理/);
-    // 结论层的「修改建议 N 条」保留；逐文件层不再出现「/ 建议 N 条」计数。
-    assert.match(written, /修改建议 0 条/);
-    assert.doesNotMatch(written, / \/ 建议 \d+ 条/);
-
-    // Schema 收敛后弃用的 `suggestions` scope 不再由工具层承诺。
-    assert.deepEqual(
-      plugin.tools.get('review_update_overview').parameters.properties.clearFindings.enum,
-      ['none', 'suggest', 'all'],
-    );
-
-    const stored = await plugin.review();
-    assert.equal(stored.revision, 1);
-    assert.equal(stored.report.verdict, 'pass');
-    assert.equal(stored.report.summary, '整体通过');
-    assert.equal(stored.report.risks.length, 0);
-    assert.equal(stored.conclusion.verdict, 'pass');
-    assert.equal(stored.conclusion.suggestions.length, 0);
-    assert.equal(stored.conclusion.nextSteps.length, 0);
-    assert.equal(stored.explanations[0].explanation.issues.length, 0);
-    assert.equal(stored.explanations[0].explanation.suggestions, undefined);
-    const round = stored.roundHistory[stored.roundHistory.length - 1];
-    assert.equal(round.conclusions[round.conclusions.length - 1].source, 'human');
-    assert.equal(stored.audit[0].tool, 'review_update_overview');
-
-    // The fresh human conclusion clears the stale marker.
-    const summary = await plugin.runTool('review_get');
-    assert.match(summary, /初筛风险 0/);
-    assert.doesNotMatch(summary, /结论之后有新的/);
-
-    // The next comment carries no suggestion or risk sections any more.
-    const preview = await plugin.call('/pr-review-api/comment/preview', 'POST', { number: 1 });
-    assert.equal(preview.status, 200);
-    assert.doesNotMatch(preview.json.markdown, /\[建议\]/);
-    assert.doesNotMatch(preview.json.markdown, /#### .*初筛风险/);
-    assert.doesNotMatch(preview.json.markdown, /#### .*逐文件审查发现/);
-  } finally {
-    await plugin.dispose();
-  }
-});
-
-test('review_update_overview clearFindings keeps block items for narrower scopes', async () => {
-  // Merged-shape fixture: one block finding and one suggest finding, each carrying its own
-  // suggestion, plus one block and one suggest initial risk.
-  const mergedFixture = () => legacyReview({
-    report: {
-      verdict: 'suggest',
-      summary: '初筛报告',
-      risks: [
-        { severity: 'block', file: 'src/a.js', point: '阻塞级风险' },
-        { severity: 'suggest', file: 'src/a.js', point: '建议级风险' },
-      ],
-      order: [{ file: 'src/a.js', reason: '' }],
-      focus: {},
-    },
-    explanations: [{
-      file: 'src/a.js',
-      status: 'done',
-      error: null,
-      explanation: {
-        verdict: 'suggest',
-        summary: '文件分析',
-        issues: [
-          { severity: 'block', point: '阻塞', suggestion: '', line: 1 },
-          { severity: 'suggest', point: '改进', suggestion: '修法', line: 2 },
-        ],
-      },
-      chat: [],
-      updatedAt: 150,
-    }],
-    conclusion: {
-      verdict: 'suggest',
-      summary: '旧结论',
-      blockers: [],
-      suggestions: [],
-      nextSteps: ['旧下一步'],
-    },
-  });
-
-  const clearWith = async (scope) => {
-    const plugin = await setup({ reviews: { 1: mergedFixture() } });
-    try {
-      await plugin.runTool('review_update_overview', { revision: 0, clearFindings: scope });
-      const stored = await plugin.review();
-      return {
-        issues: stored.explanations[0].explanation.issues,
-        risks: stored.report.risks.map((item) => item.severity),
-      };
-    } finally {
-      await plugin.dispose();
-    }
-  };
-
-  // `suggest` clears suggest-severity findings and risks; block items on both layers survive.
-  const suggestCleared = await clearWith('suggest');
-  assert.deepEqual(suggestCleared.issues, [{ severity: 'block', point: '阻塞', suggestion: '', line: 1 }]);
-  assert.deepEqual(suggestCleared.risks, ['block']);
-
-  // `all` clears every finding and every initial risk.
-  const allCleared = await clearWith('all');
-  assert.deepEqual(allCleared.issues, []);
-  assert.deepEqual(allCleared.risks, []);
-
-  // The tool schema narrowed with the merge: the deprecated `suggestions` scope is no longer
-  // promised at the tool layer (callers pass `suggest`, asserted against the enum above in
-  // the overview-rewrite test). The harness executes tools without schema validation though,
-  // so this call still reaches the function-level alias shim — pinned here: the alias must
-  // keep behaving exactly like `suggest` (clear suggest findings/risks, keep block).
-  const aliasCleared = await clearWith('suggestions');
-  assert.deepEqual(aliasCleared.issues, [{ severity: 'block', point: '阻塞', suggestion: '', line: 1 }]);
-  assert.deepEqual(aliasCleared.risks, ['block']);
-
-  // `none` and unknown scopes clear nothing (defense against typo'd callers).
-  for (const scope of ['none', 'whatever']) {
-    const untouched = await clearWith(scope);
-    assert.deepEqual(untouched.issues, [
-      { severity: 'block', point: '阻塞', suggestion: '', line: 1 },
-      { severity: 'suggest', point: '改进', suggestion: '修法', line: 2 },
-    ]);
-    assert.deepEqual(untouched.risks, ['block', 'suggest']);
-  }
-});
-
-test('clearFindings clears tool-written findings and the legacy suggestions argument stays dropped', async () => {
-  const plugin = await setup();
-  try {
-    // Task 6 起 review_update_analysis 只写合并形状：旧 `suggestions` 参数被整体忽略，
-    // 「模型后来补的建议」不会进列表，也不会有 legacy 键落库。
-    await plugin.runTool('review_update_analysis', {
-      path: 'src/a.js',
-      revision: 0,
-      verdict: 'block',
-      summary: '人工改写',
-      issues: [{ point: '阻塞意见', suggestion: '修法', line: 1, severity: 'block' }],
-      suggestions: [{ point: '模型后来补的建议', line: 2 }],
-    });
-
-    // 清空必须清得干净且计数如实：只有 1 条意见可清（旧参数建议从未进列表）。
-    const written = await plugin.runTool('review_update_overview', { revision: 1, clearFindings: 'all' });
-    assert.match(written, /已清理：意见 1 条、风险 1 条/);
-
-    const stored = await plugin.review();
-    const explanation = stored.explanations[0].explanation;
-    assert.deepEqual(explanation.issues, []);
-    assert.equal(explanation.suggestions, undefined);
-    const analysis = await plugin.runTool('review_get_analysis', { path: 'src/a.js' });
-    assert.doesNotMatch(analysis, /模型后来补的建议/);
-    assert.doesNotMatch(analysis, /审查意见：/);
-  } finally {
-    await plugin.dispose();
-  }
-});
-
 // ---------- cache durability, list truncation, pruning, explain dedupe ----------
 
 test('an unreadable cache is archived aside and surfaced rather than silently overwritten', async () => {
@@ -1869,8 +1605,13 @@ test('the cache prunes the oldest unpublished reviews and keeps published histor
       number,
       headSha: `h${number}`,
       finishedAt: number * 10,
-      published: [],
-      publishedItems: [],
+      rounds: [roundWithSnapshot([], { summary: '', nextSteps: [], entries: null }, {
+        round: 1,
+        headSha: `h${number}`,
+        startedAt: number * 10,
+        finishedAt: number * 10,
+        published: [],
+      })],
       comment: null,
     });
   }
@@ -1879,7 +1620,13 @@ test('the cache prunes the oldest unpublished reviews and keeps published histor
     number: 100,
     headSha: 'h100',
     finishedAt: 1,
-    published: [{ id: 900, url: 'https://git.example/comment/900', round: 1, publishedAt: 1, itemCount: 1 }],
+    rounds: [roundWithSnapshot([], { summary: '', nextSteps: [], entries: null }, {
+      round: 1,
+      headSha: 'h100',
+      startedAt: 1,
+      finishedAt: 1,
+      published: [{ id: 900, url: 'https://git.example/comment/900', round: 1, snapshotVersion: 1, publishedAt: 1, itemCount: 1 }],
+    })],
   });
   const plugin = await setup({ reviews, skipLoadedCheck: true });
   try {
@@ -1902,29 +1649,6 @@ test('the cache prunes the oldest unpublished reviews and keeps published histor
 
 
 // ---------- batch file analysis ----------
-
-/** A finished review with two files and no per-file analyses yet. */
-function unanalyzedReview() {
-  return legacyReview({
-    files: [
-      { path: 'src/a.js', previousPath: '', status: 'modified', additions: 1, deletions: 0, changes: 1 },
-      { path: 'src/b.js', previousPath: '', status: 'modified', additions: 1, deletions: 1, changes: 2 },
-    ],
-    explanations: [],
-    report: {
-      verdict: 'suggest',
-      summary: '报告',
-      risks: [],
-      order: [{ file: 'src/a.js', reason: '' }, { file: 'src/b.js', reason: '' }],
-      focus: {},
-    },
-    conclusion: null,
-    conclusionAt: 0,
-    comment: null,
-    published: [],
-    publishedItems: [],
-  });
-}
 
 const BATCH_DIFF = [
   'diff --git a/src/a.js b/src/a.js',
@@ -2042,125 +1766,6 @@ async function multiPrFetch(url) {
   }
   throw new Error(`unexpected fetch in test: ${target}`);
 }
-
-/** A finished, unanalyzed review record for one pull request number. */
-function unanalyzedPr(number) {
-  const review = unanalyzedReview();
-  return {
-    ...review,
-    number,
-    pull: { ...review.pull, number, title: `PR ${number}`, url: `https://git.example/acme/demo/pulls/${number}` },
-  };
-}
-
-
-
-
-
-
-
-
-
-
-
-
-test('restored legacy cache folds suggestions into suggest findings', async () => {
-  const restored = legacyReview({
-    files: [{ path: 'src/a.js', previousPath: '', status: 'modified', additions: 1, deletions: 0, changes: 1 }],
-    explanations: [{
-      file: 'src/a.js',
-      status: 'done',
-      error: null,
-      // The legacy shape: a separate `suggestions` list next to `issues`.
-      explanation: {
-        verdict: 'block',
-        summary: '旧分析',
-        issues: [{ severity: 'block', point: '旧问题', line: 1 }],
-        suggestions: [{ text: '旧的独立建议', line: 4 }],
-      },
-      chat: [],
-      updatedAt: 150,
-    }],
-  });
-  const plugin = await setup({ fetch: batchFetch, reviews: { 1: restored } });
-  try {
-    const review = await plugin.review();
-    const entry = review.explanations.find((item) => item.file === 'src/a.js');
-    assert.deepEqual(entry.explanation.issues, [
-      { severity: 'block', point: '旧问题', suggestion: '', line: 1 },
-      { severity: 'suggest', point: '旧的独立建议', suggestion: '', line: 4 },
-    ]);
-    assert.equal(entry.explanation.suggestions, undefined);
-  } finally {
-    await plugin.dispose();
-  }
-});
-
-test('a restored legacy record persists the merged shape with no suggestions key', async () => {
-  const legacy = legacyReview({
-    conclusion: null,
-    explanations: [{
-      file: 'src/a.js',
-      status: 'done',
-      error: null,
-      // The legacy shape: `issues` next to a separate string `suggestions` list.
-      explanation: {
-        verdict: 'block',
-        summary: '旧分析',
-        issues: [{ severity: 'block', point: '旧问题', line: 3 }],
-        suggestions: ['补个测试'],
-      },
-      chat: [],
-      updatedAt: 150,
-    }],
-  });
-  const plugin = await setup({ reviews: { 1: legacy } });
-  let payload;
-  try {
-    // Any write schedules a save; review_update_report leaves the explanations untouched,
-    // so the persisted bytes reflect exactly what restore normalized into memory.
-    await plugin.runTool('review_update_report', { revision: 0, summary: '初筛报告' });
-    const cacheFile = path.join(plugin.home, '.dsh', 'pr-review', CACHE_SLUG);
-    // Poll for the saved content instead of sleeping past the 800ms debounce: the cache
-    // file already exists (the legacy pre-save bytes), so only the merged shape proves
-    // the rewrite landed, however slow the flush is.
-    const deadline = Date.now() + 5000;
-    payload = null;
-    while (payload === null && Date.now() < deadline) {
-      await delay(50);
-      try {
-        const parsed = JSON.parse(await readFile(cacheFile, 'utf8'));
-        const explanation = parsed.reviews?.['1']?.explanations?.[0]?.explanation;
-        if (explanation !== undefined && !JSON.stringify(parsed).includes('"suggestions"')) payload = parsed;
-      } catch {
-        // Save not landed yet (or mid-rename); keep polling.
-      }
-    }
-    assert.notEqual(payload, null, 'the debounced save rewrote the cache with the merged shape');
-    const saved = payload.reviews['1'].explanations[0].explanation;
-    assert.deepEqual(saved.issues, [
-      { severity: 'block', point: '旧问题', suggestion: '', line: 3 },
-      { severity: 'suggest', point: '补个测试', suggestion: '', line: 0 },
-    ]);
-    assert.equal(JSON.stringify(payload).includes('"suggestions"'), false, 'no suggestions key survives on disk');
-  } finally {
-    await plugin.dispose();
-  }
-
-  // Re-restoring the round-tripped cache yields the identical merged shape (no oscillation).
-  const second = await setup({ cacheText: JSON.stringify(payload) });
-  try {
-    const review = await second.review();
-    const entry = review.explanations.find((item) => item.file === 'src/a.js');
-    assert.deepEqual(entry.explanation.issues, payload.reviews['1'].explanations[0].explanation.issues);
-    assert.equal(entry.explanation.suggestions, undefined);
-  } finally {
-    await second.dispose();
-  }
-});
-
-
-
 
 // ---------- DSH plugin conventions ----------
 
@@ -2364,28 +1969,23 @@ test('agent engine runs through the plugin, binds writes to its PR, and refuses 
       await executeTool('review_update_analysis', {
         path: 'src/a.js',
         revision: revisionOf(first),
-        verdict: 'suggest',
         summary: '有一个建议',
-        issues: [{ point: 'agent finding', severity: 'suggest', line: 1 }],
+        findings: [{ file: 'src/a.js', severity: 'suggest', problem: 'agent finding', fix: '', line: 1 }],
       }, agent);
       const secondGet = await executeTool('review_get', {}, agent);
       await executeTool('review_update_report', {
         revision: revisionOf(secondGet),
-        verdict: 'pass',
         summary: 'Agent 报告',
-        risks: [],
         order: [],
-        focus: {},
+        findings: [],
       }, agent);
       const thirdGet = await executeTool('review_get', {}, agent);
       await executeTool('review_update_conclusion', {
         revision: revisionOf(thirdGet),
-        verdict: 'pass',
         summary: 'Agent 结论',
-        blockers: [],
-        suggestions: [],
+        entries: [],
         nextSteps: [],
-        previousVerdicts: [{ index: 1, status: 'fixed' }],
+        resolutions: [],
       }, agent);
       try {
         await executeTool('review_publish', {}, agent);
@@ -2411,7 +2011,7 @@ test('agent engine runs through the plugin, binds writes to its PR, and refuses 
     // The later-finished PR 2 is untouched: the agent was bound to #1.
     const other = await plugin.review(2);
     assert.equal(other.report.summary, '初步报告');
-    assert.equal(other.revision, 0);
+    assert.equal(other.revision, 1);
     assert.ok(publishError !== null, 'publish from the runner session is rejected');
     assert.match(String(publishError.message), /不能发布/);
     assert.deepEqual(plugin.agentState.mounts, ['pr-review-readonly']);
@@ -2499,128 +2099,11 @@ test('a reviewing record saved before restart is restored as a retryable error',
   }
 });
 
-test('the delta compares the previous conclusion items, not per-file findings', async () => {
-  const conclusion = { verdict: 'block', summary: '旧结论', blockers: [{ file: 'src/a.js', point: '旧问题' }], suggestions: [], nextSteps: [] };
-  const currentConclusion = {
-    verdict: 'block',
-    summary: '新结论',
-    blockers: [{ file: 'src/a.js', point: '旧问题' }],
-    suggestions: [],
-    nextSteps: [],
-  };
-  const record = legacyReview({
-    round: 2,
-    previousRound: {
-      round: 1,
-      headSha: 'abc123',
-      conclusion,
-      items: [
-        { kind: 'blocker', id: 'b-old', file: 'src/a.js', point: '旧问题', line: 1, index: 1 },
-        { kind: 'suggestion', id: 's-old', file: 'src/a.js', point: '旧建议', line: 2, index: 2 },
-      ],
-    },
-    conclusion: currentConclusion,
-    conclusionAt: 600,
-    // 逐文件 findings 故意保留 20 条，确认它不再进入结论层对比。
-    roundHistory: [
-      {
-        round: 1,
-        headSha: 'abc123',
-        startedAt: 100,
-        finishedAt: 200,
-        conclusions: [{ version: 1, createdAt: 300, source: 'model', conclusion, coverage: null }],
-        feedback: null,
-        publishedIds: [],
-        findings: Array.from({ length: 20 }, (_, index) => ({
-          index: index + 1, file: 'src/a.js', severity: 'suggest', point: `逐文件意见 ${index + 1}`, line: 1, suggestion: '',
-        })),
-      },
-      {
-        round: 2,
-        headSha: 'newsha',
-        startedAt: 400,
-        finishedAt: 0,
-        conclusions: [{
-          version: 1,
-          createdAt: 600,
-          source: 'model',
-          conclusion: currentConclusion,
-          coverage: null,
-          previousVerdicts: [
-            { index: 1, status: 'still-open' },
-            { index: 2, status: 'fixed' },
-          ],
-        }],
-        feedback: null,
-        publishedIds: [],
-      },
-    ],
-  });
-  const plugin = await setup({ reviews: { 1: record } });
-  try {
-    const review = await plugin.review();
-    assert.equal(review.delta.baselineRound, 1);
-    assert.deepEqual(review.delta.resolved.map((item) => item.point), ['旧建议'], JSON.stringify(review.delta));
-    assert.deepEqual(review.delta.stillOpen.map((item) => item.previous.point), ['旧问题']);
-    assert.deepEqual(review.delta.pending, []);
-    assert.deepEqual(review.delta.undetermined, []);
-  } finally {
-    await plugin.dispose();
-  }
-});
-
-test('a conclusion delta without previousVerdicts never reports an omitted item as fixed', async () => {
-  const conclusion = { verdict: 'block', summary: '旧结论', blockers: [{ file: 'src/a.js', point: '旧问题' }], suggestions: [], nextSteps: [] };
-  const currentConclusion = { verdict: 'block', summary: '新结论', blockers: [{ file: 'src/a.js', point: '旧问题' }], suggestions: [], nextSteps: [] };
-  const record = legacyReview({
-    round: 2,
-    previousRound: {
-      round: 1,
-      headSha: 'abc123',
-      conclusion,
-      items: [
-        { kind: 'blocker', id: 'b-old', file: 'src/a.js', point: '旧问题', line: 1, index: 1 },
-        { kind: 'suggestion', id: 's-old', file: 'src/a.js', point: '旧建议', line: 2, index: 2 },
-      ],
-    },
-    conclusion: currentConclusion,
-    conclusionAt: 600,
-    roundHistory: [
-      {
-        round: 1,
-        headSha: 'abc123',
-        startedAt: 100,
-        finishedAt: 200,
-        conclusions: [{ version: 1, createdAt: 300, source: 'model', conclusion, coverage: null }],
-        feedback: null,
-        publishedIds: [],
-      },
-      {
-        round: 2,
-        headSha: 'newsha',
-        startedAt: 400,
-        finishedAt: 0,
-        conclusions: [{ version: 1, createdAt: 600, source: 'model', conclusion: currentConclusion, coverage: null }],
-        feedback: null,
-        publishedIds: [],
-      },
-    ],
-  });
-  const plugin = await setup({ reviews: { 1: record } });
-  try {
-    const review = await plugin.review();
-    assert.deepEqual(review.delta.resolved, []);
-    assert.deepEqual(review.delta.stillOpen.map((item) => item.previous.point), ['旧问题']);
-    assert.deepEqual(review.delta.undetermined.map((item) => item.point), ['旧建议']);
-  } finally {
-    await plugin.dispose();
-  }
-});
-
 test('review_update_conclusion persists resolutions for the conclusion delta', async () => {
   const baseline = [
     { id: 'f-aaaaaaaa', file: 'src/a.js', line: 1, severity: 'block', problem: '旧问题', fix: '' },
     { id: 'f-bbbbbbbb', file: 'src/a.js', line: 2, severity: 'suggest', problem: '旧建议', fix: '' },
+    { id: 'f-dddddddd', file: 'src/a.js', line: 3, severity: 'suggest', problem: '旧待定', fix: '' },
   ];
   const record = newShapeRecord({
     round: 2,
@@ -2642,21 +2125,24 @@ test('review_update_conclusion persists resolutions for the conclusion delta', a
   try {
     const before = await plugin.review();
     assert.equal(before.delta.baselineRound, 1);
-    assert.deepEqual(before.delta.undetermined.map((item) => item.problem), ['旧问题', '旧建议']);
+    assert.deepEqual(before.delta.undetermined.map((item) => item.problem), ['旧问题', '旧建议', '旧待定']);
 
     await plugin.runTool('review_update_conclusion', {
       revision: before.revision,
       summary: '新结论',
       resolutions: [
-        { previousFindingId: 'f-aaaaaaaa', status: 'still-open', currentFindingId: 'f-cccccccc' },
-        { previousFindingId: 'f-bbbbbbbb', status: 'fixed' },
+        { previousFindingId: 'f-aaaaaaaa', status: 'still-open', currentFindingId: 'f-cccccccc', evidence: 'src/a.js:1 仍未判空' },
+        { previousFindingId: 'f-bbbbbbbb', status: 'fixed', evidence: 'src/a.js:2 已补测试' },
       ],
     });
     const after = await plugin.review();
     assert.deepEqual(after.delta.resolved.map((item) => item.problem), ['旧建议']);
     assert.deepEqual(after.delta.stillOpen.map((item) => item.problem), ['旧问题']);
+    assert.deepEqual(after.delta.undetermined.map((item) => item.problem), ['旧待定']);
     assert.deepEqual(after.delta.newFindings, []);
     assert.equal(after.rounds[0].snapshots[0].resolutions.length, 2);
+    assert.equal(after.rounds[0].snapshots[0].resolutions[0].evidence, 'src/a.js:1 仍未判空');
+    assert.equal(after.rounds[0].snapshots[0].resolutions[1].evidence, 'src/a.js:2 已补测试');
   } finally {
     await plugin.dispose();
   }
@@ -2743,7 +2229,19 @@ test('serializeReview sends derived verdict, fileVerdicts, coverage and conclusi
       startedAt: 1,
       finishedAt: 2,
       baseline: { round: 0, headSha: '', findings: [], dismissed: [] },
-      snapshots: [],
+      snapshots: [{
+        version: 1,
+        createdAt: 500,
+        source: 'model',
+        findings: [
+          { id: 'f-1', file: 'src/a.js', line: 3, severity: 'block', problem: '会崩', fix: '判空' },
+        ],
+        report: { summary: 'frozen digest', order: [{ file: 'src/a.js', reason: 'entry' }] },
+        conclusion: { summary: 'frozen', nextSteps: [], entries: [{ findingId: 'f-1', text: '冻结阻塞' }] },
+        verdict: 'block',
+        coverage: { analyzed: 1, total: 2, unanalyzed: ['src/b.js'] },
+        resolutions: [],
+      }],
       published: [],
       feedback: null,
     }],
@@ -2765,7 +2263,138 @@ test('serializeReview sends derived verdict, fileVerdicts, coverage and conclusi
     assert.equal(view.conclusionView.verdict, 'block');
     assert.deepEqual(view.conclusionView.blockers.map((item) => item.finding.id), ['f-1']);
     assert.deepEqual(view.conclusionView.suggestions.map((item) => item.finding.id), ['f-2']);
+    // Historical snapshots arrive with the same resolved view shape as the live conclusion.
+    const frozen = view.rounds[0].snapshots[0].view;
+    assert.equal(frozen.verdict, 'block');
+    assert.equal(frozen.summary, 'frozen');
+    assert.deepEqual(frozen.blockers.map((item) => item.finding.id), ['f-1']);
+    assert.equal(frozen.blockers[0].text, '冻结阻塞');
     assert.equal(view.stale, false);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test('finding severity drives the overview verdict and the conclusion view together', async () => {
+  const harness = await setup({ reviews: { 1: newShapeRecord({ revision: 0 }) } });
+  try {
+    let view = await harness.review(1);
+    await harness.runTool('review_add_finding', {
+      number: 1,
+      revision: view.revision,
+      file: 'src/a.js',
+      line: 3,
+      severity: 'block',
+      problem: '会崩',
+      fix: '判空',
+    });
+    view = await harness.review(1);
+    assert.equal(view.verdict, 'block');
+    assert.equal(view.conclusionView.verdict, 'block');
+    assert.deepEqual(view.conclusionView.blockers.map((item) => item.finding.problem), ['会崩']);
+
+    await harness.runTool('review_update_finding', {
+      number: 1,
+      revision: view.revision,
+      id: view.findings[0].id,
+      severity: 'suggest',
+    });
+    view = await harness.review(1);
+    assert.equal(view.verdict, 'suggest');
+    assert.equal(view.conclusionView.verdict, 'suggest');
+    assert.deepEqual(view.conclusionView.suggestions.map((item) => item.finding.problem), ['会崩']);
+
+    await harness.runTool('review_remove_finding', {
+      number: 1,
+      revision: view.revision,
+      id: view.findings[0].id,
+    });
+    view = await harness.review(1);
+    assert.equal(view.verdict, 'pass');
+    assert.equal(view.conclusionView.verdict, 'pass');
+    assert.deepEqual(view.conclusionView.blockers, []);
+    assert.deepEqual(view.conclusionView.suggestions, []);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test('hiding a block finding keeps the verdict and drops it from the published comment', async () => {
+  const finding = { id: 'f-hidden', file: 'src/a.js', line: 3, severity: 'block', problem: '隐藏的阻塞内容', fix: '加判空' };
+  const conclusion = { summary: '隐藏阻塞项', nextSteps: [], entries: [{ findingId: 'f-hidden', hidden: true }] };
+  const harness = await setup({
+    reviews: { 1: legacyReview({ findings: [finding], conclusion, rounds: [roundWithSnapshot([finding], conclusion)] }) },
+  });
+  try {
+    const view = await harness.review(1);
+    assert.equal(view.verdict, 'block');
+    assert.equal(view.conclusionView.verdict, 'block');
+    assert.equal(view.conclusionView.blockers[0].hidden, true);
+
+    const preview = await harness.call('/pr-review-api/comment/preview', 'POST', { number: 1 });
+    assert.equal(preview.status, 200);
+    assert.match(preview.json.markdown, /PR 审查结论：阻塞/);
+    assert.doesNotMatch(preview.json.markdown, /隐藏的阻塞内容/);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test('a dismissed finding survives into the next round baseline', async () => {
+  const workspace = await makeGitWorkspace();
+  const finding = { id: 'f-dismiss', file: 'src/a.js', line: 3, severity: 'suggest', problem: '误报', fix: '' };
+  const plugin = await setup({
+    reviews: {
+      1: newShapeRecord({
+        revision: 0,
+        headSha: workspace.headSha,
+        findings: [finding],
+        pull: { number: 1, title: 't', body: 'b', headSha: workspace.headSha },
+      }),
+    },
+    fetch: agentFetch(workspace.headSha),
+    onAgentFollowup: async () => {},
+  });
+  try {
+    let view = await plugin.review(1);
+    await plugin.runTool('review_remove_finding', {
+      number: 1,
+      revision: view.revision,
+      id: finding.id,
+      dismiss: true,
+    });
+    view = await plugin.review(1);
+    assert.deepEqual(view.dismissed.map((item) => item.id), [finding.id]);
+
+    const context = await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
+    assert.equal(context.json.supported, true);
+    await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
+    const done = await plugin.waitFor(1, (review) => review.status !== 'reviewing', 8000);
+    const nextRound = done.rounds[done.rounds.length - 1];
+    assert.equal(nextRound.round, 2);
+    assert.deepEqual(nextRound.baseline.dismissed.map((item) => item.id), [finding.id]);
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('an old-shape cache record is ignored instead of migrated', async () => {
+  const legacy = {
+    number: 1,
+    status: 'done',
+    headSha: 'abc',
+    explanations: [{ file: 'src/a.js', status: 'done', explanation: { issues: [{ severity: 'block', point: '旧问题' }] } }],
+    conclusion: { verdict: 'block', summary: '旧结论', blockers: [{ file: 'src/a.js', point: '旧问题' }], suggestions: [] },
+    publishedItems: [],
+    humanItemIds: [],
+  };
+  const harness = await setup({
+    cacheText: JSON.stringify({ savedAt: 1, reviews: { 1: legacy } }),
+    skipLoadedCheck: true,
+  });
+  try {
+    assert.equal(await harness.review(1), null, 'an old-shape record is treated as not reviewed');
   } finally {
     await harness.dispose();
   }
@@ -3017,7 +2646,17 @@ test('review_update_conclusion freezes a snapshot and blocks invalid entries', a
 });
 
 test('refreeze creates a human snapshot from live data and clears stale', async () => {
-  const harness = await setup({ reviews: { 1: newShapeRecord({ files: [{ path: 'src/a.js' }] }) } });
+  const harness = await setup({
+    reviews: { 1: newShapeRecord({ files: [{ path: 'src/a.js' }] }) },
+    fetch: async (url, init) => {
+      const target = String(url);
+      if (target.includes('/pulls?state=open')) return jsonResponse(200, []);
+      if (target.includes('/issues/1/comments') && init?.method === 'POST') {
+        return jsonResponse(201, { id: 903, html_url: 'https://git.example/comment/903' });
+      }
+      throw new Error(`unexpected fetch in refreeze test: ${target}`);
+    },
+  });
   try {
     await harness.runTool('review_update_analysis', {
       number: 1,
@@ -3039,9 +2678,12 @@ test('refreeze creates a human snapshot from live data and clears stale', async 
       severity: 'suggest',
     });
     assert.equal((await harness.review(1)).stale, true);
+    await assert.rejects(() => harness.runTool('review_publish', { number: 1 }), /结论已过期/);
     await harness.call('/pr-review-api/refreeze', 'POST', { number: 1 });
     assert.equal((await harness.review(1)).stale, false);
     assert.equal((await harness.review(1)).rounds[0].snapshots.at(-1).source, 'human');
+    const published = await harness.runTool('review_publish', { number: 1 });
+    assert.match(published, /已发布审查评论/);
   } finally {
     await harness.dispose();
   }

@@ -1646,6 +1646,18 @@ function normalizeWalkthrough(raw) {
       })(),
     }));
 }
+
+/** Drop conclusion entries whose finding no longer exists after a finding write. */
+function pruneConclusionEntries(record) {
+  const entries = record.conclusion?.entries;
+  if (!Array.isArray(entries)) return;
+  const ids = new Set(record.findings.map((item) => item.id));
+  const next = entries.filter((entry) => ids.has(entry.findingId));
+  if (next.length !== entries.length) {
+    record.conclusion = { ...record.conclusion, entries: next };
+    record.conclusionUpdatedAt = Date.now();
+  }
+}
 ```
 
 把 `review_update_analysis` 的 schema 改为（删除 `verdict` 与 `issues`，新增 `findings`）：
@@ -1773,6 +1785,7 @@ async execute(args, exec) {
   };
   record.analyses.set(args.path, next);
   record.findings = [...record.findings.filter((item) => item.file !== args.path), ...nextFindings];
+  pruneConclusionEntries(record);
   record.analysesUpdatedAt = Date.now();
   record.findingsUpdatedAt = Date.now();
   recordToolAudit(record, exec, 'review_update_analysis', `${args.path}: ${writeSummary(before, next)}`);
@@ -1828,6 +1841,7 @@ async execute(args, exec) {
   }
   record.report = next;
   record.findings = [...record.findings.filter((item) => item.file !== ''), ...nextFindings];
+  pruneConclusionEntries(record);
   record.reportUpdatedAt = Date.now();
   record.findingsUpdatedAt = Date.now();
   recordToolAudit(record, exec, 'review_update_report', `报告: ${writeSummary(before, next)}`);
@@ -1928,6 +1942,11 @@ async execute(args, exec) {
       throw toolError(TOOL_ERROR.invalidArgs, error.message);
     }
     next = { ...next, id: current.id };
+    const duplicateKey = `${next.file}\u0000${normalizeProblem(next.problem)}`;
+    if (record.findings.some((item) => item.id !== current.id
+      && `${item.file}\u0000${normalizeProblem(item.problem)}` === duplicateKey)) {
+      throw toolError(TOOL_ERROR.invalidArgs, '同一条 finding 已存在');
+    }
     record.findings = record.findings.map((item, i) => (i === index ? next : item));
     record.findingsUpdatedAt = Date.now();
     recordToolAudit(record, exec, 'review_update_finding', `${current.id}: ${next.problem}`);
@@ -1957,6 +1976,7 @@ async execute(args, exec) {
     const index = record.findings.findIndex((item) => item.id === args.id);
     if (index === -1) throw toolError(TOOL_ERROR.notFound, `finding 不存在：${args.id}`);
     const [removed] = record.findings.splice(index, 1);
+    pruneConclusionEntries(record);
     if (args.dismiss === true) {
       record.dismissed = [...(record.dismissed ?? []), {
         id: removed.id,
@@ -2161,6 +2181,7 @@ route(`${PREFIX}/refreeze`, {
       return;
     }
     const round = currentRoundEntry(record);
+    pruneConclusionEntries(record);
     const previous = round.snapshots[round.snapshots.length - 1] ?? null;
     const now = Date.now();
     const snapshot = freezeSnapshot({
@@ -2810,6 +2831,7 @@ function applyChatOps(record, ops) {
       const index = record.findings.findIndex((item) => item.id === op.id);
       if (index === -1) continue;
       const [removed] = record.findings.splice(index, 1);
+      pruneConclusionEntries(record);
       if (op.dismiss === true) {
         record.dismissed = [...(record.dismissed ?? []), {
           id: removed.id, file: removed.file, line: removed.line, severity: removed.severity,

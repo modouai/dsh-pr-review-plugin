@@ -170,7 +170,7 @@ const DANGEROUS_GLOBAL_TOOLS = [
  * actual tool set. */
 export const READONLY_AGENT_PROMPT = [
   '你是通过 pr-review-readonly 预设运行的只读审查 Agent。',
-  '可用的写回工具只有 review_update_analysis、review_update_report、review_update_conclusion、review_update_overview。',
+  '可用的写回工具只有 review_update_analysis、review_update_report、review_add_finding、review_update_finding、review_remove_finding、review_update_conclusion。',
   '你的工具集里没有 review_publish、write、bash、create_worktree。',
   '不要建议或尝试发布评论、重新生成结论，也不要在最终答复里声称这些工具可用。',
 ].join('\n');

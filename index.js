@@ -31,10 +31,6 @@ import {
   buildCommentMarkdown,
   parseChatReply,
   callModel,
-  findingsOf,
-  itemId,
-  normalizeConclusion,
-  normalizeVerdict,
   resolveSelection,
 } from './llm.js';
 import { loadPrompt } from './prompts.js';
@@ -271,6 +267,7 @@ function serializeReview(record) {
     dismissed: record.dismissed ?? [],
     report: record.report,
     conclusion: record.conclusion,
+    conclusionAt: record.conclusionUpdatedAt ?? 0,
     verdict: verdictOf(record.findings),
     fileVerdicts: fileVerdictsOf(record.findings, record.files),
     coverage: coverageOf(record.analyses, record.files),
@@ -282,7 +279,13 @@ function serializeReview(record) {
       currentFindings: record.findings,
     }),
     stale: staleOf(record),
-    rounds: record.rounds,
+    rounds: (Array.isArray(record.rounds) ? record.rounds : []).map((entry) => ({
+      ...entry,
+      snapshots: (Array.isArray(entry?.snapshots) ? entry.snapshots : []).map((snapshot) => ({
+        ...snapshot,
+        view: conclusionViewOf(snapshot.conclusion, snapshot.findings, snapshot.report?.order ?? []),
+      })),
+    })),
     published: allPublished(record),
     feedback: currentFeedback(record),
     pullChat: record.pullChat ?? [],
@@ -446,27 +449,6 @@ function currentRoundEntry(record) {
     record.rounds = [makeRoundEntry(Number(record.round) || 1, record.headSha ?? '', record.startedAt ?? 0)];
   }
   return record.rounds[record.rounds.length - 1];
-}
-
-/** Freeze the live state as a new snapshot of the current round (model generation or human edit). */
-function pushConclusionVersion(record, source, conclusion, coverage) {
-  if (conclusion === null || conclusion === undefined) return null;
-  const round = currentRoundEntry(record);
-  const previous = latestSnapshotOf(record);
-  const snapshot = freezeSnapshot({
-    findings: record.findings,
-    report: record.report,
-    conclusion,
-    coverage: coverage === undefined ? (previous?.coverage ?? null) : coverage,
-    resolutions: previous?.resolutions ?? [],
-    source,
-    previousVersion: previous,
-  });
-  round.snapshots.push(snapshot);
-  record.conclusion = cloneJson(snapshot.conclusion);
-  record.conclusionUpdatedAt = snapshot.createdAt;
-  record.round = round.round;
-  return snapshot;
 }
 
 /** One persisted round entry, tolerating missing or older fields. */
@@ -2031,10 +2013,11 @@ export function apply(ctx, config) {
     const view = focus && typeof focus.view === 'string' ? focus.view : 'overview';
     if (view === 'file' && typeof focus.path === 'string' && focus.path !== '') {
       const entry = record.analyses.get(focus.path);
+      const count = (record.findings ?? []).filter((item) => item.file === focus.path).length;
       const analysis = entry === undefined
         ? '未分析'
         : entry.status === 'done'
-          ? `已分析（${(entry?.issues ?? []).length} 条意见）`
+          ? `已分析（${count} 条 finding）`
           : entry.status === 'error' ? '分析失败' : '分析中';
       lines.push(`当前查看：文件 ${focus.path}（${analysis}${focus.pane === 'analysis' ? '，分析面板' : '，代码变更面板'}）`);
     } else {
@@ -2077,76 +2060,6 @@ export function apply(ctx, config) {
   function recordReviewFocus(sessionId, focus) {
     if (typeof sessionId !== 'string' || sessionId === '') return;
     focusBySession.set(sessionId, focus);
-  }
-
-  /** Human-written conclusion items keep their existing ids where the point is unchanged. */
-  function normalizeConclusionItems(kind, items, existing) {
-    const byKey = new Map();
-    for (const item of Array.isArray(existing) ? existing : []) {
-      if (item !== null && typeof item === 'object' && typeof item.point === 'string') {
-        byKey.set(`${typeof item.file === 'string' ? item.file : ''}|${item.point}`, item.id);
-      }
-    }
-    const seen = new Set();
-    const output = [];
-    for (const raw of Array.isArray(items) ? items : []) {
-      if (raw === null || typeof raw !== 'object') throw toolError(TOOL_ERROR.invalidArgs, `${kind} 每条必须是对象`);
-      const point = typeof raw.point === 'string' ? raw.point.trim() : '';
-      if (point === '') throw toolError(TOOL_ERROR.invalidArgs, `${kind} 每条需要 point`);
-      if (point.length > 500) throw toolError(TOOL_ERROR.limitExceeded, `${kind} 某条超过 500 字，请拆分后重试`);
-      const file = typeof raw.file === 'string' ? raw.file.trim() : '';
-      const line = Number.isInteger(raw.line) && raw.line > 0 ? raw.line : 0;
-      const prior = byKey.get(`${file}|${point}`);
-      let id = typeof prior === 'string' && prior !== '' ? prior : itemId(kind, file, point);
-      if (seen.has(id)) id = itemId(kind, file, point);
-      seen.add(id);
-      output.push({ id, file, point, line });
-    }
-    return output;
-  }
-
-  /** Totals the overview shows: initial risks and per-file findings (suggestions included). */
-  function overviewCounts(record) {
-    const risks = Array.isArray(record.report?.risks) ? record.report.risks.length : 0;
-    let issues = 0;
-    for (const entry of record.analyses.values()) {
-      if (entry.status !== 'done' || entry === null || entry === undefined) continue;
-      issues += findingsOf(entry).length;
-    }
-    return { risks, issues };
-  }
-
-  /**
-   * Clear the findings the overview renders, at the scope the caller names:
-   * - `suggest`: every suggest-severity finding plus suggest-severity initial risks;
-   * - `all`: every finding and every initial risk.
-   * `suggestions` is the deprecated pre-merge alias and behaves like `suggest`.
-   * Block-severity items always survive unless the scope is `all`.
-   * `at` stamps the edits: callers writing a conclusion pass the same instant they used
-   * for it, so a cleared finding can never look newer than the conclusion it belongs to.
-   */
-  function clearOverviewFindings(record, scope, at = Date.now()) {
-    const cleared = { issues: 0, risks: 0 };
-    const effective = scope === 'suggestions' ? 'suggest' : scope;
-    if (effective !== 'suggest' && effective !== 'all') return cleared;
-    for (const entry of record.analyses.values()) {
-      if (entry.status !== 'done' || entry === null || entry === undefined) continue;
-      const findings = findingsOf(entry);
-      const nextFindings = effective === 'all' ? [] : findings.filter((item) => item.severity === 'block');
-      cleared.issues += findings.length - nextFindings.length;
-      if (nextFindings.length === findings.length) continue;
-      // No in-tree write path produces the legacy `suggestions` key any more, but clearing
-      // still drops it when rewriting: a stale out-of-tree cache must not fold straight back
-      // on every later read while the count claimed the findings cleared.
-      const { suggestions: _legacy, ...explanation } = entry;
-      entry = { ...explanation, issues: nextFindings };
-      entry.updatedAt = at;
-    }
-    const risks = Array.isArray(record.report?.risks) ? record.report.risks : [];
-    const nextRisks = effective === 'all' ? [] : risks.filter((item) => item?.severity === 'block');
-    cleared.risks = risks.length - nextRisks.length;
-    if (cleared.risks > 0) record.report = { ...record.report, risks: nextRisks };
-    return cleared;
   }
 
   /** Read-only review tools: they never mutate review data. */
@@ -2958,138 +2871,6 @@ export function apply(ctx, config) {
             links.pullUrl === '' ? 'PR 链接：无' : `代码平台：${links.pullUrl}`,
             links.latestCommentUrl === '' ? '最新审查评论：还没有发布过评论' : `最新审查评论：${links.latestCommentUrl}`,
             `已发布评论：${allPublished(record).length} 条`,
-          ]);
-        },
-      },
-      {
-        name: 'review_update_overview',
-        description: '一次更新「总览」：总体评价/摘要、总体初筛风险、审查顺序、审查重点，以及当前轮结论（阻塞项/修改建议/下一步），可选清理逐文件审查意见（clearFindings）。会刷新结论时间戳（清除 stale），并让面板、发布评论与后续重新生成看到同一份总览；用户说“结论通过 / 清理意见”时优先用它，不要逐个文件改。必须带 revision。',
-        parameters: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            revision: { type: 'integer', description: 'review_get 返回的 revision。' },
-            verdict: { type: 'string', enum: ['pass', 'suggest', 'block'], description: '总体评价（同时写入总体报告与结论）。' },
-            summary: { type: 'string', description: '总体摘要（同时写入总体报告与结论）。' },
-            risks: {
-              type: 'array',
-              items: { type: 'object', additionalProperties: true },
-              description: '总体初筛风险（传入即整体替换）；每条 { severity?, file?, point }，point ≤ 500 字。',
-            },
-            order: {
-              type: 'array',
-              items: { type: 'object', additionalProperties: true },
-              description: '审查顺序（传入即整体替换）；每条 { file, reason? }。',
-            },
-            focus: { type: 'object', additionalProperties: true, description: '审查重点（自由结构）。' },
-            blockers: {
-              type: 'array',
-              items: { type: 'object', additionalProperties: true },
-              description: '结论阻塞项（传入即整体替换，[] 表示没有阻塞项）；每条 { point, file?, line? }。',
-            },
-            suggestions: {
-              type: 'array',
-              items: { type: 'object', additionalProperties: true },
-              description: '结论修改建议（传入即整体替换，[] 表示去掉该小节）；每条 { point, file?, line? }。',
-            },
-            nextSteps: {
-              type: 'array',
-              items: { type: 'string' },
-              description: '结论下一步清单（传入即整体替换，[] 表示清空）。',
-            },
-            clearFindings: {
-              type: 'string',
-              enum: ['none', 'suggest', 'all'],
-              description: '清理逐文件/风险层面的 findings：suggest=清 suggest 级审查意见与 suggest 级初筛风险（保留阻塞项）；all=清空全部意见与风险；suggestions 为弃用别名，等同 suggest。默认 none。',
-            },
-            number: numberProperty,
-          },
-          required: ['revision'],
-        },
-        output: textOutput,
-        async execute(args, exec) {
-          const record = requireToolReview(exec.agent, args.number);
-          assertActiveRunnerWrite(record, exec.agent);
-          if (record.report === null || record.report === undefined) {
-            throw toolError(TOOL_ERROR.notFound, '还没有总体报告：请先完成审查（review_list_prs 可看状态）。');
-          }
-          assertToolRevision(record, args.revision);
-          const beforeReport = record.report;
-          const beforeConclusion = record.conclusion ?? null;
-          const beforeCounts = overviewCounts(record);
-
-          // 1) report-level fields
-          const nextReport = { ...beforeReport };
-          let reportChanged = false;
-          if (args.verdict !== undefined) { nextReport.verdict = normalizeVerdict(args.verdict, beforeReport.verdict ?? 'suggest'); reportChanged = true; }
-          if (args.summary !== undefined) { nextReport.summary = String(args.summary); reportChanged = true; }
-          if (args.risks !== undefined) {
-            nextReport.risks = args.risks.map((item) => {
-              if (item === null || typeof item !== 'object') throw toolError(TOOL_ERROR.invalidArgs, 'risks 的每一行必须是对象');
-              const point = typeof item.point === 'string' ? item.point.trim() : '';
-              if (point === '') throw toolError(TOOL_ERROR.invalidArgs, 'risks 每行需要 point');
-              if (point.length > 500) throw toolError(TOOL_ERROR.limitExceeded, 'risks 某条超过 500 字，请精简');
-              return { severity: item.severity === 'block' ? 'block' : 'suggest', file: typeof item.file === 'string' ? item.file : '', point };
-            });
-            reportChanged = true;
-          }
-          if (args.order !== undefined) {
-            nextReport.order = args.order.map((item) => {
-              if (item === null || typeof item !== 'object') throw toolError(TOOL_ERROR.invalidArgs, 'order 的每一行必须是对象');
-              const file = typeof item.file === 'string' ? item.file : '';
-              if (file === '') throw toolError(TOOL_ERROR.invalidArgs, 'order 每行需要 file');
-              return { file, reason: typeof item.reason === 'string' ? item.reason : '' };
-            });
-            reportChanged = true;
-          }
-          if (args.focus !== undefined) { nextReport.focus = args.focus; reportChanged = true; }
-          if (reportChanged) {
-            if (JSON.stringify(nextReport).length > 12_000) throw toolError(TOOL_ERROR.limitExceeded, '报告超过 12000 字符，请精简后重试。');
-            record.report = nextReport;
-          }
-
-          // 2) conclusion-level fields (one human version, ids preserved)
-          const working = {
-            verdict: normalizeVerdict(args.verdict, beforeConclusion?.verdict ?? 'suggest'),
-            summary: args.summary ?? beforeConclusion?.summary ?? '',
-            blockers: args.blockers === undefined
-              ? (Array.isArray(beforeConclusion?.blockers) ? beforeConclusion.blockers : [])
-              : normalizeConclusionItems('blocker', args.blockers, beforeConclusion?.blockers),
-            suggestions: args.suggestions === undefined
-              ? (Array.isArray(beforeConclusion?.suggestions) ? beforeConclusion.suggestions : [])
-              : normalizeConclusionItems('suggestion', args.suggestions, beforeConclusion?.suggestions),
-            nextSteps: args.nextSteps === undefined
-              ? (Array.isArray(beforeConclusion?.nextSteps) ? beforeConclusion.nextSteps : [])
-              : args.nextSteps.map((item) => {
-                  if (typeof item !== 'string' || item.trim() === '') throw toolError(TOOL_ERROR.invalidArgs, 'nextSteps 每条必须是非空字符串');
-                  return item.trim();
-                }),
-          };
-          const normalized = normalizeConclusion(working, { files: (record.files ?? []).map((file) => file.path) });
-          // One instant for every stamp. The conclusion is written last, so the report and
-          // explanation edits below can never read as newer than it (which would mark the
-          // fresh conclusion stale again — a millisecond tick used to do exactly that).
-          const writeAt = Date.now();
-          pushConclusionVersion(record, 'human', normalized, toolCoverage(record));
-
-          // 3) optional findings cleanup (evidence layer the overview renders)
-          const cleared = clearOverviewFindings(record, args.clearFindings ?? 'none', writeAt);
-          if (reportChanged || cleared.risks > 0) record.reportUpdatedAt = writeAt;
-
-          const afterCounts = overviewCounts(record);
-          recordToolAudit(
-            record,
-            exec,
-            'review_update_overview',
-            `风险 ${beforeCounts.risks}→${afterCounts.risks} · 审查意见 ${beforeCounts.issues}→${afterCounts.issues} · 结论 ${normalized.verdict}`,
-          );
-          scheduleSave();
-          return toolText([
-            `已更新总览（revision ${record.revision}）：结论 ${normalized.verdict} · ${normalized.summary.slice(0, 160)}`,
-            `阻塞项 ${normalized.blockers.length} 条 / 修改建议 ${normalized.suggestions.length} 条 / 下一步 ${normalized.nextSteps.length} 条`,
-            `初筛风险 ${afterCounts.risks} 条 · 逐文件审查意见 ${afterCounts.issues} 条`,
-            cleared.issues + cleared.risks === 0 ? '' : `已清理：意见 ${cleared.issues} 条、风险 ${cleared.risks} 条`,
-            '结论时间戳已刷新（stale 清除）；下一份发布评论、面板总览与重新生成看到的是同一份数据。',
           ]);
         },
       },

@@ -14,17 +14,17 @@ AI-assisted pull request review for the DeepSeek Harness Web UI. The plugin watc
 - **Automatic rounds**: the plugin polls for open pull requests and starts a new review round whenever new commits land (`autoReview` can be turned off).
 - **Per-file analysis**: the read-only Agent writes each file's analysis in the same round; `autoAnalyze` controls whether the task includes per-file analysis (on by default). With it off the Agent writes only the overall report and conclusion. Each analysis carries a per-hunk walkthrough, shown when you click a hunk in the diff.
 - **Review panel**: a right-sidebar panel inside the session — overview / changed files / conclusion three-page navigation. The overview shows the conversation state (author replies with cross-round comparison), a changes summary, the single review findings list, and review completeness; click a file to enter the diff with per-file analysis; the conclusion page carries the final conclusion, publish composing, and published records. Columns are resizable.
-- **Final conclusion**: written by the read-only Agent through `review_update_conclusion`, with review coverage (X of Y files analyzed) and a version number. When a later report/analysis is newer, the panel marks the conclusion stale; start a new round to re-review. It is the only decision surface in the panel — the overview no longer shows a preliminary verdict.
+- **Final conclusion**: written by the read-only Agent through `review_update_conclusion`, with review coverage (X of Y files analyzed) and a version number. When a later report/analysis is newer, the panel marks the conclusion stale; start a new round to re-review. It is the only decision surface in the panel — the overview no longer shows a preliminary verdict. **The verdict is derived from findings**: any `block` finding → block, otherwise any `suggest` → suggest, and no findings → pass; severity lives only on findings, and conclusion entries reference findings instead of storing a separate verdict or blocker/suggestion lists.
 - **Version history**: every conclusion version is kept, and each review round gets its own tab, so older rounds and versions stay readable.
-- **Reviewer feedback loop**: replies left by the implementer after the previous review comment are parsed into fixed / rejected / acknowledged states, marked on individual findings, and compared across rounds (resolved vs. still open).
+- **Reviewer feedback loop**: replies left by the implementer after the previous review comment are read and shown as raw text; on the next round the Agent writes per-finding `resolutions` (fixed / still-open / undetermined, with evidence), which drives the cross-round comparison.
 - **Publishing**: check "include in publish" directly on conclusion-page items, and the comment preview regenerates live from the selection; the publish dialog only does the final confirmation (full text and conflict notices). Comments are appended (never overwritten), tagged with the reviewed commit, round, conclusion version, and coverage.
 - **Chat integration**: the main conversation can read and update review data through the `review_*` tools, and the panel refreshes live — ask "risk 1 doesn't hold" or "rewrite suggestion 2" and the review updates in place.
 
 ### Chat tools
 
-Read: `review_list_prs`, `review_get`, `review_get_report`, `review_list_files`, `review_get_analysis`, `review_get_diff`, `review_get_file`, `review_list_rounds`, `review_get_round`, `review_get_comments`
+Read: `review_list_prs`, `review_get`, `review_get_report`, `review_list_files`, `review_get_analysis`, `review_get_findings`, `review_get_diff`, `review_get_file`, `review_list_rounds`, `review_get_round`, `review_get_comments`
 
-Write: `review_update_analysis`, `review_update_report`, `review_update_overview`, `review_update_conclusion` (optimistic-lock guarded), plus the panel action `review_publish` and `review_get_links`.
+Write: `review_update_analysis`, `review_update_report`, `review_add_finding`, `review_update_finding`, `review_remove_finding`, `review_update_conclusion` (optimistic-lock guarded), plus the panel action `review_publish` and `review_get_links`. Findings are the single source of truth: severity is only `block` or `suggest`, and the verdict shown by the overview, conclusion and published comment is derived from the findings.
 
 ## Requirements
 
@@ -309,11 +309,15 @@ The last two snippets are partial on purpose: unlisted keys keep their defaults.
 5. Use the "Conclusion" entry in the left column to open the conclusion page; the read-only Agent writes the conclusion through `review_update_conclusion`. If the report changes afterwards, the conclusion is marked stale — start a new round to re-review.
 6. Check "include in publish" on the conclusion items, expand the comment preview to confirm the Markdown, then click **Publish**. Each round appends a new comment; history is never overwritten.
 7. Use the round tabs at the top to revisit earlier rounds and conclusion versions (read-only).
-8. After the implementer replies under the previous review comment, click **Check developer feedback** (the panel also checks automatically every 2 minutes) to see per-finding states and the resolved-vs-still-open comparison. New commits start the next round.
+8. After the implementer replies under the previous review comment, click **Check developer feedback** (the panel also checks automatically every 2 minutes) to read the raw replies. The next review round maps them into per-finding `resolutions` (fixed / still-open / undetermined, with evidence) and shows the cross-round comparison. New commits start the next round.
 
 ## Data
 
 Review results are cached per repository under `~/.dsh/pr-review/<platform>-<repo>.json` (`gitea` uses the `forgejo` slug, so both names read the same cache). All conclusion versions and round history live in that cache and survive restarts; diffs and file contents are re-fetched on demand.
+
+Each record has one finding list (the `findings` array); per-file analyses and round snapshots reference finding ids instead of carrying `explanations`, `publishedItems`, `humanItemIds` or `previousVerdicts`. Severity lives only on findings (`block` / `suggest`); verdict, fileVerdicts, coverage, delta and each historical snapshot's `view` are derived by the host and sent to the client, which never re-derives them.
+
+The cache format was upgraded together with the finding single source: loading accepts only the new shape (`findings` / `analyses` / `rounds` are arrays). Old-shape records are ignored (treated as not reviewed) and the next poll reviews the new head; there is no old-field mapping and no migration branch.
 
 ## Notes
 

@@ -336,50 +336,6 @@ window.__ModuleLoader__.load({
       }
 
       /**
-       * Resolve an immutable round snapshot into the entry shape the server sends for the live
-       * `conclusionView`. The live view always comes from the server; a historical snapshot is
-       * rendered from its own frozen findings + entry references, and its verdict is read from
-       * the snapshot verbatim (never re-derived).
-       */
-      function conclusionViewFromSnapshot(snapshot) {
-        if (snapshot === null || snapshot === undefined) return null;
-        const findings = Array.isArray(snapshot.findings) ? snapshot.findings : [];
-        const byId = new Map(findings.map((finding) => [finding.id, finding]));
-        const order = new Map(
-          (Array.isArray(snapshot.report?.order) ? snapshot.report.order : [])
-            .map((item, index) => [item.file, index]),
-        );
-        const weight = (severity) => (severity === 'block' ? 0 : 1);
-        const conclusion = snapshot.conclusion ?? {};
-        const entryList = Array.isArray(conclusion.entries) && conclusion.entries.length > 0
-          ? conclusion.entries
-          : [...findings]
-            .sort((left, right) => weight(left.severity) - weight(right.severity)
-              || (order.get(left.file) ?? Number.MAX_SAFE_INTEGER) - (order.get(right.file) ?? Number.MAX_SAFE_INTEGER)
-              || (left.line ?? 0) - (right.line ?? 0)
-              || (String(left.id ?? '') < String(right.id ?? '') ? -1 : String(left.id ?? '') > String(right.id ?? '') ? 1 : 0))
-            .map((finding) => ({ findingId: finding.id }));
-        const resolved = entryList.flatMap((entry) => {
-          const finding = byId.get(entry.findingId);
-          if (finding === undefined) return [];
-          return [{
-            finding,
-            findingId: entry.findingId,
-            text: typeof entry.text === 'string' ? entry.text : finding.problem,
-            hidden: entry.hidden === true,
-          }];
-        });
-        return {
-          verdict: snapshot.verdict,
-          summary: typeof conclusion.summary === 'string' ? conclusion.summary : '',
-          nextSteps: Array.isArray(conclusion.nextSteps) ? [...conclusion.nextSteps] : [],
-          all: resolved,
-          blockers: resolved.filter((item) => item.finding.severity === 'block'),
-          suggestions: resolved.filter((item) => item.finding.severity === 'suggest'),
-        };
-      }
-
-      /**
        * Expanded body of the stale warning: the server reports only the flag, so the notice
        * names the state without guessing which files or report pieces changed.
        */
@@ -509,7 +465,7 @@ window.__ModuleLoader__.load({
 
       return {
         inlineMarkdown, renderMarkdown, ConclusionBlock, FeedbackBlock, PublishedBlock,
-        conclusionViewFromSnapshot, staleDetailOf, conclusionMetaLine, overviewFooter,
+        staleDetailOf, conclusionMetaLine, overviewFooter,
       };
     };
   },

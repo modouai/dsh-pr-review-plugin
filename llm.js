@@ -7,7 +7,6 @@
  * only summarizing the diff.
  */
 
-import { heuristicOrder, diffExcerpts } from './diff.js';
 import { fragment, renderPrompt } from './prompts.js';
 
 /**
@@ -160,16 +159,6 @@ function reviewerSystem(language) {
 }
 
 /**
- * The subset a short structured task needs. The feedback pass only maps replies onto four
- * states; the six axes and the simplification pass would add tokens without changing the answer.
- */
-function compactSystem(language) {
-  return renderPrompt('reviewer-compact', {
-    languageRule: languageRule(language, true),
-  });
-}
-
-/**
  * `zh`/`en` from any case or region form ('EN', 'en-US', 'en_us'); anything else — including a
  * missing or malformed value — reads as the Chinese default. One normalizer for the prompt
  * builders and the published comment, so the two can never disagree about the language.
@@ -184,10 +173,10 @@ function languageOf(options) {
   return normalizeLanguage(options !== null && typeof options === 'object' ? options.language : undefined);
 }
 
-/** Output-language rule; the compact prompt keeps its narrower "quoted text" wording. */
-function languageRule(language, compact = false) {
+/** Output-language rule for the shared reviewer prompt. */
+function languageRule(language) {
   const suffix = language === 'en' ? 'en' : 'zh';
-  return fragment(compact ? `language-compact-${suffix}` : `language-${suffix}`);
+  return fragment(`language-${suffix}`);
 }
 
 const FILE_LIST_LIMIT = 80;
@@ -268,240 +257,6 @@ export function buildChatPrompt(pull, file, findings, report, history, question,
   };
 }
 
-const FEEDBACK_STATUS_LABELS = {
-  'fixed-claimed': '作者表示已修复或已改',
-  disputed: '作者认为不成立/误报',
-  accepted: '作者认可但尚未修复',
-  question: '作者在询问澄清',
-};
-
-/** Cut a prompt section and say so explicitly instead of silently dropping the tail. */
-function truncateWithMarker(text, limit) {
-  const value = String(text ?? '');
-  if (value.length <= limit) return value;
-  return `${value.slice(0, limit)}\n……（内容过长，已截断，剩余 ${value.length - limit} 字符未提供）`;
-}
-
-/**
- * Normalize the per-item verdicts the model produces for the baseline findings
- * (review-delta spec v7): one valid verdict per baseline index, duplicates keep
- * the first, everything malformed is dropped — a dropped verdict falls back to
- * the conservative "still-open" at the call site, never to "fixed".
- */
-export function normalizePreviousVerdicts(raw, baselineCount) {
-  if (!Array.isArray(raw) || !Number.isInteger(baselineCount) || baselineCount <= 0) return [];
-  const seen = new Set();
-  const verdicts = [];
-  for (const item of Array.isArray(raw) ? raw : []) {
-    if (item === null || typeof item !== 'object') continue;
-    const index = Number.isInteger(item.index) && item.index >= 1 && item.index <= baselineCount ? item.index : 0;
-    if (index === 0 || seen.has(index)) continue;
-    if (item.status !== 'fixed' && item.status !== 'still-open' && item.status !== 'undetermined') continue;
-    seen.add(index);
-    const evidence = typeof item.evidence === 'string' && item.evidence.trim() !== '' ? { evidence: item.evidence.trim().slice(0, 500) } : {};
-    if (item.status === 'fixed') {
-      verdicts.push({ index, status: 'fixed', ...evidence });
-      continue;
-    }
-    if (item.status === 'undetermined') {
-      verdicts.push({ index, status: 'undetermined', ...evidence });
-      continue;
-    }
-    verdicts.push({
-      index,
-      status: 'still-open',
-      ...evidence,
-      ...(typeof item.point === 'string' && item.point.trim() !== '' ? { point: item.point.trim() } : {}),
-      ...(Number.isInteger(item.line) && item.line > 0 ? { line: Math.floor(item.line) } : {}),
-      ...(item.severity === 'block' || item.severity === 'suggest' ? { severity: item.severity } : {}),
-      ...(typeof item.suggestion === 'string' && item.suggestion.trim() !== '' ? { suggestion: item.suggestion.trim() } : {}),
-    });
-  }
-  return verdicts;
-}
-
-/** Wording that means the model itself did not verify the claim, whatever score it gave. */
-const DOUBT_PATTERNS = [
-  /无法确认/, /无法核实/, /无法判断/, /未能确认/, /证据不足/, /证据被截断/, /不足以确认/, /不确定/,
-  /could not (?:confirm|verify)/i,
-  /cannot (?:confirm|verify)/i,
-  /unable to (?:confirm|verify)/i,
-  /insufficient evidence/i,
-  /not (?:been )?verified/i,
-  /\buncertain\b/i,
-];
-
-function selfReportedDoubt(point) {
-  return DOUBT_PATTERNS.some((pattern) => pattern.test(point));
-}
-
-/**
- * The merged findings of one file explanation: every finding carries its own suggestion.
- * Legacy caches kept suggestions as a second list (plain strings or `{ point|text, line }`
- * objects); they fold in here as `suggest` findings so no reader ever branches on the old
- * shape. This is the single normalization point — normalizeExplanation and every backend
- * reader go through it.
- */
-export function findingsOf(explanation) {
-  const issues = (Array.isArray(explanation?.issues) ? explanation.issues : [])
-    .filter((item) => item !== null && typeof item === 'object')
-    .map((item) => ({
-      severity: item.severity === 'block' ? 'block' : 'suggest',
-      point: typeof item.point === 'string' ? item.point.trim() : '',
-      suggestion: typeof item.suggestion === 'string' ? item.suggestion.trim() : '',
-      line: typeof item.line === 'number' && Number.isFinite(item.line) && item.line > 0 ? Math.floor(item.line) : 0,
-    }))
-    .filter((item) => item.point !== '');
-  const legacy = (Array.isArray(explanation?.suggestions) ? explanation.suggestions : [])
-    .map((item) => {
-      if (typeof item === 'string') return { severity: 'suggest', point: item.trim(), suggestion: '', line: 0 };
-      if (item === null || typeof item !== 'object') return null;
-      const point = typeof item.point === 'string' && item.point.trim() !== ''
-        ? item.point.trim()
-        : (typeof item.text === 'string' ? item.text.trim() : '');
-      if (point === '') return null;
-      return {
-        severity: 'suggest',
-        point,
-        suggestion: '',
-        line: typeof item.line === 'number' && Number.isFinite(item.line) && item.line > 0 ? Math.floor(item.line) : 0,
-      };
-    })
-    .filter((item) => item !== null && item.point !== '');
-  return [...issues, ...legacy];
-}
-
-/** Normalize one file explanation (walkthrough included). */
-export function normalizeExplanation(raw) {
-  const walkthrough = Array.isArray(raw?.walkthrough)
-    ? raw.walkthrough.filter((step) => step !== null && typeof step === 'object').map((step) => ({
-        title: typeof step.title === 'string' ? step.title : '',
-        detail: typeof step.detail === 'string' ? step.detail : '',
-        hunk: typeof step.hunk === 'number' && step.hunk > 0 ? Math.floor(step.hunk) : 0,
-        context: (() => {
-          const rawContext = step.context;
-          const startLine = typeof rawContext?.startLine === 'number' ? Math.floor(rawContext.startLine) : 0;
-          const endLine = typeof rawContext?.endLine === 'number' ? Math.floor(rawContext.endLine) : 0;
-          const label = typeof rawContext?.label === 'string' ? rawContext.label.trim() : '';
-          const valid = startLine >= 1 && endLine >= startLine && endLine - startLine <= 400 && label !== '';
-          return valid ? { label, startLine, endLine } : null;
-        })(),
-      }))
-    : [];
-  return {
-    verdict: ['block', 'suggest', 'pass'].includes(raw?.verdict) ? raw.verdict : 'suggest',
-    summary: typeof raw?.summary === 'string' ? raw.summary : '',
-    logic: typeof raw?.logic === 'string' ? raw.logic : '',
-    walkthrough,
-    changes: typeof raw?.changes === 'string' ? raw.changes : '',
-    issues: findingsOf(raw),
-  };
-}
-
-/** One comparable key for a published conclusion item (kind + file + normalized text). */
-export function findingKey(item) {
-  return `${item?.kind ?? ''}|${item?.file ?? ''}|${String(item?.point ?? '').replace(/\s+/g, ' ').trim().toLowerCase()}`;
-}
-
-/** The numbered items a published conclusion comment contains (stable id + legacy key). */
-export function commentItems(conclusion) {
-  if (conclusion === null || conclusion === undefined) return [];
-  const items = [];
-  for (const item of Array.isArray(conclusion.blockers) ? conclusion.blockers : []) {
-    const file = typeof item?.file === 'string' ? item.file : '';
-    const point = typeof item?.point === 'string' ? item.point : '';
-    const id = typeof item?.id === 'string' && item.id !== '' ? item.id : itemId('blocker', file, point);
-    items.push({ kind: 'blocker', id, file, point, line: normalizeItemLine(item?.line) });
-  }
-  for (const item of Array.isArray(conclusion.suggestions) ? conclusion.suggestions : []) {
-    const file = typeof item?.file === 'string' ? item.file : '';
-    const point = typeof item?.point === 'string' ? item.point : '';
-    const id = typeof item?.id === 'string' && item.id !== '' ? item.id : itemId('suggestion', file, point);
-    items.push({ kind: 'suggestion', id, file, point, line: normalizeItemLine(item?.line) });
-  }
-  return items.map((item, index) => ({ ...item, index: index + 1, key: findingKey(item) }));
-}
-
-/**
- * Compare the previous round's published items with the current round's items.
- * Ids win; otherwise a kind+file+point pair with >= 0.62 similarity still counts as
- * open, so a reworded finding is not reported as "resolved".
- */
-export function compareComments(previousItems, currentItems) {
-  const previous = Array.isArray(previousItems) ? previousItems : [];
-  const current = Array.isArray(currentItems) ? currentItems : [];
-  const idOf = (item) => (
-    typeof item?.id === 'string' && item.id !== ''
-      ? item.id
-      : itemId(item?.kind, item?.file, item?.point)
-  );
-  const usedCurrent = new Set();
-  const resolved = [];
-  const stillOpen = [];
-  for (const item of previous) {
-    const previousId = idOf(item);
-    let matchIndex = current.findIndex((candidate, index) => !usedCurrent.has(index) && idOf(candidate) === previousId);
-    if (matchIndex === -1) {
-      matchIndex = current.findIndex((candidate, index) => (
-        !usedCurrent.has(index)
-        && String(candidate?.kind ?? '') === String(item?.kind ?? '')
-        && comparable(candidate?.file) === comparable(item?.file)
-        && textSimilarity(candidate?.point, item?.point) >= 0.62
-      ));
-    }
-    if (matchIndex === -1) {
-      resolved.push(item);
-      continue;
-    }
-    usedCurrent.add(matchIndex);
-    stillOpen.push(item);
-  }
-  return { resolved, stillOpen };
-}
-
-/** Prompt for parsing the developers' replies to our published review comment. */
-export function buildFeedbackPrompt(pull, items, comments, options = {}) {
-  const itemLines = (Array.isArray(items) ? items : [])
-    .map((item) => `${item.index}. [${item.kind === 'blocker' ? '阻塞' : '建议'}] ${item.file === '' ? '' : `${item.file} — `}${item.point}`)
-    .join('\n');
-  const commentLines = (Array.isArray(comments) ? comments : [])
-    .map((comment) => `--- ${comment.author} @ ${comment.createdAt}\n${String(comment.body ?? '').slice(0, 4000)}`)
-    .join('\n\n');
-  const user = renderPrompt('feedback', {
-    pullNumber: pull?.number ?? '',
-    title: pull?.title ?? '',
-    itemLines: itemLines === '' ? '（无）' : itemLines,
-    commentLines: commentLines === '' ? '（无）' : commentLines,
-  });
-  return { system: compactSystem(languageOf(options)), messages: [{ role: 'user', content: [{ type: 'text', text: user }] }], maxTokens: 3000, timeoutMs: 300_000, temperature: 0.1 };
-}
-
-/** Parse the feedback model reply into per-item states. */
-export function parseFeedbackReply(raw) {
-  const fallback = String(raw ?? '').trim();
-  const parsed = extractJson(raw);
-  if (parsed === null || !Array.isArray(parsed.items)) {
-    return { states: [], notes: [], raw: fallback };
-  }
-  const allowed = new Set(['fixed-claimed', 'disputed', 'accepted', 'question']);
-  const states = [];
-  for (const item of parsed.items) {
-    if (item === null || typeof item !== 'object') continue;
-    const index = typeof item.index === 'number' ? Math.floor(item.index) : 0;
-    if (index < 1) continue;
-    states.push({
-      index,
-      status: allowed.has(item.status) ? item.status : 'question',
-      reason: typeof item.reason === 'string' ? item.reason.trim() : '',
-    });
-  }
-  return {
-    states,
-    notes: Array.isArray(parsed.notes) ? parsed.notes.filter((note) => typeof note === 'string') : [],
-    raw: fallback,
-  };
-}
-
 /** Ops the chat contract allows; anything else is a model error, not a silent no-op. */
 export const FINDING_OPS = Object.freeze(['updateFinding', 'removeFinding', 'addFinding']);
 export const CONCLUSION_OPS = Object.freeze([
@@ -536,138 +291,11 @@ export function parseChatReply(raw) {
   };
 }
 
-// ---------- stable item ids, similarity, structured merge, comment rendering ----------
-
-/** Comparable text: whitespace-collapsed, lower-cased, capped so similarity stays cheap. */
-function comparable(value) {
-  return String(value ?? '').replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 600);
-}
-
-/** Plain Levenshtein distance over two short strings (two rolling rows). */
-function editDistance(left, right) {
-  if (left === right) return 0;
-  if (left.length === 0) return right.length;
-  if (right.length === 0) return left.length;
-  let previous = new Array(right.length + 1);
-  let current = new Array(right.length + 1);
-  for (let column = 0; column <= right.length; column += 1) previous[column] = column;
-  for (let row = 1; row <= left.length; row += 1) {
-    current[0] = row;
-    for (let column = 1; column <= right.length; column += 1) {
-      const cost = left.charCodeAt(row - 1) === right.charCodeAt(column - 1) ? 0 : 1;
-      current[column] = Math.min(previous[column] + 1, current[column - 1] + 1, previous[column - 1] + cost);
-    }
-    const swap = previous;
-    previous = current;
-    current = swap;
-  }
-  return previous[right.length];
-}
-
-/** 0..1 similarity between two points; identical normalized text scores 1. */
-export function textSimilarity(left, right) {
-  const a = comparable(left);
-  const b = comparable(right);
-  if (a === '' || b === '') return a === b ? 1 : 0;
-  if (a === b) return 1;
-  return 1 - editDistance(a, b) / Math.max(a.length, b.length);
-}
-
-const KIND_PREFIX = { blocker: 'b', suggestion: 's' };
-
-function kindPrefix(kind) {
-  return KIND_PREFIX[kind] ?? (String(kind).startsWith('b') ? 'b' : 's');
-}
-
-/** Stable short id for one conclusion item: same kind + file + point → same id. */
-export function itemId(kind, file, point) {
-  const seed = `${kind ?? ''}|${comparable(file)}|${comparable(point)}`;
-  let hash = 0x811c9dc5;
-  for (let index = 0; index < seed.length; index += 1) {
-    hash ^= seed.charCodeAt(index);
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-  }
-  return `${kindPrefix(kind)}-${hash.toString(16).padStart(8, '0').slice(0, 6)}`;
-}
-
-/** A model-provided id is kept only when it is safe to embed and reuse. */
-function validItemId(value) {
-  return typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_-]{2,31}$/.test(value.trim());
-}
-
-/** PR head new-file line number: only finite positive integers, everything else is 0. */
-function normalizeItemLine(value) {
-  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : 0;
-}
-
-/** Give legacy conclusion items a stable id and a `line` field (mutates in place; old caches only). */
-export function ensureConclusionIds(conclusion) {
-  if (conclusion === null || typeof conclusion !== 'object') return conclusion;
-  for (const kind of ['blocker', 'suggestion']) {
-    const list = kind === 'blocker' ? conclusion.blockers : conclusion.suggestions;
-    if (!Array.isArray(list)) continue;
-    for (const item of list) {
-      if (item === null || typeof item !== 'object') continue;
-      if (!validItemId(item.id)) item.id = itemId(kind, item.file, item.point);
-      if (!(typeof item.line === 'number' && Number.isInteger(item.line) && item.line > 0)) item.line = 0;
-    }
-  }
-  return conclusion;
-}
-
 const VERDICTS = new Set(['block', 'suggest', 'pass']);
 
 /** Clamp one verdict to the known set; unknown values fall back (never trust a model enum). */
 export function normalizeVerdict(value, fallback = 'suggest') {
   return VERDICTS.has(value) ? value : fallback;
-}
-
-/**
- * Normalize the final conclusion: stable ids, no empty items, no duplicate items,
- * and no phantom files (a file outside the review is marked in the point instead).
- * options.files (string[] or [{path}]) is the review's changed-file list.
- */
-export function normalizeConclusion(raw, options = {}) {
-  const filePaths = Array.isArray(options.files)
-    ? new Set(options.files
-        .map((file) => (typeof file === 'string' ? file : file?.path))
-        .filter((file) => typeof file === 'string' && file !== ''))
-    : null;
-  const build = (kind, value) => {
-    const items = [];
-    const seenKeys = new Set();
-    const seenIds = new Set();
-    for (const item of Array.isArray(value) ? value : []) {
-      if (item === null || typeof item !== 'object') continue;
-      let point = typeof item.point === 'string' ? item.point.trim() : '';
-      if (point === '') continue;
-      const originalFile = typeof item.file === 'string' ? item.file.trim() : '';
-      let file = originalFile;
-      if (file !== '' && filePaths !== null && !filePaths.has(file)) {
-        point = `（未定位：${originalFile}）${point}`;
-        file = '';
-      }
-      const line = normalizeItemLine(item.line);
-      const key = `${kind}|${comparable(file)}|${comparable(point)}`;
-      if (seenKeys.has(key)) continue;
-      const provided = validItemId(item.id) ? item.id.trim() : '';
-      const id = provided !== '' && !seenIds.has(provided) ? provided : itemId(kind, file, point);
-      if (seenIds.has(id)) continue;
-      seenKeys.add(key);
-      seenIds.add(id);
-      items.push({ id, file, point, line });
-    }
-    return items;
-  };
-  return {
-    verdict: normalizeVerdict(raw?.verdict),
-    summary: typeof raw?.summary === 'string' ? raw.summary.trim() : '',
-    blockers: build('blocker', raw?.blockers),
-    suggestions: build('suggestion', raw?.suggestions),
-    nextSteps: Array.isArray(raw?.nextSteps)
-      ? raw.nextSteps.filter((item) => typeof item === 'string' && item.trim() !== '').map((item) => item.trim())
-      : [],
-  };
 }
 
 /**
@@ -697,22 +325,6 @@ export function conclusionCoverage(explanations, files) {
   }
   const unanalyzed = fileList.filter((filePath) => !analyzedPaths.has(filePath));
   return { analyzed: fileList.length - unanalyzed.length, total: fileList.length, unanalyzed };
-}
-
-/** Items of one kind from a previous conclusion, with a guaranteed stable id. */
-function previousItemsOf(conclusion, kind) {
-  const list = Array.isArray(conclusion?.[kind === 'blocker' ? 'blockers' : 'suggestions'])
-    ? conclusion[kind === 'blocker' ? 'blockers' : 'suggestions']
-    : [];
-  return list
-    .filter((item) => item !== null && typeof item === 'object')
-    .map((item) => ({
-      id: validItemId(item.id) ? item.id.trim() : itemId(kind, item.file, item.point),
-      file: typeof item.file === 'string' ? item.file : '',
-      point: typeof item.point === 'string' ? item.point : '',
-      line: normalizeItemLine(item.line),
-    }))
-    .filter((item) => item.point.trim() !== '');
 }
 
 const COMMENT_VERDICT_LABELS = {

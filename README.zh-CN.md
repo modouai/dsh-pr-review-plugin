@@ -14,17 +14,17 @@
 - **自动轮次**：插件后台轮询 open PR，出现新提交（head sha 变化）即自动开始新一轮审查（可用 `autoReview` 关闭）。
 - **全量分析**：每轮审查由只读 Agent 完成；`autoAnalyze` 控制任务是否包含逐文件分析（默认包含）。关闭时只写总体报告与结论。每份逐文件分析都带按 hunk 的逐段分析，在 diff 里点 hunk 即可查看。
 - **审查面板**：会话内右侧边栏面板——总览 / 变更文件 / 结论三页导航。总览呈现对话状态（作者回复与跨轮对照）、改动概述、唯一一份审查发现清单与审查完备性；点击文件进入 diff 与逐文件分析；结论页承载最终结论、发布装配与已发布记录。列宽可拖动。
-- **最终结论**：由只读 Agent 通过 `review_update_conclusion` 写回，带审查覆盖率（已分析 X/Y 文件）与版本号。报告/分析在结论之后更新时，面板标记结论过期；需要重审请开新一轮。面板上唯一的判定出口，总览不再显示初筛判定。
+- **最终结论**：由只读 Agent 通过 `review_update_conclusion` 写回，带审查覆盖率（已分析 X/Y 文件）与版本号。报告/分析在结论之后更新时，面板标记结论过期；需要重审请开新一轮。面板上唯一的判定出口，总览不再显示初筛判定。**判定由 finding 派生**：任一 `block` finding → 阻塞，否则任一 `suggest` → 建议，零 finding → 通过；severity 只写在 finding 上，结论条目只引用 finding，不另存 verdict 或独立的阻塞/建议列表。
 - **版本历史**：每个结论版本都保留，每轮审查有独立页签，历史轮次与旧版本随时可回看（只读）。
-- **实现者反馈闭环**：自动读取实现者在上一轮审查评论后的回复，解析为「已修复 / 不认可 / 已认可 / 有疑问」并标注到对应意见上，跨轮对比「已修复 / 仍未解决」。
+- **实现者反馈闭环**：自动读取实现者在上一轮审查评论后的回复原文并展示；下一轮复审时 Agent 用 `resolutions` 逐项写回「已修复 / 仍未解决 / 待定」并附证据，跨轮对照据此显示。
 - **发布**：在结论页条目上直接勾选「纳入发布」，评论预览按勾选实时生成；发布弹窗只做最终确认（全文与冲突提示）。评论只追加、不覆盖，并标注被审 commit、轮次、结论版本与覆盖率。
 - **对话集成**：主对话通过 `review_*` 工具读取和修改审查数据，面板实时刷新——说「第 1 条风险不成立」「把第 2 条建议改成阻塞项」，审查数据直接更新。
 
 ### 对话工具
 
-读取：`review_list_prs`、`review_get`、`review_get_report`、`review_list_files`、`review_get_analysis`、`review_get_diff`、`review_get_file`、`review_list_rounds`、`review_get_round`、`review_get_comments`
+读取：`review_list_prs`、`review_get`、`review_get_report`、`review_list_files`、`review_get_analysis`、`review_get_findings`、`review_get_diff`、`review_get_file`、`review_list_rounds`、`review_get_round`、`review_get_comments`
 
-写入：`review_update_analysis`、`review_update_report`、`review_update_overview`、`review_update_conclusion`（乐观锁保护），以及面板动作 `review_publish`、`review_get_links`。
+写入：`review_update_analysis`、`review_update_report`、`review_add_finding`、`review_update_finding`、`review_remove_finding`、`review_update_conclusion`（乐观锁保护），以及面板动作 `review_publish`、`review_get_links`。finding 是唯一事实源，severity 只有 `block` / `suggest`；总览、结论与发布评论的 verdict 都由 finding 派生。
 
 ## 环境要求
 
@@ -309,11 +309,15 @@ export CODEUP_TOKEN=...    # Codeup（也认 YUNXIAO_TOKEN）
 5. 左栏「结论」入口进入结论页；结论由只读 Agent 通过 `review_update_conclusion` 写入。报告之后有更新时结论会标记过期，需要重审请开新一轮。
 6. 在结论条目上勾选「纳入发布」，展开「评论预览」确认 Markdown 后点「发布」。每轮追加一条新评论，不覆盖历史。
 7. 顶部轮次页签可回看历史轮次与旧版结论（只读）。
-8. 实现者在上一轮审查评论下回复后，点「检查实现者反馈」（面板打开时每 2 分钟也会自动检查一次），查看逐条状态与「已修复 / 仍未解决」对比；新提交会开启下一轮。
+8. 实现者在上一轮审查评论下回复后，点「检查实现者反馈」（面板打开时每 2 分钟也会自动检查一次）查看回复原文；下一轮复审会把这些回复映射为逐项 `resolutions`（已修复 / 仍未解决 / 待定，附证据），并显示跨轮对照。新提交会开启下一轮。
 
 ## 数据位置
 
 审查结果按仓库缓存在 `~/.dsh/pr-review/<platform>-<repo>.json`（`gitea` 与 `forgejo` 共用 `forgejo` 前缀，两个名字读同一份缓存）。所有结论版本与轮次历史都在缓存里，重启后仍可查看；diff 与文件内容按需重新拉取。
+
+每条记录只有一份 finding 列表（`findings` 数组）；逐文件分析与轮次快照只引用 finding id，不再保存 `explanations`、`publishedItems`、`humanItemIds`、`previousVerdicts` 等旧字段。severity 只在 finding 上（`block` / `suggest`），verdict、fileVerdicts、coverage、delta 与历史快照的 `view` 全部由服务端派生后下发，客户端不做推导。
+
+缓存格式已随 finding 单一事实源升级：加载时只接受新形状（`findings` / `analyses` / `rounds` 都是数组），旧形状记录直接忽略（等同未审查），下次轮询会按新 head 重新审查；不做旧字段映射，也没有迁移分支。
 
 ## 说明
 

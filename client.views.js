@@ -22,7 +22,7 @@ window.__ModuleLoader__.load({
         RoundMeta, DeltaBlock,
       } = components;
       const {
-        ConclusionBlock, FeedbackBlock, PublishedBlock, conclusionViewFromSnapshot,
+        ConclusionBlock, FeedbackBlock, PublishedBlock,
         conclusionMetaLine, overviewFooter,
       } = conclusion;
 
@@ -648,7 +648,7 @@ window.__ModuleLoader__.load({
         const roundPublished = published.filter(
           (entry) => (typeof entry?.round === 'number' ? entry.round : roundNumber) === roundNumber,
         );
-        const view = isCurrent ? (review.conclusionView ?? null) : conclusionViewFromSnapshot(snapshot);
+        const view = isCurrent ? (review.conclusionView ?? null) : (snapshot?.view ?? null);
         const staleInfo = isCurrent && review.stale === true ? staleInfoOf(review, versions) : null;
 
         const footer = overviewFooter(props, {

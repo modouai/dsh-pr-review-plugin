@@ -426,6 +426,7 @@ function makeVersion(version, summary, options = {}) {
     verdict: options.verdict ?? 'suggest',
     coverage: options.coverage ?? null,
     resolutions: options.resolutions ?? [],
+    view: options.view ?? null,
   };
 }
 
@@ -3017,6 +3018,18 @@ test('ConclusionPage resolves historical snapshots and reads their own metadata'
       { findingId: 'f-2', hidden: true },
       { findingId: 'f-1', text: '改写后的历史阻塞' },
     ],
+    // The server resolves each frozen snapshot into this view; the client only renders it.
+    view: {
+      verdict: 'block',
+      summary: '服务端解析的历史结论',
+      nextSteps: ['服务端下一步'],
+      all: [
+        { finding: findings[1], findingId: 'f-2', text: '历史建议', hidden: true },
+        { finding: findings[0], findingId: 'f-1', text: '改写后的历史阻塞', hidden: false },
+      ],
+      blockers: [{ finding: findings[0], findingId: 'f-1', text: '改写后的历史阻塞', hidden: false }],
+      suggestions: [{ finding: findings[1], findingId: 'f-2', text: '历史建议', hidden: true }],
+    },
   });
   const review = makeReview({
     round: 3,
@@ -3035,6 +3048,8 @@ test('ConclusionPage resolves historical snapshots and reads their own metadata'
   const historical = renderConclusionPage(client, review, { selectedRoundNumber: 2 });
   assert.ok(historical.textOnly.includes('改写后的历史阻塞'));
   assert.ok(historical.textOnly.includes('历史建议'));
+  assert.ok(historical.textOnly.includes('服务端解析的历史结论'), 'the frozen snapshot view is rendered as sent');
+  assert.ok(historical.textOnly.includes('服务端下一步'));
   assert.ok(historical.textOnly.includes('已隐藏'));
   assert.ok(historical.textOnly.includes('commit sha-2-0'));
   assert.ok(historical.textOnly.includes('覆盖 1/2 文件'));
@@ -3147,7 +3162,11 @@ test('ConclusionPage renders no version selector, even with several snapshots', 
 test('ConclusionPage keeps its hook order across pending/historical/current transitions', () => {
   const client = loadClient();
   const { parts, fake } = client;
-  const older = makeVersion(1, '第一轮结论');
+  const older = makeVersion(1, '第一轮结论', {
+    view: {
+      verdict: 'suggest', summary: '第一轮结论', nextSteps: [], blockers: [], suggestions: [], all: [],
+    },
+  });
   const current = makeVersion(2, '第二轮结论');
   const props = (review, selectedRoundNumber) => conclusionProps(parts, review, { selectedRoundNumber });
   const concluded = makeReview({

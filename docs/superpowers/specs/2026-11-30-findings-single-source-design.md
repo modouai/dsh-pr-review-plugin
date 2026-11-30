@@ -1,7 +1,7 @@
 # 审查数据模型统一设计：finding 单一事实源
 
 日期：2026-11-30
-状态：设计定稿，待实施
+状态：已实施
 关联：`2026-11-22-agent-driven-review-design.md`（Agent 驱动架构）；`docs/design/review-semantics.architecture.json`（verdict × 意见语义）
 
 ## 1. 背景与问题
@@ -264,7 +264,7 @@ interface ReviewRecord {
 
 1. `severity` 只存在于 finding 上，必填，只认 `block | suggest`；未知值报错，不写入。
 2. `verdict` 只由 `verdictOf(findings)` 派生；除快照外不存储。
-3. `entries[].findingId` 必须指向存在的 finding；`hidden` 不影响 verdict。
+3. `entries[].findingId` 必须指向存在的 finding；`hidden` 不影响 verdict。finding 被删除或整表替换时，写入路径同时裁剪引用它的 entries；`refreeze` 冻结前也裁剪。
 4. 发布、历史、反馈状态只从冻结快照渲染。
 5. 客户端不做 severity 归一化、verdict 推导、delta 计算；服务端下发 resolved view。
 6. 跨轮判定按 `findingId`，不按 index、不靠文本相似度。
