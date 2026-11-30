@@ -83,7 +83,7 @@
 - 否则有 `suggest` → `suggest`
 - 否则 `pass`
 
-总体、文件、PR 列表、结论标题同一实现。
+总体、文件、PR 列表、结论标题同一实现。PR 列表读当前 live findings，不读旧快照；快照 verdict 只用于历史与发布。
 
 语义后果：只要有一条 `suggest`，verdict 就是 `suggest`；`pass` 只代表零 finding。不再有“通过但附带建议”。
 
@@ -111,6 +111,7 @@
 - 页脚：覆盖率说明（未分析文件）、生成标记。
 - 不再重复列 findings 附录，不再放阅读顺序。
 - `includeIds` 是一次性选择，只能缩小非 hidden 条目的范围。
+- 零 finding 或全部 hidden 时，允许发布只含 verdict / summary / nextSteps 的评论；显式 `includeIds: []` 视为空选择并报错。
 - `stale` 或 `incomplete` 时禁止发布。
 
 ## 5. 数据模型
@@ -305,10 +306,13 @@ interface ReviewRecord {
 - `resolutions`：`previousFindingId` 在上一轮 baseline 中；`status` 枚举内；`status === 'still-open'` 必须带 `currentFindingId`，`fixed` / `undetermined` 不得带；`currentFindingId` 必须存在；`evidence` 若给出必须是字符串且 ≤ 500 字。
 - `includeIds` 只能引用非 hidden 条目；引用 hidden 条目报错。
 - 同一次写入内 `(file, normalize(problem))` 不重复。
+- 首次写结论（当前轮还没有快照）必须带非空 `summary`。
+- chat/panel 的 finding 写入同样执行 `(file, normalize(problem))` 唯一性。
 
 ### 6.3 原子性与快照
 
 - 每次写入先全量校验，再提交；任一字段失败则记录不变。
+- chat/panel 的 ops 批次原子：任一 op 失败则整批不写。
 - `review_update_analysis` 的叙述与该文件 findings 同成败。
 - `review_update_conclusion` 的 summary / nextSteps / entries / resolutions 同成败；成功后冻结快照：
 
@@ -341,8 +345,8 @@ interface ReviewRecord {
 - `coverage`；
 - `delta`；
 - `stale`；
-- `conclusionView`（已排序、已应用 text 覆盖、保留 hidden）；
-- `rounds`（快照、发布记录、反馈原文）；
+- `conclusionView`（已排序、已应用 text 覆盖、保留 hidden）；当前轮还没有快照时为 `null`，面板显示待生成；
+- `rounds`（快照、发布记录、反馈原文）；每个快照带服务端解析好的 `view`，历史轮不在客户端推导；
 - `feedback`（选中轮原文）。
 
 客户端删除 `client.views.js:152` 的 severity 归一化、`client.core.js:635` 的 verdict 推导，只做 severity → 文案/颜色的展示映射。
@@ -382,10 +386,10 @@ interface ReviewRecord {
 
 ## 8. Prompt 契约
 
-- `review-task.md` 增加：PR title + body、上一轮 baseline（带 finding id）、`dismissed` 清单、作者回复读取要求。
+- `review-task.md` 增加：PR title + body、上一轮 baseline（带 finding id）、`dismissed` 清单、作者回复读取要求。`baseline.round > 0` 时 baseline 始终注入（含 dismissed 与作者反馈），与 `autoAnalyze` 是否开启无关。
 - 复审任务要求逐项写 `resolutions`（fixed / still-open / undetermined + 证据），不再按 index。
 - `review-framework.md`：`problem` 写触发条件 + 影响，`fix` 写修法；severity 两档定义不变；每条只写一个核心问题；定位到“造成问题的变更行”，调用方写进 `problem`。
-- 聊天 contract 改为按 findingId 的 ops：`addFinding / updateFinding / removeFinding(dismiss?) / updateConclusion / updateEntries / updateReport`。
+- 聊天 contract 改为按 findingId 的 ops：`addFinding / updateFinding / removeFinding(dismiss?) / updateConclusion / updateEntries / updateReport`。JSON 必须带 `answer`；缺 `answer` 但有 ops 时仍应用 ops，不得静默丢弃。
 - 任务提示明确：只写核实过的 finding；不写未验证怀疑；不写本次改动之前的问题；linter/类型检查能直接抓到的不写。
 
 ## 9. 缓存升级
