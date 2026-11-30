@@ -10,8 +10,7 @@ window.__ModuleLoader__.load({
     /** Conclusion, feedback and coverage rendering, plus the markdown renderer they share. */
     return function createConclusion({ core }) {
       const {
-        Btn, fill, formatClock, shortSha, text, fileLineLabel, FEEDBACK_LABEL_KEYS,
-        findingKey, STAGE_KEY,
+        Btn, fill, formatClock, shortSha, text, fileLineLabel,
       } = core;
 
       /** Inline markdown for platform text: code, bold, italic and http(s) links only. */
@@ -152,135 +151,85 @@ window.__ModuleLoader__.load({
         pass: 'verdictFullPass',
       };
 
+      /**
+       * The conclusion decision, rendered from the server-resolved view: each entry already
+       * carries its finding (id, file, line, severity) and the publish wording. Hidden entries
+       * stay visible here but never enter the published comment.
+       */
       function ConclusionBlock(props) {
-        const conclusion = props.conclusion;
-        if (conclusion === null || conclusion === undefined) return null;
-        const states = props.feedbackStates ?? {};
-        const include = props.includeControl ?? null;
-        const pull = props.pull ?? null;
-        const pullNumber = typeof pull?.number === 'number' && pull.number > 0 ? pull.number : 0;
-        const pullTitle = typeof pull?.title === 'string' ? pull.title.trim() : '';
-        // The chapter structure mirrors the published comment: items numbered continuously
-        // across 阻塞项 → 修改建议 (llm.js commentItems), an explicit empty line where the
-        // comment says 无阻塞项。/ 暂无。, no per-item verdict pill.
-        const blockerList = conclusion.blockers ?? [];
-        const section = (title, items, kind, emptyLabel, numberFrom) => {
+        const {
+          view, t, onOpenFile, includeControl, metaLine, stale, onRefreeze, onToggleHidden,
+        } = props;
+        if (view === null || view === undefined) return null;
+        const section = (title, items, emptyLabel, numberFrom) => {
           const list = items ?? [];
-          return h(
-            'div',
-            null,
+          return h('div', null,
             h('div', { className: 'prr-h2' }, title),
             list.length === 0
               ? h('div', { className: 'prr-card' }, h('div', { className: 'prr-subtle' }, emptyLabel))
-              : h(
-                  'div',
-                  { className: 'prr-card' },
-                  list.map((item, index) => {
-                    const idKey = typeof item.id === 'string' && item.id !== '' ? item.id : '';
-                    const pointKey = findingKey(kind, item.file ?? '', item.point ?? '');
-                    const state = states[idKey] ?? states[pointKey] ?? null;
-                    const itemLine = Number.isFinite(item.line) && item.line > 0 ? Math.floor(item.line) : 0;
-                    const fileLabel = fileLineLabel(item.file, itemLine);
-                    return h(
-                      'div',
-                      { className: 'prr-rowitem', key: index },
-                      include !== null && idKey !== ''
-                        ? h(
-                            'label',
-                            { className: 'prr-include', title: props.t('publishInclude') },
-                            h('input', {
-                              type: 'checkbox',
-                              checked: include.isSelected(idKey),
-                              onChange: () => include.onToggle(idKey),
-                            }),
-                          )
-                        : null,
-                      h('span', { className: 'prr-rownum' }, `${(numberFrom ?? 1) + index}.`),
-                      h(
-                        'div',
-                        { className: 'prr-rowmain' },
-                        item.file === ''
-                          ? null
-                          : h(
-                              'button',
-                              {
-                                type: 'button',
-                                className: 'prr-linklike prr-filetag',
-                                onClick: () => props.onOpenFile(item.file, itemLine),
-                                title: fileLabel,
-                              },
-                              fileLabel,
-                            ),
-                        h(
-                          'div',
-                          { style: { display: 'flex', gap: '6px', alignItems: 'center' } },
-                          h('div', { className: 'prr-text', style: { flex: 1 } }, item.point),
-                          state === null
-                            ? null
-                            : h(
-                                'span',
-                                { className: 'prr-fb-pill', 'data-status': state.status, title: state.reason ?? '' },
-                                props.t(FEEDBACK_LABEL_KEYS[state.status] ?? 'fbQuestion'),
-                              ),
-                        ),
-                        state === null || state.reason === '' ? null : h('div', { className: 'prr-fb-reason' }, state.reason),
-                      ),
-                    );
-                  }),
-                ),
-          );
-        };
-        const nextSteps = conclusion.nextSteps ?? [];
-        return h(
-          'div',
-          null,
-          h(
-            'div',
-            { className: 'prr-conclusion-head' },
-            h(
-              'div',
-              { className: 'prr-conclusion-title' },
-              fill(props.t('conclusionTitle'), {
-                verdict: props.t(VERDICT_FULL_KEYS[conclusion.verdict] ?? 'verdictFullSuggest'),
-              }),
-            ),
-          ),
-          pullNumber > 0 || pullTitle !== ''
-            ? h(
+              : h('div', { className: 'prr-card' }, list.map((entry, index) => h(
                 'div',
-                { className: 'prr-conclusion-ref' },
-                pullNumber > 0 ? `#${pullNumber}${pullTitle === '' ? '' : ` ${pullTitle}`}` : pullTitle,
-              )
-            : null,
-          h(
-            'div',
-            { className: 'prr-card' },
-            // The comment puts its commit/round/version line above the summary body; mirror that.
-            props.metaLine === undefined || props.metaLine === null
-              ? null
-              : h('div', { className: 'prr-conclusion-meta' }, props.metaLine),
-            h('div', { className: 'prr-text' }, conclusion.summary),
-          ),
-          section(props.t('blockers'), blockerList, 'blocker', props.t('noBlockers'), 1),
-          section(props.t('suggestions'), conclusion.suggestions, 'suggestion', props.t('noneYet'), blockerList.length + 1),
-          h(
-            'div',
-            null,
-            h('div', { className: 'prr-h2' }, props.t('nextSteps')),
-            nextSteps.length === 0
-              ? h('div', { className: 'prr-card' }, h('div', { className: 'prr-subtle' }, props.t('noneYet')))
-              : h(
-                  'div',
-                  { className: 'prr-card' },
-                  nextSteps.map((step, index) =>
-                    h(
-                      'div',
-                      { className: 'prr-rowitem', key: index },
-                      h('span', { className: 'prr-nextbox', 'aria-hidden': 'true' }),
-                      h('div', { className: 'prr-rowmain prr-text' }, step),
-                    ),
+                { className: 'prr-rowitem', key: entry.findingId },
+                includeControl !== null && includeControl !== undefined && entry.hidden !== true
+                  ? h('label', { className: 'prr-include', title: t('publishInclude') },
+                      h('input', {
+                        type: 'checkbox',
+                        checked: includeControl.isSelected(entry.findingId),
+                        onChange: () => includeControl.onToggle(entry.findingId),
+                      }))
+                  : null,
+                h('span', { className: 'prr-rownum' }, `${(numberFrom ?? 1) + index}.`),
+                h('div', { className: 'prr-rowmain' },
+                  entry.finding.file === '' ? null : h('button', {
+                    type: 'button',
+                    className: 'prr-linklike prr-filetag',
+                    onClick: () => onOpenFile(entry.finding.file, entry.finding.line),
+                    title: fileLineLabel(entry.finding.file, entry.finding.line),
+                  }, fileLineLabel(entry.finding.file, entry.finding.line)),
+                  h('div', { style: { display: 'flex', gap: '6px', alignItems: 'center' } },
+                    h('div', { className: 'prr-text', style: { flex: 1 } }, entry.text),
+                    entry.hidden ? h('span', { className: 'prr-tag' }, t('entryHidden')) : null,
+                    onToggleHidden
+                      ? h('button', {
+                          type: 'button',
+                          className: 'prr-linklike',
+                          onClick: () => onToggleHidden(entry.findingId),
+                        }, entry.hidden ? t('entryUnhide') : t('entryHide'))
+                      : null,
                   ),
                 ),
+              ))),
+          );
+        };
+        return h('div', null,
+          h('div', { className: 'prr-conclusion-head' },
+            h('div', { className: 'prr-conclusion-title' }, fill(t('conclusionTitle'), {
+              verdict: t(VERDICT_FULL_KEYS[view.verdict] ?? 'verdictFullSuggest'),
+            })),
+          ),
+          stale
+            ? h('div', { className: 'prr-notice' },
+                t('conclusionStale'),
+                onRefreeze
+                  ? h('button', { type: 'button', className: 'prr-linklike', onClick: onRefreeze }, t('refreeze'))
+                  : null)
+            : null,
+          h('div', { className: 'prr-card' },
+            metaLine === undefined || metaLine === null ? null : h('div', { className: 'prr-conclusion-meta' }, metaLine),
+            h('div', { className: 'prr-text' }, view.summary),
+          ),
+          section(t('blockers'), view.blockers, t('noBlockers'), 1),
+          section(t('suggestions'), view.suggestions, t('noneYet'), view.blockers.length + 1),
+          h('div', null,
+            h('div', { className: 'prr-h2' }, t('nextSteps')),
+            view.nextSteps.length === 0
+              ? h('div', { className: 'prr-card' }, h('div', { className: 'prr-subtle' }, t('noneYet')))
+              : h('div', { className: 'prr-card' }, view.nextSteps.map((step, index) => h(
+                  'div',
+                  { className: 'prr-rowitem', key: index },
+                  h('span', { className: 'prr-nextbox', 'aria-hidden': 'true' }),
+                  h('div', { className: 'prr-rowmain prr-text' }, step),
+                ))),
           ),
         );
       }
@@ -357,6 +306,7 @@ window.__ModuleLoader__.load({
                       { className: 'prr-subtle' },
                       [
                         typeof entry.round === 'number' ? `#${entry.round}` : '',
+                        typeof entry.snapshotVersion === 'number' ? `v${entry.snapshotVersion}` : '',
                         typeof entry.publishedAt === 'number' && entry.publishedAt > 0
                           ? formatClock(entry.publishedAt)
                           : '',
@@ -386,42 +336,70 @@ window.__ModuleLoader__.load({
       }
 
       /**
-       * Expanded body of the stale warning: which files (and the report) changed after the latest
-       * conclusion, plus the analysis-coverage line when both apply.
+       * Resolve an immutable round snapshot into the entry shape the server sends for the live
+       * `conclusionView`. The live view always comes from the server; a historical snapshot is
+       * rendered from its own frozen findings + entry references, and its verdict is read from
+       * the snapshot verbatim (never re-derived).
        */
-      function staleDetailOf(info, coverageIncomplete, t) {
-        const shown = info.files.slice(0, 5);
-        const more = info.files.length - shown.length;
-        return h(
-          React.Fragment,
-          null,
-          info.reportNewer === true ? h('div', { className: 'prr-dock-tip' }, t('staleReport')) : null,
-          shown.length === 0
-            ? null
-            : h(
-                'ul',
-                null,
-                shown.map((file) => h('li', { key: file }, file)),
-              ),
-          more > 0 ? h('div', { className: 'prr-dock-tip' }, fill(t('staleMore'), { count: more })) : null,
-          coverageIncomplete === true ? h('div', { className: 'prr-dock-tip' }, t('coverageIncomplete')) : null,
+      function conclusionViewFromSnapshot(snapshot) {
+        if (snapshot === null || snapshot === undefined) return null;
+        const findings = Array.isArray(snapshot.findings) ? snapshot.findings : [];
+        const byId = new Map(findings.map((finding) => [finding.id, finding]));
+        const order = new Map(
+          (Array.isArray(snapshot.report?.order) ? snapshot.report.order : [])
+            .map((item, index) => [item.file, index]),
         );
+        const weight = (severity) => (severity === 'block' ? 0 : 1);
+        const conclusion = snapshot.conclusion ?? {};
+        const entryList = Array.isArray(conclusion.entries) && conclusion.entries.length > 0
+          ? conclusion.entries
+          : [...findings]
+            .sort((left, right) => weight(left.severity) - weight(right.severity)
+              || (order.get(left.file) ?? Number.MAX_SAFE_INTEGER) - (order.get(right.file) ?? Number.MAX_SAFE_INTEGER)
+              || (left.line ?? 0) - (right.line ?? 0)
+              || (String(left.id ?? '') < String(right.id ?? '') ? -1 : String(left.id ?? '') > String(right.id ?? '') ? 1 : 0))
+            .map((finding) => ({ findingId: finding.id }));
+        const resolved = entryList.flatMap((entry) => {
+          const finding = byId.get(entry.findingId);
+          if (finding === undefined) return [];
+          return [{
+            finding,
+            findingId: entry.findingId,
+            text: typeof entry.text === 'string' ? entry.text : finding.problem,
+            hidden: entry.hidden === true,
+          }];
+        });
+        return {
+          verdict: snapshot.verdict,
+          summary: typeof conclusion.summary === 'string' ? conclusion.summary : '',
+          nextSteps: Array.isArray(conclusion.nextSteps) ? [...conclusion.nextSteps] : [],
+          all: resolved,
+          blockers: resolved.filter((item) => item.finding.severity === 'block'),
+          suggestions: resolved.filter((item) => item.finding.severity === 'suggest'),
+        };
       }
 
       /**
-       * One-line conclusion metadata: commit, round, generated time, coverage,
-       * human/published. The commit leads like the published comment's meta line and renders
-       * only when the caller passes a non-empty sha (both ConclusionPage call sites pass it
-       * explicitly: the historical round's own head, the current round's review head).
+       * Expanded body of the stale warning: the server reports only the flag, so the notice
+       * names the state without guessing which files or report pieces changed.
        */
-      function conclusionMetaLine(review, roundNumber, version, publishedEntries, isCurrent, t, headSha) {
+      function staleDetailOf(info, coverageIncomplete, t) {
+        return h('div', { className: 'prr-dock-tip' }, t('conclusionStale'));
+      }
+
+      /**
+       * One-line conclusion metadata: commit, round, snapshot generation time, coverage,
+       * human edit and published state. It reads the frozen snapshot (`createdAt`, `version`,
+       * `source`, `coverage`) rather than live review fields, so historical rounds and the
+       * current draft cannot disagree about what the line describes.
+       */
+      function conclusionMetaLine(roundNumber, snapshot, publishedEntries, t, headSha) {
         const parts = [];
         if (typeof headSha === 'string' && headSha !== '') parts.push(`commit ${shortSha(headSha)}`);
         parts.push(fill(t('metaRound'), { round: roundNumber }));
-        const rawCreated = version.createdAt ?? review?.conclusionAt ?? 0;
-        const stamp = formatClock(typeof rawCreated === 'number' ? rawCreated : 0);
+        const stamp = formatClock(typeof snapshot?.createdAt === 'number' ? snapshot.createdAt : 0);
         if (stamp !== '') parts.push(fill(t('metaGeneratedAt'), { time: stamp }));
-        const coverage = version.coverage ?? review?.coverage ?? null;
+        const coverage = snapshot?.coverage ?? null;
         if (
           coverage !== null
           && coverage !== undefined
@@ -435,12 +413,9 @@ window.__ModuleLoader__.load({
             }),
           );
         }
-        const humanEdited = version.source === 'human'
-          || (isCurrent === true
-            && (review?.conclusionEditedAt ?? 0) > (typeof version.createdAt === 'number' ? version.createdAt : 0));
-        if (humanEdited) parts.push(t('metaHumanEdited'));
-        const published = publishedEntries.some(
-          (entry) => typeof entry.version !== 'number' || entry.version === version.version,
+        if (snapshot?.source === 'human') parts.push(t('metaHumanEdited'));
+        const published = Array.isArray(publishedEntries) && publishedEntries.some(
+          (entry) => entry !== null && entry !== undefined && entry.snapshotVersion === snapshot?.version,
         );
         if (published) parts.push(t('metaPublished'));
         return parts.join(' · ');
@@ -493,7 +468,8 @@ window.__ModuleLoader__.load({
                 label: publishLabel,
                 primary: staleInfo === null,
                 disabled: props.publishBusy === true || props.previewBusy === true
-                  || review.publishing === true,
+                  || review.publishing === true
+                  || staleInfo !== null,
                 title: publishTitle,
                 onClick: props.onPublish,
               }),
@@ -522,7 +498,7 @@ window.__ModuleLoader__.load({
           : (staleInfo !== null
               ? {
                   tone: 'warn',
-                  summary: fill(t('staleSummary'), { count: staleInfo.count }),
+                  summary: t('badgeConclusionStale'),
                   detail: staleDetailOf(staleInfo, coverageMissing === true, t),
                 }
               : (coverageMissing === true
@@ -532,7 +508,8 @@ window.__ModuleLoader__.load({
       }
 
       return {
-        inlineMarkdown, renderMarkdown, ConclusionBlock, FeedbackBlock, PublishedBlock, staleDetailOf, conclusionMetaLine, overviewFooter,
+        inlineMarkdown, renderMarkdown, ConclusionBlock, FeedbackBlock, PublishedBlock,
+        conclusionViewFromSnapshot, staleDetailOf, conclusionMetaLine, overviewFooter,
       };
     };
   },

@@ -88,7 +88,6 @@ const EXPOSED = [
   'PhaseBar',
   'FindingList',
   'ConclusionPage',
-  'ConclusionAppendix',
   'PublishPreviewSection',
   'WorkspaceConclusionPane',
 ];
@@ -420,11 +419,9 @@ function makeVersion(version, summary, options = {}) {
     findings: options.findings ?? [],
     report: options.report ?? { summary: '', order: [] },
     conclusion: {
-      verdict: options.verdict ?? 'suggest',
       summary,
-      blockers: [],
-      suggestions: [],
-      nextSteps: [],
+      nextSteps: options.nextSteps ?? [],
+      entries: options.entries ?? null,
     },
     verdict: options.verdict ?? 'suggest',
     coverage: options.coverage ?? null,
@@ -577,6 +574,46 @@ function renderOverview(client, review, extra = {}) {
   return fake.render(element);
 }
 
+/** Props expected by ConclusionPage (wired the same way ReviewWorkspace calls it). */
+function conclusionProps(parts, review, extra = {}) {
+  return {
+    review,
+    t: translator(parts),
+    selectedRoundNumber: extra.selectedRoundNumber ?? null,
+    onOpenFile: extra.onOpenFile ?? (() => {}),
+    explainedCount: extra.explainedCount ?? 0,
+    totalFiles: extra.totalFiles ?? (review.files ?? []).length,
+    reviewBusy: false,
+    preview: extra.preview ?? null,
+    onToggleInclude: extra.onToggleInclude ?? (() => {}),
+    publishBusy: false,
+    previewBusy: false,
+    previewRefreshBusy: false,
+    feedbackBusy: false,
+    onCheckFeedback: () => {},
+    staleInfo: extra.staleInfo,
+    onRefreeze: extra.onRefreeze,
+    onToggleHidden: extra.onToggleHidden,
+    onRewriteEntry: extra.onRewriteEntry,
+    onReorderEntries: extra.onReorderEntries,
+  };
+}
+
+function renderConclusionPage(client, review, extra = {}) {
+  const { parts, fake } = client;
+  return fake.render(fake.React.createElement(
+    parts.ConclusionPage,
+    conclusionProps(parts, review, extra),
+  ));
+}
+
+/** The task-level shorthand: render the current conclusion page with the standard props. */
+function renderConclusion(review, extra = {}) {
+  const rendered = renderConclusionPage(loadClient(), review, extra);
+  // `text` is the name the task-level test uses for the visible text.
+  return { ...rendered, text: rendered.textOnly };
+}
+
 /** Run the pure workspace derivation once and return its result. */
 function useWorkspaceDerivedForTest(client, review, filePath) {
   const { parts, fake } = client;
@@ -697,7 +734,7 @@ test('a published version turns publishing into an explicit append action', () =
     conclusionAt: version.createdAt,
     conclusion: version.conclusion,
     roundHistory: [makeRound(1, { conclusions: [version] })],
-    published: [{ round: 1, version: 1, url: 'https://example.test/comment/1' }],
+    published: [{ round: 1, snapshotVersion: 1, url: 'https://example.test/comment/1' }],
   });
   const { actions } = renderFooter(client, review);
 
@@ -723,7 +760,7 @@ test('the preview opens in the append flow when the conclusion was already publi
     conclusionAt: version.createdAt,
     conclusion: version.conclusion,
     roundHistory: [makeRound(1, { conclusions: [version] })],
-    published: [{ round: 1, version: 1, url: 'https://example.test/comment/1' }],
+    published: [{ round: 1, snapshotVersion: 1, url: 'https://example.test/comment/1' }],
   });
   const fresh = makeReview({
     round: 1,
@@ -740,7 +777,7 @@ test('the preview opens in the append flow when the conclusion was already publi
     round: 1,
     roundHistory: [makeRound(1, {
       conclusions: [version],
-      published: [{ round: 1, version: 2, url: 'https://example.test/comment/2' }],
+      published: [{ round: 1, snapshotVersion: 2, url: 'https://example.test/comment/2' }],
     })],
   })), '');
   assert.equal(parts.previewConflictOf(makeReview({
@@ -921,7 +958,7 @@ test('current round 2 renders the comparison and feedback above the report', () 
     roundHistory: rounds,
     delta,
     feedback,
-    published: [{ id: 11, url: 'https://example.test/c/11', round: 2, version: 1, publishedAt: 3000 }],
+    published: [{ id: 11, url: 'https://example.test/c/11', round: 2, snapshotVersion: 1, publishedAt: 3000 }],
   });
   const { textOnly } = renderOverview(client, review);
 
@@ -1177,9 +1214,9 @@ test('top bar drops the repository meta line and keeps pills + refresh tooltip',
     latestRoundTone: 'done',
     onSelectRound: (round) => selected.push(round),
     published: [
-      { round: 1, version: 1 },
-      { round: 2, version: 1 },
-      { round: 3, version: 1 },
+      { round: 1, snapshotVersion: 1 },
+      { round: 2, snapshotVersion: 1 },
+      { round: 3, snapshotVersion: 1 },
     ],
     listBusy: false,
     lastPoll: '10:50',
@@ -1717,7 +1754,7 @@ test('feedback can be read before this round is published', () => {
     delta,
     feedback,
     // Only the PREVIOUS round was published; this round has not been.
-    published: [{ id: 11, url: 'https://example.test/c/11', round: 1, version: 1, publishedAt: 3000 }],
+    published: [{ id: 11, url: 'https://example.test/c/11', round: 1, snapshotVersion: 1, publishedAt: 3000 }],
   });
   const { textOnly } = renderOverview(client, review);
 
@@ -1864,18 +1901,20 @@ test('conclusion items show path:line and open the file at that line', () => {
   const client = loadClient();
   const { parts, fake } = client;
   const opened = [];
-  const conclusion = {
+  const blocker = { id: 'f-1', file: 'src/a.js', point: '阻塞问题', line: 42, severity: 'block', problem: '阻塞问题', fix: '' };
+  const suggestion = { id: 'f-2', file: 'src/b.js', point: '改进建议', line: 0, severity: 'suggest', problem: '改进建议', fix: '' };
+  const view = {
     verdict: 'block',
     summary: '摘要',
-    blockers: [{ id: 'b-1', file: 'src/a.js', point: '阻塞问题', line: 42 }],
-    suggestions: [{ id: 's-1', file: 'src/b.js', point: '改进建议', line: 0 }],
     nextSteps: [],
+    blockers: [{ finding: blocker, findingId: 'f-1', text: '阻塞问题', hidden: false }],
+    suggestions: [{ finding: suggestion, findingId: 'f-2', text: '改进建议', hidden: false }],
+    all: [],
   };
   const { textOnly, elements } = fake.render(fake.React.createElement(parts.ConclusionBlock, {
-    conclusion,
+    view,
     t: translator(parts),
     onOpenFile: (file, line) => opened.push([file, line]),
-    feedbackStates: {},
   }));
 
   assert.match(textOnly, /src\/a\.js:42/);
@@ -1891,6 +1930,42 @@ test('conclusion items show path:line and open the file at that line', () => {
   assert.equal(withoutLine.length, 1);
   withoutLine[0].props.onClick();
   assert.deepEqual(opened, [['src/a.js', 42], ['src/b.js', 0]]);
+});
+
+test('useReviewEditActions posts panel ops and reloads the review', async () => {
+  const client = loadClient();
+  const { parts, fake } = client;
+  const calls = [];
+  client.window.fetch = async (url, init) => {
+    calls.push({ url, body: JSON.parse(init.body) });
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  let actions = null;
+  let reloads = 0;
+  function Probe() {
+    actions = parts.useReviewEditActions(
+      7,
+      async () => { reloads += 1; },
+      (path) => `${path}?repo=o/r`,
+    );
+    return null;
+  }
+  fake.render(fake.React.createElement(Probe));
+  await actions.updateFinding('f-1', { problem: '新文案' });
+  await actions.toggleHidden('f-1', true);
+  await actions.refreeze();
+  assert.deepEqual(calls, [
+    {
+      url: '/pr-review-api/finding-ops?repo=o/r',
+      body: { number: 7, ops: [{ op: 'updateFinding', id: 'f-1', problem: '新文案' }] },
+    },
+    {
+      url: '/pr-review-api/finding-ops?repo=o/r',
+      body: { number: 7, ops: [{ op: 'setEntryHidden', findingId: 'f-1', hidden: true }] },
+    },
+    { url: '/pr-review-api/refreeze?repo=o/r', body: { number: 7 } },
+  ]);
+  assert.equal(reloads, 3);
 });
 
 test('diff rows expose data-new-line for the new side only', () => {
@@ -2038,29 +2113,20 @@ test('publish bodies carry includeIds, including the force append path', () => {
   assert.equal(parts.selectionIncludeIds(null), null);
 });
 
-test('preview items fall back to the conclusion when the host returns none', () => {
+test('preview items come only from the host payload', () => {
   const { parts } = loadClient();
-  const conclusion = {
-    verdict: 'suggest',
-    summary: 's',
-    blockers: [{ id: 'b-1', file: 'src/a.js', point: 'B', line: 3 }],
-    suggestions: [{ id: 's-1', file: 'src/b.js', point: 'S', line: 0 }],
-    nextSteps: [],
-  };
-  const derived = parts.previewItemsOf(null, conclusion);
-  assert.deepEqual(
-    plain(derived.map((item) => [item.id, item.kind, item.file, item.line])),
-    [['b-1', 'blocker', 'src/a.js', 3], ['s-1', 'suggestion', 'src/b.js', 0]],
-  );
-  assert.equal(parts.previewSelectionSupported(derived), true);
+  // There is no client-side fallback to old conclusion shapes: without host items the list
+  // is empty (the host preview route always sends the resolved entry ids).
+  assert.equal(parts.previewItemsOf(null).length, 0);
+  assert.equal(parts.previewSelectionSupported(parts.previewItemsOf(null)), false);
 
   const hostItems = [{ id: 'h-1', kind: 'suggestion', file: 'x.js', point: 'p', line: 9 }];
-  const host = parts.previewItemsOf(hostItems, conclusion);
+  const host = parts.previewItemsOf(hostItems);
   assert.equal(host.length, 1);
   assert.equal(host[0].id, 'h-1');
   assert.equal(host[0].kind, 'suggestion');
+  assert.equal(parts.previewSelectionSupported(host), true);
 
-  assert.equal(parts.previewItemsOf(null, null).length, 0);
   assert.equal(
     parts.previewSelectionSupported([{ id: '', kind: 'blocker', file: 'x', point: 'p', line: 0 }]),
     false,
@@ -2229,15 +2295,15 @@ test('round pills mark unpublished conclusions with a small tag', () => {
   assert.match(fake.textOf(latestPill), /最新/);
 
   // Newest version published for each round: no marker.
-  const all = render([{ round: 1, version: 1 }, { round: 2, version: 2 }]);
+  const all = render([{ round: 1, snapshotVersion: 1 }, { round: 2, snapshotVersion: 2 }]);
   assert.equal(tagsOf(all).length, 0);
 
-  // Legacy version 0 (and entries without a version) count as published.
-  const legacy = render([{ round: 1, version: 0 }, { round: 2, version: 0 }]);
-  assert.equal(tagsOf(legacy).length, 0);
+  // A snapshot version 0 is not a real frozen version; no legacy match is inferred.
+  const legacy = render([{ round: 1, snapshotVersion: 0 }, { round: 2, snapshotVersion: 0 }]);
+  assert.equal(tagsOf(legacy).length, 2);
 
   // Only an older version published keeps the marker on the latest version.
-  const stale = render([{ round: 1, version: 1 }, { round: 2, version: 1 }]);
+  const stale = render([{ round: 1, snapshotVersion: 1 }, { round: 2, snapshotVersion: 1 }]);
   assert.equal(tagsOf(stale).length, 1);
   assert.match(fake.textOf(pillOf(stale, '第 2 轮')), /未发布/);
 });
@@ -2278,18 +2344,18 @@ test('rounds without a conclusion are never tagged unpublished (zh/en copy)', ()
   assert.equal(enTag.props.title, 'Conclusion not published to the PR yet');
 });
 
-test('isRoundVersionPublished handles rounds, versions and legacy records', () => {
+test('isRoundVersionPublished matches the frozen snapshot version only', () => {
   const { parts } = loadClient();
-  const published = [{ round: 2, version: 3 }];
+  const published = [{ round: 2, snapshotVersion: 3 }];
   assert.equal(parts.isRoundVersionPublished(published, 2, 3), true);
   assert.equal(parts.isRoundVersionPublished(published, 2, 2), false);
   assert.equal(parts.isRoundVersionPublished(published, 1, 3), false);
   assert.equal(parts.isRoundVersionPublished([], 2, 3), false);
   assert.equal(parts.isRoundVersionPublished(null, 2, 3), false);
-  // Legacy records without version tracking count as published (avoid false alarms).
-  assert.equal(parts.isRoundVersionPublished([{ round: 2, version: 0 }], 2, 9), true);
-  assert.equal(parts.isRoundVersionPublished([{ round: 2 }], 2, 9), true);
-  assert.equal(parts.isRoundVersionPublished([{ version: 0 }], 2, 9), true);
+  // Old records that name a live `version` (or nothing) are not treated as a match.
+  assert.equal(parts.isRoundVersionPublished([{ round: 2, version: 3 }], 2, 3), false);
+  assert.equal(parts.isRoundVersionPublished([{ round: 2 }], 2, 9), false);
+  assert.equal(parts.isRoundVersionPublished([{ snapshotVersion: 3 }], 2, 3), true);
 });
 
 test('the workspace renders its root in every layer (overlay and sidebar)', () => {
@@ -2730,141 +2796,92 @@ test('OverviewPage keeps its hook order across pending/historical/current transi
   assert.deepEqual(result.kinds[1], result.kinds[2]);
 });
 
-test('ConclusionPage renders the pending card and the published conclusion', () => {
-  const { parts, fake } = loadClient();
-  const t = translator(parts);
-  const pending = fake.render(fake.React.createElement(parts.ConclusionPage, {
-    review: makeReview({ round: 1, conclusion: null, conclusionAt: 0, coverage: { analyzed: 0, total: 2 } }),
-    t,
-    selectedRoundNumber: null,
-    onOpenFile: () => {},
-    explainedCount: 0,
-    totalFiles: 2,
-    concludeBusy: false,
-    reviewBusy: false,
-    onConclude: () => {},
-    concluding: null,
-    cancelBusy: false,
-    onCancelConclude: () => {},
-    preview: null,
-    onToggleInclude: () => {},
-    publishBusy: false,
-    previewBusy: false,
-    previewRefreshBusy: false,
-    feedbackBusy: false,
-    onCheckFeedback: () => {},
-  }));
+test('ConclusionPage renders resolved blockers, hidden entries and stale notice', () => {
+  const review = {
+    status: 'done',
+    verdict: 'block',
+    stale: true,
+    conclusionView: {
+      verdict: 'block',
+      summary: 'final',
+      nextSteps: ['next'],
+      blockers: [{ finding: { id: 'f-1', file: 'src/a.js', line: 3, severity: 'block', problem: '会崩', fix: '判空' }, findingId: 'f-1', text: '会崩', hidden: false }],
+      suggestions: [{ finding: { id: 'f-2', file: 'src/b.js', line: 9, severity: 'suggest', problem: '补测试', fix: '' }, findingId: 'f-2', text: '补测试', hidden: true }],
+      all: [],
+    },
+    rounds: [],
+    published: [],
+  };
+  const view = renderConclusion(review);
+  assert.match(view.text, /会崩/);
+  assert.match(view.text, /补测试/);
+  assert.match(view.text, /已隐藏/);
+  assert.match(view.text, /结论已过期/);
+});
+
+test('ConclusionPage renders the pending card and the resolved conclusion', () => {
+  const client = loadClient();
+  const pending = renderConclusionPage(client, makeReview({
+    round: 1, conclusionView: null, coverage: { analyzed: 0, total: 2 },
+  }), { totalFiles: 2 });
   assert.ok(pending.textOnly.includes('结论待生成'));
   assert.ok(pending.textOnly.includes('0/2'));
 
   const version = makeVersion(1, '最终结论摘要', { verdict: 'block' });
-  const round = makeRound(1, { conclusions: [version] });
-  const done = fake.render(fake.React.createElement(parts.ConclusionPage, {
-    review: makeReview({ round: 1, roundHistory: [round], conclusion: version.conclusion, conclusionAt: 1000 }),
-    t,
-    selectedRoundNumber: null,
-    onOpenFile: () => {},
-    explainedCount: 1,
-    totalFiles: 1,
-    concludeBusy: false,
-    reviewBusy: false,
-    onConclude: () => {},
-    concluding: null,
-    cancelBusy: false,
-    onCancelConclude: () => {},
-    preview: null,
-    onToggleInclude: () => {},
-    publishBusy: false,
-    previewBusy: false,
-    previewRefreshBusy: false,
-    feedbackBusy: false,
-    onCheckFeedback: () => {},
-  }));
+  const review = makeReview({
+    round: 1,
+    roundHistory: [makeRound(1, { conclusions: [version] })],
+    conclusionView: {
+      verdict: 'block', summary: '最终结论摘要', nextSteps: [], blockers: [], suggestions: [], all: [],
+    },
+  });
+  const done = renderConclusionPage(client, review);
   assert.ok(done.textOnly.includes('最终结论摘要'));
+  // The meta line reads the frozen snapshot, not live conclusion fields.
+  assert.ok(done.textOnly.includes('commit sha-1-0'));
+  assert.ok(done.textOnly.includes('第 1 轮'));
 
   // The cross-round record (delta) belongs to the overview only: a concluded round 2 with a
   // non-null delta renders the conclusion without any 复审对比 block.
   const delta = { previousRound: 1, round: 2, resolved: [], stillOpen: [{ file: 'a.js', point: 'x' }] };
-  const withDelta = fake.render(fake.React.createElement(parts.ConclusionPage, {
-    review: makeReview({
-      round: 2,
-      roundHistory: [makeRound(1), makeRound(2, { conclusions: [makeVersion(1, '第二轮最终结论')], delta })],
-      conclusion: makeVersion(1, '第二轮最终结论').conclusion,
-      conclusionAt: 2000,
-    }),
-    t,
-    selectedRoundNumber: null,
-    onOpenFile: () => {},
-    explainedCount: 1,
-    totalFiles: 1,
-    concludeBusy: false,
-    reviewBusy: false,
-    onConclude: () => {},
-    concluding: null,
-    cancelBusy: false,
-    onCancelConclude: () => {},
-    preview: null,
-    onToggleInclude: () => {},
-    publishBusy: false,
-    previewBusy: false,
-    previewRefreshBusy: false,
-    feedbackBusy: false,
-    onCheckFeedback: () => {},
+  const withDelta = renderConclusionPage(client, makeReview({
+    round: 2,
+    roundHistory: [makeRound(1), makeRound(2, { conclusions: [makeVersion(1, '第二轮最终结论')], delta })],
+    conclusionView: {
+      verdict: 'suggest', summary: '第二轮最终结论', nextSteps: [], blockers: [], suggestions: [], all: [],
+    },
   }));
   assert.ok(withDelta.textOnly.includes('第二轮最终结论'));
   assert.ok(!withDelta.textOnly.includes('复审对比'));
 });
 
 test('ConclusionPage mirrors the published comment structure', () => {
-  const { parts, fake } = loadClient();
-  const t = translator(parts);
-  const version = makeVersion(1, '最终结论摘要', { verdict: 'block' });
-  version.conclusion.blockers = [{ id: 'b1', file: 'src/a.js', line: 8, point: '阻塞问题' }];
-  version.conclusion.suggestions = [{ id: 's1', file: '', line: 0, point: '建议问题' }];
-  version.conclusion.nextSteps = ['补齐测试'];
-  const round = makeRound(1, { conclusions: [version] });
+  const client = loadClient();
+  const version = makeVersion(1, '最终结论摘要', { verdict: 'block', coverage: { analyzed: 1, total: 2, unanalyzed: ['src/b.js'] } });
+  const blocker = { id: 'f-1', file: 'src/a.js', line: 8, severity: 'block', problem: '阻塞问题', fix: '判空' };
+  const suggestion = { id: 'f-2', file: '', line: 0, severity: 'suggest', problem: '建议问题', fix: '' };
+  const view = {
+    verdict: 'block',
+    summary: '最终结论摘要',
+    nextSteps: ['补齐测试'],
+    blockers: [{ finding: blocker, findingId: 'f-1', text: '阻塞问题', hidden: false }],
+    suggestions: [{ finding: suggestion, findingId: 'f-2', text: '建议问题', hidden: false }],
+    all: [],
+  };
   const review = makeReview({
     round: 1,
-    roundHistory: [round],
-    conclusion: version.conclusion,
-    conclusionAt: 1000,
-    coverage: { analyzed: 1, total: 2, unanalyzed: ['src/b.js'] },
-    pull: { number: 7, title: 'PR 标题', url: 'https://example.test/pr/7' },
-    feedback: { comments: [], notes: [], states: { b1: { status: 'accepted', reason: '已认可' } } },
+    roundHistory: [makeRound(1, { conclusions: [version] })],
+    conclusionView: view,
+    published: [{ id: 11, url: 'https://example.test/c/11', round: 1, snapshotVersion: 1, publishedAt: 3000 }],
   });
-  const view = fake.render(fake.React.createElement(parts.ConclusionPage, {
-    review,
-    t,
-    selectedRoundNumber: null,
-    onOpenFile: () => {},
-    explainedCount: 1,
-    totalFiles: 2,
-    concludeBusy: false,
-    reviewBusy: false,
-    onConclude: () => {},
-    concluding: null,
-    cancelBusy: false,
-    onCancelConclude: () => {},
-    preview: { markdown: 'preview', round: 1, version: 1, selectionSupported: true, selectedIds: ['b1'], items: [] },
-    onToggleInclude: () => {},
-    publishBusy: false,
-    previewBusy: false,
-    previewRefreshBusy: false,
-    feedbackBusy: false,
-    onCheckFeedback: () => {},
-    appendixSources: {
-      risks: [{ severity: 'block', file: 'src/a.js', point: '初筛风险' }],
-      findings: [{ file: 'src/a.js', findings: [{ severity: 'block', point: '文件发现', suggestion: '', line: 8 }] }],
-      order: [{ file: 'src/a.js', reason: '入口改动' }],
-    },
-  }));
-  const text = view.textOnly;
+  const rendered = renderConclusionPage(client, review, {
+    preview: { markdown: 'preview', round: 1, version: 1, selectionSupported: true, selectedIds: ['f-1'], items: [] },
+  });
+  const text = rendered.textOnly;
   // The title carries the full verdict label; the card drops the pill row entirely.
   assert.ok(text.includes('PR 审查结论：阻塞（必须修复后才能合并）'));
-  assert.equal(view.elements.some((element) => element.props?.className === 'prr-verdictline'), false);
-  assert.equal(view.elements.filter((element) => element.props?.className === 'prr-pill').length, 0);
-  // PR reference line under the title.
-  assert.ok(text.includes('#7 PR 标题'));
+  assert.equal(rendered.elements.some((element) => element.props?.className === 'prr-verdictline'), false);
+  assert.equal(rendered.elements.filter((element) => element.props?.className === 'prr-pill').length, 0);
   // Meta line leads with the reviewed commit and sits above the summary, like the comment.
   assert.ok(text.includes('commit sha-1-0 · 第 1 轮'));
   assert.ok(
@@ -2872,121 +2889,100 @@ test('ConclusionPage mirrors the published comment structure', () => {
     && text.indexOf('commit sha-1-0') < text.indexOf('最终结论摘要'),
     'meta line must precede the summary',
   );
-  // Sections stay numbered like the comment and keep file tag, feedback pill and publish toggle.
+  // Sections stay numbered like the comment and keep the file tag and publish toggle.
   assert.ok(text.includes('src/a.js:8'));
   assert.ok(text.includes('1.'));
   assert.ok(text.includes('2.'));
-  assert.equal(view.elements.filter((element) => element.type === 'input').length, 2);
-  assert.ok(view.elements.some((element) => element.props?.['data-status'] === 'accepted'));
+  assert.equal(rendered.elements.filter((element) => element.type === 'input').length, 2);
   // Next steps render as visual checkboxes only.
-  assert.ok(view.elements.some((element) => element.props?.className === 'prr-nextbox'));
-  // Appendix is collapsed by default: summary line only, no section content.
-  assert.ok(text.includes('审查附录'));
+  assert.ok(rendered.elements.some((element) => element.props?.className === 'prr-nextbox'));
+  // Published records show the frozen snapshot version, not a live conclusion version.
+  assert.ok(text.includes('已发布的审查评论'));
+  assert.ok(text.includes('v1'));
+  // The old appendix is gone.
+  assert.ok(!text.includes('审查附录'));
   assert.ok(!text.includes('总体初筛风险'));
   assert.ok(!text.includes('复审对比'));
-  assert.ok(!text.includes('未分析文件'));
 });
 
-test('ConclusionPage shows the mirrored empty sections and no appendix without data', () => {
-  const { parts, fake } = loadClient();
-  const t = translator(parts);
+test('ConclusionPage shows the mirrored empty sections without an appendix', () => {
+  const client = loadClient();
   const version = makeVersion(1, '干净结论');
   const review = makeReview({
     round: 1,
     roundHistory: [makeRound(1, { conclusions: [version] })],
-    conclusion: version.conclusion,
-    conclusionAt: 1000,
+    conclusionView: {
+      verdict: 'suggest', summary: '干净结论', nextSteps: [], blockers: [], suggestions: [], all: [],
+    },
     coverage: null,
   });
-  const view = fake.render(fake.React.createElement(parts.ConclusionPage, {
-    review,
-    t,
-    selectedRoundNumber: null,
-    onOpenFile: () => {},
-    explainedCount: 0,
-    totalFiles: 0,
-    concludeBusy: false,
-    reviewBusy: false,
-    onConclude: () => {},
-    concluding: null,
-    cancelBusy: false,
-    onCancelConclude: () => {},
-    preview: null,
-    onToggleInclude: () => {},
-    publishBusy: false,
-    previewBusy: false,
-    previewRefreshBusy: false,
-    feedbackBusy: false,
-    onCheckFeedback: () => {},
-  }));
-  const text = view.textOnly;
+  const rendered = renderConclusionPage(client, review);
+  const text = rendered.textOnly;
   assert.ok(text.includes('PR 审查结论：建议（可不修，择机处理）'));
   assert.ok(text.includes('阻塞项'));
   assert.ok(text.includes('无阻塞项。'));
   assert.ok(text.includes('修改建议'));
   assert.ok(text.includes('暂无。'));
   assert.ok(text.includes('下一步'));
-  // Every appendix source is empty: the whole collapsible block stays away.
   assert.ok(!text.includes('审查附录'));
 });
 
-test('ConclusionAppendix collapses by default, opens with defaultOpen and skips empty sources', () => {
+test('ConclusionBlock renders publish checkboxes for visible entries only', () => {
   const { parts, fake } = loadClient();
   const t = translator(parts);
-  const sources = {
-    risks: [{ severity: 'block', file: 'src/a.js', point: '初筛风险' }],
-    findings: [
-      { id: 'f-1', severity: 'block', file: 'src/a.js', line: 8, problem: '文件发现', fix: '文件这样改' },
-      { id: 'f-2', severity: 'suggest', file: 'src/a.js', line: 9, problem: '提示发现', fix: '' },
-    ],
-    order: [{ file: 'src/a.js', reason: '入口改动' }],
+  const finding = (id, severity) => ({ id, file: `${id}.js`, line: 1, severity, problem: id, fix: '' });
+  const visible = [
+    { finding: finding('f-1', 'block'), findingId: 'f-1', text: '可见一', hidden: false },
+    { finding: finding('f-2', 'suggest'), findingId: 'f-2', text: '可见二', hidden: false },
+  ];
+  const hidden = { finding: finding('f-3', 'suggest'), findingId: 'f-3', text: '隐藏项', hidden: true };
+  const view = {
+    verdict: 'block', summary: 's', nextSteps: [],
+    blockers: [visible[0]], suggestions: [visible[1], hidden], all: [...visible, hidden],
   };
-  const coverage = { analyzed: 1, total: 2, unanalyzed: ['src/b.js'] };
-  const collapsed = fake.render(fake.React.createElement(parts.ConclusionAppendix, { sources, coverage, t }));
-  assert.ok(collapsed.textOnly.includes('审查附录'));
-  assert.ok(!collapsed.textOnly.includes('总体初筛风险'));
-  assert.ok(!collapsed.textOnly.includes('复审对比'));
-  assert.ok(!collapsed.textOnly.includes('未分析文件'));
-  // Closed state is a real closed details element, not just hidden content.
-  assert.ok(!collapsed.html.includes(' open="true"'));
-  assert.ok(collapsed.html.includes('prr-appendix'));
-  // The summary's own native toggle stays preventDefault-ed: the state re-render is the
-  // only thing allowed to apply the open attribute.
-  const summary = collapsed.elements.find((element) => element.type === 'summary');
-  assert.ok(summary, 'appendix must render a native summary element');
-  let prevented = false;
-  summary.props.onClick({ preventDefault: () => { prevented = true; } });
-  assert.ok(prevented, 'summary click must preventDefault the native toggle');
-
-  const open = fake.render(fake.React.createElement(parts.ConclusionAppendix, {
-    sources, coverage, t, defaultOpen: true,
+  const withControl = fake.render(fake.React.createElement(parts.ConclusionBlock, {
+    view, t, onOpenFile: () => {},
+    includeControl: { isSelected: () => true, onToggle: () => {} },
   }));
-  const text = open.textOnly;
-  // The forced-open state really opens the details element.
-  assert.ok(open.html.includes(' open="true"'));
-  // Severity markers mirror the comment's appendix bullets ([阻塞]/[提示] findings, [建议] lines).
-  assert.ok(text.includes('[阻塞] src/a.js — 初筛风险'));
-  assert.ok(text.includes('[阻塞] src/a.js:8 — 文件发现'));
-  assert.ok(text.includes('[提示] src/a.js:9 — 提示发现'));
-  // 建议渲染为意见下的独立行，只带 [建议] 标签，不再带文件前缀。
-  assert.ok(text.includes('[建议] 文件这样改'));
-  assert.ok(!text.includes('[建议] src/a.js'));
-  assert.ok(text.includes('总体初筛风险'));
-  assert.ok(text.includes('初筛风险'));
-  assert.ok(text.includes('逐文件审查发现'));
-  assert.ok(text.includes('src/a.js:8'));
-  assert.ok(text.includes('审查顺序'));
-  assert.ok(text.includes('src/a.js — 入口改动'));
-  // H1：结论页附录不渲染复审对比。
-  assert.ok(!text.includes('复审对比'));
-  assert.ok(!text.includes('已修复：a.js'));
-  assert.ok(text.includes('未分析文件'));
-  assert.ok(text.includes('src/b.js'));
-
-  const empty = fake.render(fake.React.createElement(parts.ConclusionAppendix, {
-    sources: { risks: [], findings: [], order: [] }, coverage: null, t, defaultOpen: true,
+  assert.equal(withControl.elements.filter((element) => element.type === 'input').length, 2);
+  assert.ok(withControl.textOnly.includes('已隐藏'));
+  const without = fake.render(fake.React.createElement(parts.ConclusionBlock, {
+    view, t, onOpenFile: () => {},
   }));
-  assert.equal(empty.textOnly, '');
+  assert.equal(without.elements.filter((element) => element.type === 'input').length, 0);
+});
+
+test('ConclusionBlock exposes hide/unhide and refreeze actions', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  const toggled = [];
+  const refrozen = [];
+  const finding = { id: 'f-1', file: 'src/a.js', line: 3, severity: 'block', problem: 'p', fix: '' };
+  const view = {
+    verdict: 'block', summary: 's', nextSteps: [],
+    blockers: [{ finding, findingId: 'f-1', text: 'p', hidden: false }],
+    suggestions: [], all: [],
+  };
+  const shown = fake.render(fake.React.createElement(parts.ConclusionBlock, {
+    view, t, onOpenFile: () => {}, stale: true,
+    onToggleHidden: (id) => toggled.push(id),
+    onRefreeze: () => refrozen.push(true),
+  }));
+  assert.ok(shown.textOnly.includes('不发布'));
+  assert.ok(shown.textOnly.includes('重新冻结'));
+  shown.elements.find((node) => node.type === 'button' && fake.textOf(node) === '不发布').props.onClick();
+  shown.elements.find((node) => node.type === 'button' && fake.textOf(node) === '重新冻结').props.onClick();
+  assert.deepEqual(toggled, ['f-1']);
+  assert.equal(refrozen.length, 1);
+
+  const hidden = {
+    ...view,
+    blockers: [{ finding, findingId: 'f-1', text: 'p', hidden: true }],
+  };
+  const hiddenView = fake.render(fake.React.createElement(parts.ConclusionBlock, {
+    view: hidden, t, onOpenFile: () => {}, onToggleHidden: () => {},
+  }));
+  assert.ok(hiddenView.textOnly.includes('恢复发布'));
 });
 
 test('ConclusionBlock carries the full verdict label for every verdict', () => {
@@ -2999,7 +2995,7 @@ test('ConclusionBlock carries the full verdict label for every verdict', () => {
   ];
   for (const [verdict, label] of cases) {
     const view = fake.render(fake.React.createElement(parts.ConclusionBlock, {
-      conclusion: { verdict, summary: 's', blockers: [], suggestions: [], nextSteps: [] },
+      view: { verdict, summary: 's', blockers: [], suggestions: [], nextSteps: [], all: [] },
       t,
       onOpenFile: () => {},
     }));
@@ -3007,89 +3003,59 @@ test('ConclusionBlock carries the full verdict label for every verdict', () => {
   }
 });
 
-test('ConclusionPage historical rounds keep only their own appendix sources', () => {
-  const { parts, fake } = loadClient();
-  const t = translator(parts);
-  const version = makeVersion(1, '第二轮结论', { coverage: { analyzed: 1, total: 2, unanalyzed: ['src/b.js'] } });
+test('ConclusionPage resolves historical snapshots and reads their own metadata', () => {
+  const client = loadClient();
+  const findings = [
+    { id: 'f-1', file: 'src/a.js', line: 8, severity: 'block', problem: '历史阻塞', fix: '修' },
+    { id: 'f-2', file: 'src/b.js', line: 0, severity: 'suggest', problem: '历史建议', fix: '' },
+  ];
+  const version = makeVersion(1, '第二轮结论', {
+    verdict: 'block',
+    coverage: { analyzed: 1, total: 2, unanalyzed: ['src/b.js'] },
+    findings,
+    entries: [
+      { findingId: 'f-2', hidden: true },
+      { findingId: 'f-1', text: '改写后的历史阻塞' },
+    ],
+  });
   const review = makeReview({
     round: 3,
+    findings: [],
+    conclusionView: {
+      verdict: 'suggest', summary: '第三轮当前结论', nextSteps: [], blockers: [], suggestions: [], all: [],
+    },
     roundHistory: [
       makeRound(1),
-      makeRound(2, {
-        conclusions: [version],
-        delta: { previousRound: 1, round: 2, resolved: [], stillOpen: [{ file: 'a.js', point: '仍未解决点' }] },
-      }),
+      makeRound(2, { conclusions: [version] }),
       makeRound(3, { conclusions: [makeVersion(2, '第三轮结论')] }),
     ],
   });
-  const props = (selectedRoundNumber) => ({
-    review, t, selectedRoundNumber,
-    onOpenFile: () => {}, explainedCount: 0, totalFiles: 0,
-    concludeBusy: false, reviewBusy: false, onConclude: () => {},
-    concluding: null, cancelBusy: false, onCancelConclude: () => {},
-    preview: null, onToggleInclude: () => {},
-    publishBusy: false, previewBusy: false, previewRefreshBusy: false,
-    feedbackBusy: false, onCheckFeedback: () => {},
-    appendixSources: { risks: [{ severity: 'block', file: '', point: '当前轮初筛风险' }], findings: [], order: [] },
-  });
-  // Historical: the appendix shows only the round's own delta/coverage, collapsed by default,
-  // and the meta line names the commit that round reviewed.
-  const historical = fake.render(fake.React.createElement(parts.ConclusionPage, props(2)));
-  assert.ok(historical.textOnly.includes('审查附录'));
+  // Historical: the page resolves the frozen snapshot's own findings/entries, shows the text
+  // override and the hidden marker, and never borrows the live view or coverage.
+  const historical = renderConclusionPage(client, review, { selectedRoundNumber: 2 });
+  assert.ok(historical.textOnly.includes('改写后的历史阻塞'));
+  assert.ok(historical.textOnly.includes('历史建议'));
+  assert.ok(historical.textOnly.includes('已隐藏'));
   assert.ok(historical.textOnly.includes('commit sha-2-0'));
+  assert.ok(historical.textOnly.includes('覆盖 1/2 文件'));
+  assert.ok(!historical.textOnly.includes('第三轮当前结论'));
+  assert.ok(!historical.textOnly.includes('审查附录'));
   assert.ok(!historical.textOnly.includes('复审对比'));
-  // Current round: the meta line carries the current head commit.
-  const current = fake.render(fake.React.createElement(parts.ConclusionPage, props(null)));
+  assert.equal(historical.elements.filter((element) => element.type === 'input').length, 0);
+  // Current: the decision body is the server-resolved conclusionView, meta names the head.
+  const current = renderConclusionPage(client, review, { selectedRoundNumber: null });
+  assert.ok(current.textOnly.includes('第三轮当前结论'));
   assert.ok(current.textOnly.includes('commit sha-3-0'));
-  // A historical round with no delta and no coverage has no appendix at all.
-  const bare = fake.render(fake.React.createElement(parts.ConclusionPage, {
-    ...props(2),
-    review: makeReview({
-      round: 3,
-      roundHistory: [
-        makeRound(1),
-        makeRound(2, { conclusions: [makeVersion(1, '无附录结论')] }),
-        makeRound(3),
-      ],
-    }),
-  }));
-  assert.ok(!bare.textOnly.includes('审查附录'));
-  // A pinned historical round must not inherit the CURRENT round's coverage: no version
-  // coverage of its own means no unanalyzed section, even while review.coverage has one.
-  const staleCoverage = fake.render(fake.React.createElement(parts.ConclusionPage, {
-    ...props(2),
-    review: makeReview({
-      round: 3,
-      coverage: { analyzed: 2, total: 2, unanalyzed: ['src/current.js'] },
-      roundHistory: [
-        makeRound(1),
-        makeRound(2, { conclusions: [makeVersion(1, '无覆盖历史结论')] }),
-        makeRound(3, { conclusions: [makeVersion(2, '第三轮结论')] }),
-      ],
-    }),
-  }));
-  assert.ok(!staleCoverage.textOnly.includes('审查附录'));
-});
-
-test('ConclusionBlock renders publish checkboxes when includeControl is set', () => {
-  const { parts, fake } = loadClient();
-  const t = translator(parts);
-  const conclusion = {
-    verdict: 'block',
-    summary: 's',
-    blockers: [{ id: 'b1', file: 'a.js', line: 3, point: '阻塞点' }],
-    suggestions: [{ id: 's1', file: '', line: 0, point: '建议点' }],
-    nextSteps: ['补测试'],
-  };
-  const withControl = fake.render(fake.React.createElement(parts.ConclusionBlock, {
-    conclusion, t, onOpenFile: () => {},
-    includeControl: { isSelected: () => true, onToggle: () => {} },
-  }));
-  assert.equal(withControl.elements.filter((element) => element.type === 'input').length, 2);
-  const without = fake.render(fake.React.createElement(parts.ConclusionBlock, {
-    conclusion, t, onOpenFile: () => {},
-  }));
-  assert.equal(without.elements.filter((element) => element.type === 'input').length, 0);
+  // A historical round without a snapshot has no conclusion to show.
+  const bare = renderConclusionPage(client, makeReview({
+    round: 3,
+    conclusionView: {
+      verdict: 'pass', summary: '当前结论', nextSteps: [], blockers: [], suggestions: [], all: [],
+    },
+    roundHistory: [makeRound(1), makeRound(2), makeRound(3)],
+  }), { selectedRoundNumber: 2 });
+  assert.ok(bare.textOnly.includes('该轮还没有结论。'));
+  assert.ok(!bare.textOnly.includes('当前结论'));
 });
 
 test('FilesPane pins a conclusion entry with live badges', () => {
@@ -3161,61 +3127,34 @@ test('FilesPane pins a conclusion entry with live badges', () => {
   assert.equal(activeTones.some((element) => element.props?.['data-tone'] === 'ok'), true);
 });
 
-test('ConclusionPage renders no version selector, even with several versions', () => {
-  const { parts, fake } = loadClient();
-  const t = translator(parts);
+test('ConclusionPage renders no version selector, even with several snapshots', () => {
+  const client = loadClient();
   const review = makeReview({
     round: 1,
-    conclusion: makeVersion(2, '最新结论').conclusion,
-    conclusionAt: 2000,
+    conclusionView: {
+      verdict: 'suggest', summary: '最新结论', nextSteps: [], blockers: [], suggestions: [], all: [],
+    },
     roundHistory: [makeRound(1, {
       conclusions: [makeVersion(1, '旧结论'), makeVersion(2, '最新结论')],
     })],
   });
-  const view = fake.render(fake.React.createElement(parts.ConclusionPage, {
-    review,
-    t,
-    selectedRoundNumber: null,
-    onOpenFile: () => {},
-    explainedCount: 1,
-    totalFiles: 1,
-    concludeBusy: false,
-    reviewBusy: false,
-    onConclude: () => {},
-    concluding: null,
-    cancelBusy: false,
-    onCancelConclude: () => {},
-    preview: null,
-    onToggleInclude: () => {},
-    publishBusy: false,
-    previewBusy: false,
-    previewRefreshBusy: false,
-    feedbackBusy: false,
-    onCheckFeedback: () => {},
-  }));
-  // The panel always reads the newest version: the title row carries no <select> anywhere.
+  const view = renderConclusionPage(client, review);
+  // The panel always reads the newest snapshot: no <select> anywhere.
   assert.equal(view.elements.some((node) => node.type === 'select'), false, 'version selector must be gone');
   assert.ok(view.textOnly.includes('最新结论'));
 });
 
 test('ConclusionPage keeps its hook order across pending/historical/current transitions', () => {
-  const { parts, fake } = loadClient();
-  const t = translator(parts);
+  const client = loadClient();
+  const { parts, fake } = client;
   const older = makeVersion(1, '第一轮结论');
   const current = makeVersion(2, '第二轮结论');
-  const props = (review, selectedRoundNumber) => ({
-    review, t, selectedRoundNumber,
-    onOpenFile: () => {}, explainedCount: 0, totalFiles: 2,
-    concludeBusy: false, reviewBusy: false, onConclude: () => {},
-    concluding: null, cancelBusy: false, onCancelConclude: () => {},
-    preview: null, onToggleInclude: () => {},
-    publishBusy: false, previewBusy: false, previewRefreshBusy: false,
-    feedbackBusy: false, onCheckFeedback: () => {},
-  });
+  const props = (review, selectedRoundNumber) => conclusionProps(parts, review, { selectedRoundNumber });
   const concluded = makeReview({
     round: 2,
-    conclusion: current.conclusion,
-    conclusionAt: current.createdAt,
+    conclusionView: {
+      verdict: 'suggest', summary: '第二轮结论', nextSteps: [], blockers: [], suggestions: [], all: [],
+    },
     roundHistory: [
       makeRound(1, { conclusions: [older] }),
       // The delta is the overview's cross-round record: the conclusion page renders none of it.
@@ -3223,11 +3162,11 @@ test('ConclusionPage keeps its hook order across pending/historical/current tran
     ],
   });
   const result = fake.rerender(parts.ConclusionPage, [
-    // Pending: the current round has no conclusion yet.
-    props(makeReview({ round: 2, conclusion: null, conclusionAt: 0, roundHistory: [makeRound(1), makeRound(2)] }), null),
-    // Historical: an older round is pinned and shows its own conclusion versions.
+    // Pending: the current round has no server view yet.
+    props(makeReview({ round: 2, conclusionView: null, roundHistory: [makeRound(1), makeRound(2)] }), null),
+    // Historical: an older round is pinned and resolves its own frozen snapshot.
     props(concluded, 1),
-    // Current: the newest round with its conclusion.
+    // Current: the newest round with the live server view.
     props(concluded, null),
   ]);
   assert.equal(new Set(result.counts).size, 1, 'every transition consumes the same hook count');

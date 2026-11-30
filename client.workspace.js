@@ -31,7 +31,7 @@ window.__ModuleLoader__.load({
       const {
         useRepoContext, useFileDetail, usePreviewPublish, useRoundSelection, useFeedbackCheck,
         useReviewChat, usePanelResize, usePanelFocusReport, useReviewPolling,
-        useWorkspaceDerived,
+        useReviewEditActions, useWorkspaceDerived,
       } = hooks;
 
       /** Stable stand-in when the host gives the panel no session store. */
@@ -190,6 +190,15 @@ window.__ModuleLoader__.load({
           selectAllPreviewItems, selectNonePreviewItems, submitPublish,
           previewModalOpen, setPreviewModalOpen,
         } = usePreviewPublish({ withRepo, stateRef, loadReview });
+
+        // Panel edits share one path: post the ops, then reload the review so every pane reads
+        // the same server-resolved view.
+        const reloadReview = React.useCallback(async () => {
+          const number = stateRef.current.prNumber;
+          if (typeof number !== 'number') return;
+          await loadReview(number);
+        }, [loadReview]);
+        const edit = useReviewEditActions(prNumber, reloadReview, withRepo);
 
         /** Put a review-scoped question starter into the main composer (the only chat surface). */
         const askInChat = React.useCallback(() => {
@@ -404,6 +413,19 @@ window.__ModuleLoader__.load({
           currentAnalysis, currentLogic, currentWalkthrough,
           // Feedback.
           feedbackBusy, feedbackError, checkFeedback,
+          // Panel edits (finding CRUD, entry wording/order/hidden, refreeze).
+          editBusy: edit.busy,
+          editError: edit.error,
+          onUpdateFinding: (id, patch) => void edit.updateFinding(id, patch),
+          onRemoveFinding: (id, dismiss) => void edit.removeFinding(id, dismiss),
+          onAddFinding: (finding) => void edit.addFinding(finding),
+          onToggleHidden: (findingId) => {
+            const entry = (review?.conclusionView?.all ?? []).find((item) => item.findingId === findingId);
+            void edit.toggleHidden(findingId, entry === undefined ? true : entry.hidden !== true);
+          },
+          onRewriteEntry: (findingId, text) => void edit.rewriteEntry(findingId, text),
+          onReorderEntries: (entries) => void edit.reorderEntries(entries),
+          onRefreeze: () => void edit.refreeze(),
           // Chat and overlay composer.
           askInChat, overlayDraft, overlayBusy, setOverlayDraft, suggestionNotice, sendOverlayMessage,
           // Publish preview.
@@ -435,7 +457,7 @@ window.__ModuleLoader__.load({
           filesWidth, setFilesWidth, detailWidth, setDetailWidth,
           startReview, refreshPulls, openFile,
           orderedFiles, historicalView,
-          publishError, feedbackError, fileDiffError, fileContentError,
+          publishError, feedbackError, fileDiffError, fileContentError, editError,
           overlayDraft, overlayBusy, setOverlayDraft, sendOverlayMessage,
           preview, previewModalOpen, previewBusy, previewError, previewRefreshBusy, publishBusy,
           closePreview, submitPublish,
@@ -545,6 +567,7 @@ window.__ModuleLoader__.load({
             : null,
           publishError === '' ? null : h('div', { className: 'prr-banner', key: 'publish' }, publishError),
           feedbackError === '' ? null : h('div', { className: 'prr-banner', key: 'feedback' }, feedbackError),
+          typeof editError === 'string' && editError !== '' ? h('div', { className: 'prr-banner', key: 'edit' }, editError) : null,
           fileDiffError === '' ? null : h('div', { className: 'prr-banner', key: 'diff' }, fileDiffError),
           fileContentError === '' ? null : h('div', { className: 'prr-banner', key: 'content' }, fileContentError),
         ].filter((item) => item !== null);
@@ -837,6 +860,7 @@ window.__ModuleLoader__.load({
           reviewBusy,
           openFile, explainedCount, phase,
           feedbackBusy, checkFeedback,
+          onUpdateFinding, onRemoveFinding, onAddFinding,
         } = model;
         return h(
           'section',
@@ -859,6 +883,9 @@ window.__ModuleLoader__.load({
                 totalFiles: (review?.files ?? []).length,
                 feedbackBusy,
                 onCheckFeedback: () => void checkFeedback(),
+                onUpdateFinding,
+                onRemoveFinding,
+                onAddFinding,
               }),
               sidebar ? null : h('div', { className: 'prr-overview-chat' }, chat),
             ),
@@ -873,7 +900,8 @@ window.__ModuleLoader__.load({
           reviewBusy,
           openFile, explainedCount, phase,
           publishBusy, previewBusy, previewRefreshBusy, feedbackBusy, checkFeedback,
-          preview, togglePreviewItem, staleInfo, requestPreview,
+          preview, togglePreviewItem, requestPreview,
+          onRefreeze, onToggleHidden, onRewriteEntry, onReorderEntries,
         } = model;
         return h(
           'section',
@@ -902,12 +930,10 @@ window.__ModuleLoader__.load({
                 preview,
                 onToggleInclude: (id) => togglePreviewItem(id),
                 onPublish: () => void requestPreview(),
-                staleInfo,
-                appendixSources: {
-                  risks: review?.report?.risks ?? [],
-                  findings: review?.findings ?? [],
-                  order: review?.report?.order ?? [],
-                },
+                onRefreeze,
+                onToggleHidden,
+                onRewriteEntry,
+                onReorderEntries,
               }),
               sidebar ? null : h('div', { className: 'prr-overview-chat' }, chat),
             ),
@@ -917,7 +943,10 @@ window.__ModuleLoader__.load({
 
       /** Analysis column: the open file's review, or the empty state before one is picked. */
       function WorkspaceAnalysisPane({ model }) {
-        const { t, filePath, currentAnalysis, fileFindings, suggestionNotice } = model;
+        const {
+          t, filePath, currentAnalysis, fileFindings, suggestionNotice,
+          onUpdateFinding, onRemoveFinding, onAddFinding,
+        } = model;
         const findings = (fileFindings ?? []).find((group) => group.file === filePath)?.findings ?? [];
         return h(
           'div',
@@ -928,6 +957,9 @@ window.__ModuleLoader__.load({
             findings,
             t,
             notice: suggestionNotice,
+            onUpdateFinding,
+            onRemoveFinding,
+            onAddFinding,
           }),
         );
       }

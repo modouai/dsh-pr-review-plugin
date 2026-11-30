@@ -303,8 +303,9 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * True when a published entry already covers this round's newest conclusion version.
-     * Legacy records predate version tracking, so version 0 counts as published.
+     * True when a published entry already covers this round's snapshot version. Published
+     * records always name the frozen snapshot they posted (`snapshotVersion`); a missing value
+     * is not silently treated as a match.
      */
     function isRoundVersionPublished(published, roundNumber, version) {
       const list = Array.isArray(published) ? published : [];
@@ -312,8 +313,7 @@ window.__ModuleLoader__.load({
         if (entry === null || entry === undefined) return false;
         const entryRound = typeof entry.round === 'number' ? entry.round : roundNumber;
         if (entryRound !== roundNumber) return false;
-        const entryVersion = typeof entry.version === 'number' ? entry.version : 0;
-        return entryVersion <= 0 || entryVersion === version;
+        return typeof entry.snapshotVersion === 'number' && entry.snapshotVersion === version;
       });
     }
 
@@ -519,22 +519,12 @@ window.__ModuleLoader__.load({
       };
     }
 
-    /**
-     * Items shown in the publish preview: the host's `items` win; hosts that do not return
-     * them yet fall back to the current conclusion so selection keeps working.
-     */
-    function previewItemsOf(hostItems, conclusion) {
-      if (Array.isArray(hostItems)) {
-        return hostItems
-          .filter((item) => item !== null && item !== undefined)
-          .map((item) => previewItemOf(item, item?.kind));
-      }
-      if (conclusion === null || conclusion === undefined) return [];
-      const blockers = (Array.isArray(conclusion.blockers) ? conclusion.blockers : [])
-        .map((item) => previewItemOf(item, 'blocker'));
-      const suggestions = (Array.isArray(conclusion.suggestions) ? conclusion.suggestions : [])
-        .map((item) => previewItemOf(item, 'suggestion'));
-      return [...blockers, ...suggestions].filter((item) => item.point !== '' || item.file !== '');
+    /** Host-provided preview items only: the resolved entry list lives on the server. */
+    function previewItemsOf(hostItems) {
+      if (!Array.isArray(hostItems)) return [];
+      return hostItems
+        .filter((item) => item !== null && item !== undefined)
+        .map((item) => previewItemOf(item, item?.kind));
     }
 
     /** Selection can only be honoured when every preview item carries a stable host id. */

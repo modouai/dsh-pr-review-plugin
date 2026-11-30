@@ -13,7 +13,7 @@ window.__ModuleLoader__.load({
     }) {
       const {
         Btn, FileRow, VerdictPill, isAnalyzing, fill, text, cleanStepTitle,
-        parseUnifiedDiff, hunkRange, mapWalkthroughToHunks, publishedOfRound, roundsOf,
+        parseUnifiedDiff, hunkRange, mapWalkthroughToHunks, roundsOf,
         staleInfoOf, versionsOf, isRoundVersionPublished, STATUS_KEY, actionsBridge, shortSha,
         phaseStateText, overviewStateText, conclusionBadgeText, conclusionBadgeTone, processBadgeTone, filesBadgeTone,
         fileLineLabel, overviewFooterVisible,
@@ -22,7 +22,8 @@ window.__ModuleLoader__.load({
         RoundMeta, DeltaBlock,
       } = components;
       const {
-        ConclusionBlock, FeedbackBlock, PublishedBlock, conclusionMetaLine, overviewFooter,
+        ConclusionBlock, FeedbackBlock, PublishedBlock, conclusionViewFromSnapshot,
+        conclusionMetaLine, overviewFooter,
       } = conclusion;
 
       /**
@@ -624,101 +625,10 @@ window.__ModuleLoader__.load({
       }
 
       /**
-       * The published comment's foldable appendix, mirrored on the page: initial-screen risks,
-       * per-file findings, reading order, the round comparison and the unanalyzed files.
-       * Sections with no data are skipped and the whole block stays away when every source is
-       * empty; collapsed by default, content mounts only while open (so a collapsed render
-       * never leaks section text).
-       */
-      function ConclusionAppendix(props) {
-        const { sources, coverage, t } = props;
-        const [open, setOpen] = React.useState(props.defaultOpen === true);
-        const risks = Array.isArray(sources?.risks) ? sources.risks : [];
-        const order = Array.isArray(sources?.order) ? sources.order : [];
-        const findings = Array.isArray(sources?.findings) ? sources.findings : [];
-        const unanalyzed = Array.isArray(coverage?.unanalyzed) ? coverage.unanalyzed : [];
-        const describe = (item) => {
-          if (item === null || typeof item !== 'object') return '';
-          const file = typeof item.file === 'string' ? item.file : '';
-          const point = typeof item.point === 'string' && item.point !== ''
-            ? item.point
-            : (typeof item.reason === 'string' ? item.reason : '');
-          if (file === '') return point;
-          return point === '' ? file : `${file} — ${point}`;
-        };
-        // Severity markers mirror the comment's appendix bullets (llm.js COMMENT_SEVERITY_LABELS):
-        // `[阻塞] `/`[提示] ` for the finding, with its suggestion as a `[建议] ` line below.
-        const severityPrefix = (severity) => `[${t(severity === 'block' ? 'verdictBlock' : 'severityHint')}] `;
-        const line = (label, key) => h('div', { className: 'prr-appendix-line', key }, label);
-        const section = (title, body, key) => h(
-          'div',
-          { className: 'prr-appendix-section', key },
-          h('div', { className: 'prr-h2' }, title),
-          body,
-        );
-        const sections = [];
-        if (risks.length > 0) {
-          sections.push(section(t('appendixRisks'), h(
-            'div',
-            null,
-            risks
-              .filter((item) => item !== null && typeof item === 'object')
-              .map((item, index) => line(`${severityPrefix(item?.severity)}${describe(item)}`, `r-${index}`)),
-          ), 'risks'));
-        }
-        if (findings.length > 0) {
-          sections.push(section(t('appendixFiles'), h(
-            'div',
-            null,
-            findings.flatMap((finding, index) => {
-              if (finding === null || typeof finding !== 'object') return [];
-              const file = typeof finding.file === 'string' ? finding.file : '';
-              const problem = typeof finding.problem === 'string' ? finding.problem : '';
-              const base = file === '' ? problem : `${fileLineLabel(file, finding.line)} — ${problem}`;
-              const main = line(`${severityPrefix(finding.severity)}${base}`, `f-${index}`);
-              if (typeof finding.fix !== 'string' || finding.fix === '') return [main];
-              return [main, line(`[${t('suggestionTag')}] ${finding.fix}`, `fs-${index}`)];
-            }),
-          ), 'files'));
-        }
-        if (order.length > 0) {
-          sections.push(section(t('appendixOrder'), h(
-            'div',
-            null,
-            order.map((item, index) => line(`${index + 1}. ${describe(item)}`, `o-${index}`)),
-          ), 'order'));
-        }
-        if (unanalyzed.length > 0) {
-          sections.push(section(t('appendixUnanalyzed'), h(
-            'div',
-            null,
-            unanalyzed.map((file, index) => line(file, `u-${index}`)),
-          ), 'unanalyzed'));
-        }
-        if (sections.length === 0) return null;
-        return h(
-          'details',
-          // Controlled open: the summary's own toggle is preventDefault-ed and the state
-          // re-render applies the attribute, so content only mounts while open.
-          { className: 'prr-appendix', open: open === true ? true : undefined },
-          h(
-            'summary',
-            {
-              onClick: (event) => {
-                event.preventDefault();
-                setOpen((value) => !value);
-              },
-            },
-            t('appendixTitle'),
-          ),
-          open ? sections : null,
-        );
-      }
-
-      /**
-       * Conclusion page: the decision (card, items with publish toggles, next
-       * steps), the live comment preview, published records and the action footer. Dialogue
-       * records (author replies, cross-round delta) live on the overview page.
+       * Conclusion page: the resolved decision (card, entries with publish toggles, next
+       * steps), the live comment preview and published records. The page renders the server's
+       * `conclusionView`; dialogue records (author replies, cross-round delta) stay on the
+       * overview page.
        */
       function ConclusionPage(props) {
         const { review, t } = props;
@@ -728,31 +638,30 @@ window.__ModuleLoader__.load({
         const selectedRound = requestedRound === null
           ? latestRound
           : (rounds.find((entry) => entry.round === requestedRound) ?? latestRound);
-        const roundNumber = selectedRound === null ? 1 : selectedRound.round;
+        const roundNumber = selectedRound === null ? (review.round ?? 1) : selectedRound.round;
         const isCurrent = latestRound === null || selectedRound === null || selectedRound.round === latestRound.round;
-        const versions = React.useMemo(
-          () => versionsOf(review, selectedRound, isCurrent),
-          [review, selectedRound, isCurrent],
+        const versions = React.useMemo(() => versionsOf(review, selectedRound), [review, selectedRound]);
+        // The newest frozen snapshot of the selected round; the current page also needs it for
+        // the meta line and publish-state, while the decision body itself is the live view.
+        const snapshot = versions.length === 0 ? null : versions[versions.length - 1];
+        const published = Array.isArray(review.published) ? review.published : [];
+        const roundPublished = published.filter(
+          (entry) => (typeof entry?.round === 'number' ? entry.round : roundNumber) === roundNumber,
         );
-        const latestVersion = versions.length === 0 ? null : versions[versions.length - 1];
-        // The panel always reads the newest conclusion version; the version snapshot array in
-        // the data layer stays intact but is no longer user-selectable.
-        const selectedVersion = latestVersion;
-        const publishedEntries = publishedOfRound(review, roundNumber);
-        const feedback = isCurrent ? (review.feedback ?? selectedRound?.feedback ?? null) : (selectedRound?.feedback ?? null);
-        const feedbackStates = feedback?.states ?? {};
+        const view = isCurrent ? (review.conclusionView ?? null) : conclusionViewFromSnapshot(snapshot);
+        const staleInfo = isCurrent && review.stale === true ? staleInfoOf(review, versions) : null;
 
         const footer = overviewFooter(props, {
           report: review.report ?? null,
           pull: review.pull ?? {},
-          selectedVersion,
-          staleInfo: props.staleInfo ?? null,
+          selectedVersion: snapshot,
+          staleInfo,
           isCurrent,
-          hasVersion: versions.length > 0,
+          hasVersion: snapshot !== null,
           selectedPublished: isRoundVersionPublished(
-            publishedEntries,
+            roundPublished,
             roundNumber,
-            selectedVersion === null ? 0 : selectedVersion.version,
+            snapshot === null ? 0 : snapshot.version,
           ),
           page: 'conclusion',
         });
@@ -766,41 +675,31 @@ window.__ModuleLoader__.load({
           actionsBridge.setNotice(null);
         }, []);
 
-        // The published comment's appendix, mirrored: the current round may add the report's
-        // risks / per-file findings / reading order and unanalyzed files. The re-review
-        // comparison is workspace-only (H1) — the conclusion page never renders it.
-        const appendix = h(ConclusionAppendix, {
-          sources: isCurrent ? (props.appendixSources ?? null) : null,
-          coverage: isCurrent
-            ? (selectedVersion?.coverage ?? review.coverage ?? null)
-            : (selectedVersion?.coverage ?? null),
-          t,
-        });
-
         if (!isCurrent) {
           return h(
             'div',
             null,
             h(RoundMeta, { round: selectedRound, t }),
-            selectedVersion === null || selectedVersion === undefined
+            snapshot === null || view === null
               ? h('div', { className: 'prr-subtle' }, t('historyNoConclusion'))
               : h(ConclusionBlock, {
-                  conclusion: selectedVersion.conclusion,
+                  view,
                   t,
-                  pull: review.pull ?? null,
                   onOpenFile: props.onOpenFile,
-                  feedbackStates,
-                  metaLine: selectedVersion === null
-                    ? null
-                    : conclusionMetaLine(review, roundNumber, selectedVersion, publishedEntries, isCurrent, t, selectedRound?.headSha ?? ''),
+                  metaLine: conclusionMetaLine(
+                    roundNumber,
+                    snapshot,
+                    roundPublished,
+                    t,
+                    selectedRound?.headSha ?? '',
+                  ),
                 }),
-            appendix,
-            h(PublishedBlock, { entries: publishedEntries, t }),
+            h(PublishedBlock, { entries: published, t }),
             h('div', { className: 'prr-subtle', style: { marginTop: '10px' } }, t('historyReadOnly')),
           );
         }
 
-        if (selectedVersion === null || selectedVersion === undefined) {
+        if (view === null) {
           const coverage = review.coverage ?? null;
           return h(
             'div',
@@ -830,28 +729,31 @@ window.__ModuleLoader__.load({
               onToggle: props.onToggleInclude,
             }
           : null;
-        const metaLine = conclusionMetaLine(review, roundNumber, selectedVersion, publishedEntries, isCurrent, t, review.headSha);
+        const metaLine = snapshot === null
+          ? null
+          : conclusionMetaLine(roundNumber, snapshot, roundPublished, t, review.headSha);
 
         return h(
           'div',
           null,
           h(ConclusionBlock, {
-            conclusion: selectedVersion.conclusion,
+            view,
             t,
-            pull: review.pull ?? null,
             onOpenFile: props.onOpenFile,
-            feedbackStates,
             metaLine,
             includeControl,
+            stale: staleInfo !== null,
+            onRefreeze: props.onRefreeze,
+            onToggleHidden: props.onToggleHidden,
+            onRewriteEntry: props.onRewriteEntry,
           }),
-          appendix,
           h(PublishPreviewSection, {
             preview: props.preview,
             busy: props.previewBusy,
             refreshing: props.previewRefreshBusy,
             t,
           }),
-          h(PublishedBlock, { entries: publishedEntries, t }),
+          h(PublishedBlock, { entries: published, t }),
         );
       }
 
@@ -976,7 +878,7 @@ window.__ModuleLoader__.load({
 
       return {
         FilesPane, PhaseBar, FindingList, DiffView, FullFileView,
-        FileDetailPanel, ChatBox, OverviewPage, ConclusionPage, ConclusionAppendix,
+        FileDetailPanel, ChatBox, OverviewPage, ConclusionPage,
         PublishPreviewSection, WorkspaceCenter,
       };
     };

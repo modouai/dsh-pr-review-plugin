@@ -267,10 +267,7 @@ window.__ModuleLoader__.load({
         const versions = versionsOf(record, latest, true);
         const latestVersion = versions.length === 0 ? null : versions[versions.length - 1];
         const hostItems = Array.isArray(data?.items) ? data.items : null;
-        const items = previewItemsOf(
-          hostItems,
-          latestVersion === null ? null : latestVersion.conclusion,
-        );
+        const items = previewItemsOf(hostItems);
         const selectionSupported = previewSelectionSupported(items);
         const previousSelected = previous !== null && previous !== undefined
           && Array.isArray(previous.selectedIds)
@@ -648,6 +645,61 @@ window.__ModuleLoader__.load({
         }, [sidebar, loadReview]);
       }
 
+      /**
+       * One hook for every panel edit: finding CRUD, entry order/wording/hidden state and
+       * refreeze. Each action posts to the host and reloads the review, so every pane keeps
+       * reading the same server-resolved payload.
+       */
+      function useReviewEditActions(number, reload, withRepo) {
+        const [busy, setBusy] = React.useState(false);
+        const [error, setError] = React.useState('');
+        const numberRef = React.useRef(number);
+        numberRef.current = number;
+        const reloadRef = React.useRef(reload);
+        reloadRef.current = reload;
+        const withRepoRef = React.useRef(withRepo);
+        withRepoRef.current = withRepo;
+        const decorate = (pathname) => (typeof withRepoRef.current === 'function' ? withRepoRef.current(pathname) : pathname);
+        const run = async (ops) => {
+          const current = numberRef.current;
+          if (typeof current !== 'number') return;
+          setBusy(true);
+          setError('');
+          try {
+            await postJson(decorate('/pr-review-api/finding-ops'), { number: current, ops });
+            await reloadRef.current();
+          } catch (failure) {
+            setError(failure instanceof Error ? failure.message : String(failure));
+          } finally {
+            setBusy(false);
+          }
+        };
+        return {
+          busy,
+          error,
+          updateFinding: (id, patch) => run([{ op: 'updateFinding', id, ...patch }]),
+          removeFinding: (id, dismiss = false) => run([{ op: 'removeFinding', id, dismiss }]),
+          addFinding: (finding) => run([{ op: 'addFinding', ...finding }]),
+          toggleHidden: (findingId, hidden) => run([{ op: 'setEntryHidden', findingId, hidden }]),
+          rewriteEntry: (findingId, text) => run([{ op: 'rewriteEntry', findingId, text }]),
+          reorderEntries: (entries) => run([{ op: 'reorderEntries', entries }]),
+          refreeze: async () => {
+            const current = numberRef.current;
+            if (typeof current !== 'number') return;
+            setBusy(true);
+            setError('');
+            try {
+              await postJson(decorate('/pr-review-api/refreeze'), { number: current });
+              await reloadRef.current();
+            } catch (failure) {
+              setError(failure instanceof Error ? failure.message : String(failure));
+            } finally {
+              setBusy(false);
+            }
+          },
+        };
+      }
+
       /** Pure derivations for the workspace: the ordered file list, findings, and the open file. */
       function useWorkspaceDerived(review, filePath) {
         const analysisFor = React.useMemo(() => (target) => {
@@ -720,7 +772,7 @@ window.__ModuleLoader__.load({
       }
 
       return {
-        useRepoContext, useFileDetail, usePreviewPublish, useRoundSelection, useFeedbackCheck, useReviewChat, usePanelResize, usePanelFocusReport, useReviewPolling, useWorkspaceDerived,
+        useRepoContext, useFileDetail, usePreviewPublish, useRoundSelection, useFeedbackCheck, useReviewChat, usePanelResize, usePanelFocusReport, useReviewPolling, useReviewEditActions, useWorkspaceDerived,
       };
     };
   },
