@@ -744,6 +744,9 @@ test('registers the read-only review tools on the host registry', async () => {
       'review_update_analysis',
       'review_update_report',
       'review_update_conclusion',
+      'review_add_finding',
+      'review_update_finding',
+      'review_remove_finding',
       'review_run_agent',
       'review_publish',
       'review_get_links',
@@ -869,23 +872,7 @@ test('review_get_comments returns the platform comments oldest first', async () 
 
 test('review_update_analysis writes with an optimistic lock and records audit', async () => {
   const plugin = await setup({
-    reviews: {
-      1: legacyReview({
-        explanations: [{
-          file: 'src/a.js',
-          status: 'done',
-          error: null,
-          explanation: {
-            verdict: 'suggest',
-            summary: '文件分析',
-            logic: '读取后逐段处理',
-            issues: [{ severity: 'suggest', point: '注意', line: 1 }],
-          },
-          chat: [],
-          updatedAt: 150,
-        }],
-      }),
-    },
+    reviews: { 1: newShapeRecord({ revision: 0 }) },
   });
   try {
     const summary = await plugin.runTool('review_get');
@@ -904,24 +891,24 @@ test('review_update_analysis writes with an optimistic lock and records audit', 
     const written = await plugin.runTool('review_update_analysis', {
       path: 'src/a.js',
       revision: 0,
-      verdict: 'block',
-      summary: '改写后的结论',
-      issues: [{ point: '人写的问题', suggestion: '人写的修法', line: 3, severity: 'block' }],
+      summary: '改写后的摘要',
+      logic: '新的逻辑',
+      findings: [{ file: 'src/a.js', line: 3, severity: 'block', problem: '人写的问题', fix: '人写的修法' }],
     });
     assert.match(written, /已更新分析/);
     assert.match(written, /revision 1/);
-    assert.match(written, /意见 1 条/);
-    assert.doesNotMatch(written, / \/ 建议/);
+    assert.match(written, /findings 1 条/);
 
     const stored = await plugin.review();
     assert.equal(stored.revision, 1);
-    const explanation = stored.explanations[0].explanation;
-    assert.equal(explanation.summary, '改写后的结论');
-    assert.equal(explanation.logic, '读取后逐段处理', 'fields the call omits survive the rewrite');
-    assert.deepEqual(explanation.issues, [
-      { severity: 'block', point: '人写的问题', suggestion: '人写的修法', line: 3 },
-    ]);
-    assert.ok(!('suggestions' in explanation), 'no legacy suggestions key is written');
+    const analysis = stored.analyses.find((item) => item.file === 'src/a.js');
+    assert.equal(analysis.summary, '改写后的摘要');
+    assert.equal(analysis.logic, '新的逻辑');
+    assert.deepEqual(analysis.walkthrough, []);
+    assert.equal(stored.findings.length, 1);
+    assert.equal(stored.findings[0].problem, '人写的问题');
+    assert.equal(stored.findings[0].fix, '人写的修法');
+    assert.equal(stored.findings[0].severity, 'block');
     assert.equal(stored.audit.length, 1);
     assert.equal(stored.audit[0].tool, 'review_update_analysis');
     assert.match(stored.audit[0].summary, /src\/a\.js/);
@@ -937,27 +924,54 @@ test('review_update_analysis writes with an optimistic lock and records audit', 
 });
 
 test('review_update_report rewrites the report and marks the conclusion stale', async () => {
-  const plugin = await setup({ reviews: { 1: legacyReview({ reportUpdatedAt: 0, conclusionAt: 500 }) } });
+  const plugin = await setup({
+    reviews: {
+      1: newShapeRecord({
+        revision: 0,
+        conclusionUpdatedAt: 500,
+        rounds: [{
+          round: 1,
+          headSha: 'abc',
+          startedAt: 1,
+          finishedAt: 2,
+          baseline: { round: 0, headSha: '', findings: [], dismissed: [] },
+          snapshots: [{
+            version: 1,
+            createdAt: 500,
+            source: 'model',
+            findings: [],
+            report: { summary: '', order: [] },
+            conclusion: { summary: '', nextSteps: [], entries: null },
+            verdict: 'pass',
+            coverage: { analyzed: 1, total: 1, unanalyzed: [] },
+            resolutions: [],
+          }],
+          published: [],
+          feedback: null,
+        }],
+      }),
+    },
+  });
   try {
     const written = await plugin.runTool('review_update_report', {
       revision: 0,
-      verdict: 'suggest',
       summary: '人写的总体摘要',
-      risks: [{ severity: 'suggest', file: 'src/a.js', point: '人写的风险' }],
       order: [{ file: 'src/a.js', reason: '先看这里' }],
+      findings: [{ severity: 'suggest', problem: '人写的整体问题', fix: '' }],
     });
     assert.match(written, /已更新总体报告/);
 
     const stored = await plugin.review();
     assert.equal(stored.revision, 1);
     assert.equal(stored.report.summary, '人写的总体摘要');
-    assert.equal(stored.report.risks[0].point, '人写的风险');
     assert.equal(stored.report.order[0].reason, '先看这里');
-    assert.ok(stored.reportUpdatedAt > 0, 'the report timestamp feeds staleness');
+    assert.equal(stored.findings.length, 1);
+    assert.equal(stored.findings[0].file, '');
+    assert.equal(stored.stale, true);
 
     const summary = await plugin.runTool('review_get');
     assert.match(summary, /revision：1/);
-    assert.match(summary, /结论之后有新的报告/);
+    assert.match(summary, /结论之后有新的改动/);
   } finally {
     await plugin.dispose();
   }
@@ -1073,23 +1087,7 @@ test('the review-data system prompt section comes from prompts/review-data.md', 
 
 test('review_update_analysis writes with an optimistic lock and records audit', async () => {
   const plugin = await setup({
-    reviews: {
-      1: legacyReview({
-        explanations: [{
-          file: 'src/a.js',
-          status: 'done',
-          error: null,
-          explanation: {
-            verdict: 'suggest',
-            summary: '文件分析',
-            logic: '读取后逐段处理',
-            issues: [{ severity: 'suggest', point: '注意', line: 1 }],
-          },
-          chat: [],
-          updatedAt: 150,
-        }],
-      }),
-    },
+    reviews: { 1: newShapeRecord({ revision: 0 }) },
   });
   try {
     const summary = await plugin.runTool('review_get');
@@ -1108,24 +1106,24 @@ test('review_update_analysis writes with an optimistic lock and records audit', 
     const written = await plugin.runTool('review_update_analysis', {
       path: 'src/a.js',
       revision: 0,
-      verdict: 'block',
-      summary: '改写后的结论',
-      issues: [{ point: '人写的问题', suggestion: '人写的修法', line: 3, severity: 'block' }],
+      summary: '改写后的摘要',
+      logic: '新的逻辑',
+      findings: [{ file: 'src/a.js', line: 3, severity: 'block', problem: '人写的问题', fix: '人写的修法' }],
     });
     assert.match(written, /已更新分析/);
     assert.match(written, /revision 1/);
-    assert.match(written, /意见 1 条/);
-    assert.doesNotMatch(written, / \/ 建议/);
+    assert.match(written, /findings 1 条/);
 
     const stored = await plugin.review();
     assert.equal(stored.revision, 1);
-    const explanation = stored.explanations[0].explanation;
-    assert.equal(explanation.summary, '改写后的结论');
-    assert.equal(explanation.logic, '读取后逐段处理', 'fields the call omits survive the rewrite');
-    assert.deepEqual(explanation.issues, [
-      { severity: 'block', point: '人写的问题', suggestion: '人写的修法', line: 3 },
-    ]);
-    assert.ok(!('suggestions' in explanation), 'no legacy suggestions key is written');
+    const analysis = stored.analyses.find((item) => item.file === 'src/a.js');
+    assert.equal(analysis.summary, '改写后的摘要');
+    assert.equal(analysis.logic, '新的逻辑');
+    assert.deepEqual(analysis.walkthrough, []);
+    assert.equal(stored.findings.length, 1);
+    assert.equal(stored.findings[0].problem, '人写的问题');
+    assert.equal(stored.findings[0].fix, '人写的修法');
+    assert.equal(stored.findings[0].severity, 'block');
     assert.equal(stored.audit.length, 1);
     assert.equal(stored.audit[0].tool, 'review_update_analysis');
     assert.match(stored.audit[0].summary, /src\/a\.js/);
@@ -1141,63 +1139,87 @@ test('review_update_analysis writes with an optimistic lock and records audit', 
 });
 
 test('review_update_report rewrites the report and marks the conclusion stale', async () => {
-  const plugin = await setup({ reviews: { 1: legacyReview({ reportUpdatedAt: 0, conclusionAt: 500 }) } });
+  const plugin = await setup({
+    reviews: {
+      1: newShapeRecord({
+        revision: 0,
+        conclusionUpdatedAt: 500,
+        rounds: [{
+          round: 1,
+          headSha: 'abc',
+          startedAt: 1,
+          finishedAt: 2,
+          baseline: { round: 0, headSha: '', findings: [], dismissed: [] },
+          snapshots: [{
+            version: 1,
+            createdAt: 500,
+            source: 'model',
+            findings: [],
+            report: { summary: '', order: [] },
+            conclusion: { summary: '', nextSteps: [], entries: null },
+            verdict: 'pass',
+            coverage: { analyzed: 1, total: 1, unanalyzed: [] },
+            resolutions: [],
+          }],
+          published: [],
+          feedback: null,
+        }],
+      }),
+    },
+  });
   try {
     const written = await plugin.runTool('review_update_report', {
       revision: 0,
-      verdict: 'suggest',
       summary: '人写的总体摘要',
-      risks: [{ severity: 'suggest', file: 'src/a.js', point: '人写的风险' }],
       order: [{ file: 'src/a.js', reason: '先看这里' }],
+      findings: [{ severity: 'suggest', problem: '人写的整体问题', fix: '' }],
     });
     assert.match(written, /已更新总体报告/);
 
     const stored = await plugin.review();
     assert.equal(stored.revision, 1);
     assert.equal(stored.report.summary, '人写的总体摘要');
-    assert.equal(stored.report.risks[0].point, '人写的风险');
     assert.equal(stored.report.order[0].reason, '先看这里');
-    assert.ok(stored.reportUpdatedAt > 0, 'the report timestamp feeds staleness');
+    assert.equal(stored.findings.length, 1);
+    assert.equal(stored.findings[0].file, '');
+    assert.equal(stored.stale, true);
 
     const summary = await plugin.runTool('review_get');
     assert.match(summary, /revision：1/);
-    assert.match(summary, /结论之后有新的报告/);
+    assert.match(summary, /结论之后有新的改动/);
   } finally {
     await plugin.dispose();
   }
 });
 
-test('review_update_analysis normalizes the written explanation and drops the legacy suggestions argument', async () => {
-  const plugin = await setup();
+test('review_update_analysis ignores the legacy issues argument', async () => {
+  const plugin = await setup({ reviews: { 1: newShapeRecord({ revision: 0 }) } });
   try {
-    // `suggestions` 参数已从 schema 移除：宿主不读它，旧调用方式的内容不会被当成独立
-    // 建议保留——修法必须通过 issues[].suggestion 表达。写入统一经 normalizeExplanation
-    // 归一为四键 issues，且不再产出 legacy suggestions 键。
+    // `issues`/`suggestions` 参数已从 schema 移除：只有 findings 会写入审查数据。
     const written = await plugin.runTool('review_update_analysis', {
       path: 'src/a.js',
       revision: 0,
-      verdict: 'block',
-      summary: '旧参数改写',
-      issues: [{ point: '阻塞意见', suggestion: '修法', line: 1, severity: 'block' }],
+      summary: '新形状',
+      issues: [{ point: '旧的逐文件意见', suggestion: '旧修法', line: 1, severity: 'block' }],
       suggestions: [{ point: '旧参数建议', line: 7 }],
+      findings: [{ file: 'src/a.js', line: 1, severity: 'block', problem: '阻塞 finding', fix: '修法' }],
     });
-    assert.match(written, /意见 1 条/);
-    assert.doesNotMatch(written, / \/ 建议/);
+    assert.match(written, /findings 1 条/);
 
     const stored = await plugin.review();
-    const explanation = stored.explanations[0].explanation;
-    assert.deepEqual(explanation.issues, [
-      { severity: 'block', point: '阻塞意见', suggestion: '修法', line: 1 },
-    ]);
-    assert.ok(!('suggestions' in explanation));
-    assert.ok(!JSON.stringify(explanation).includes('旧参数建议'), 'the dropped argument must not survive anywhere');
+    assert.equal(stored.findings.length, 1);
+    assert.equal(stored.findings[0].problem, '阻塞 finding');
+    assert.equal(stored.findings[0].fix, '修法');
+    assert.ok(!JSON.stringify(stored.findings).includes('旧参数建议'));
+    assert.ok(!JSON.stringify(stored.findings).includes('旧的逐文件意见'));
+    assert.ok(!('explanations' in stored));
   } finally {
     await plugin.dispose();
   }
 });
 
 test('review_update_analysis writes the per-segment walkthrough and keeps it across partial edits', async () => {
-  const plugin = await setup();
+  const plugin = await setup({ reviews: { 1: newShapeRecord({ revision: 0 }) } });
   try {
     const walkthrough = [
       { title: 'loadConfig：读取配置', detail: '读取环境变量并合并默认值。', hunk: 1, context: { label: 'loadConfig', startLine: 10, endLine: 24 } },
@@ -1206,14 +1228,13 @@ test('review_update_analysis writes the per-segment walkthrough and keeps it acr
     const written = await plugin.runTool('review_update_analysis', {
       path: 'src/a.js',
       revision: 0,
-      verdict: 'suggest',
       summary: '逐段分析写回',
       walkthrough,
     });
-    assert.match(written, /逐段分析 2 段/);
+    assert.match(written, /已更新分析/);
 
     const stored = await plugin.review();
-    assert.deepEqual(stored.explanations[0].explanation.walkthrough, walkthrough);
+    assert.deepEqual(stored.analyses.find((item) => item.file === 'src/a.js').walkthrough, walkthrough);
 
     // 只改 summary 的写回不能丢掉已有段落：walkthrough 未传即保留。
     const partial = await plugin.runTool('review_update_analysis', {
@@ -1221,9 +1242,9 @@ test('review_update_analysis writes the per-segment walkthrough and keeps it acr
       revision: stored.revision,
       summary: '只改摘要',
     });
-    assert.match(partial, /逐段分析 2 段/);
+    assert.match(partial, /已更新分析/);
     const kept = await plugin.review();
-    assert.deepEqual(kept.explanations[0].explanation.walkthrough, walkthrough);
+    assert.deepEqual(kept.analyses.find((item) => item.file === 'src/a.js').walkthrough, walkthrough);
 
     // 显式传空数组才是清空。
     await plugin.runTool('review_update_analysis', {
@@ -1232,7 +1253,7 @@ test('review_update_analysis writes the per-segment walkthrough and keeps it acr
       walkthrough: [],
     });
     const cleared = await plugin.review();
-    assert.deepEqual(cleared.explanations[0].explanation.walkthrough, []);
+    assert.deepEqual(cleared.analyses.find((item) => item.file === 'src/a.js').walkthrough, []);
   } finally {
     await plugin.dispose();
   }
@@ -1265,34 +1286,27 @@ test('review_get_analysis reports the walkthrough count', async () => {
 });
 
 test('review_update_conclusion rewrites the current conclusion (the next publish body)', async () => {
-  const plugin = await setup();
+  const plugin = await setup({ reviews: { 1: newShapeRecord({ revision: 0 }) } });
   try {
     const written = await plugin.runTool('review_update_conclusion', {
       revision: 0,
-      verdict: 'suggest',
       summary: '人工调整后的摘要',
-      blockers: [],
-      suggestions: [{ point: '只保留这一条建议', file: 'src/a.js', line: 2 }],
+      entries: [],
       nextSteps: ['合并前确认边界'],
     });
-    assert.match(written, /已更新当前轮结论/);
-    assert.match(written, /修改建议 1 条/);
+    assert.match(written, /已写入结论/);
+    assert.match(written, /阻塞项 0 条/);
 
     const stored = await plugin.review();
     assert.equal(stored.revision, 1);
-    assert.equal(stored.conclusion.verdict, 'suggest');
     assert.equal(stored.conclusion.summary, '人工调整后的摘要');
-    assert.equal(stored.conclusion.blockers.length, 0);
-    assert.equal(stored.conclusion.suggestions.length, 1);
-    assert.equal(stored.conclusion.suggestions[0].point, '只保留这一条建议');
-    assert.ok(typeof stored.conclusion.suggestions[0].id === 'string');
+    assert.deepEqual(stored.conclusion.entries, []);
     assert.deepEqual(stored.conclusion.nextSteps, ['合并前确认边界']);
-    assert.ok(stored.conclusionEditedAt > 0);
-    assert.ok(stored.humanItemIds.includes(stored.conclusion.suggestions[0].id));
 
-    const round = stored.roundHistory[stored.roundHistory.length - 1];
-    assert.equal(round.conclusions.length, 2, 'a human version is appended to the round history');
-    assert.equal(round.conclusions[1].source, 'human');
+    const round = stored.rounds[stored.rounds.length - 1];
+    assert.equal(round.snapshots.length, 1, 'a human version is appended to the round history');
+    assert.equal(round.snapshots[0].source, 'human');
+    assert.ok(round.snapshots[0].createdAt > 0);
     assert.equal(stored.audit[0].tool, 'review_update_conclusion');
 
     await assert.rejects(
@@ -1306,13 +1320,14 @@ test('review_update_conclusion rewrites the current conclusion (the next publish
 
 test('review_update_conclusion creates the first conclusion for a round without one', async () => {
   const plugin = await setup({
-    reviews: { 1: legacyReview({ conclusion: null, conclusionAt: 0 }) },
+    reviews: { 1: newShapeRecord({ revision: 0 }) },
   });
   try {
     const text = await plugin.runTool('review_update_conclusion', { revision: 0, summary: 'x' });
-    assert.match(text, /已写入当前轮结论/);
+    assert.match(text, /已写入结论/);
     const review = await plugin.review();
     assert.equal(review.conclusion.summary, 'x');
+    assert.equal(review.rounds[0].snapshots.length, 1);
   } finally {
     await plugin.dispose();
   }
@@ -1320,11 +1335,11 @@ test('review_update_conclusion creates the first conclusion for a round without 
 
 test('review_update_report creates the first report for a round without one', async () => {
   const plugin = await setup({
-    reviews: { 1: legacyReview({ report: null }) },
+    reviews: { 1: newShapeRecord({ revision: 0, report: null }) },
   });
   try {
-    const text = await plugin.runTool('review_update_report', { revision: 0, summary: '新报告', risks: [] });
-    assert.match(text, /已写入总体报告/);
+    const text = await plugin.runTool('review_update_report', { revision: 0, summary: '新报告', findings: [] });
+    assert.match(text, /已更新总体报告/);
     const review = await plugin.review();
     assert.equal(review.report.summary, '新报告');
   } finally {
@@ -2507,53 +2522,46 @@ test('a conclusion delta without previousVerdicts never reports an omitted item 
   }
 });
 
-test('review_update_conclusion persists previous-round verdicts for the conclusion delta', async () => {
-  const previousConclusion = { verdict: 'block', summary: '旧结论', blockers: [{ file: 'src/a.js', point: '旧问题' }], suggestions: [], nextSteps: [] };
-  const record = legacyReview({
+test('review_update_conclusion persists resolutions for the conclusion delta', async () => {
+  const baseline = [
+    { id: 'f-aaaaaaaa', file: 'src/a.js', line: 1, severity: 'block', problem: '旧问题', fix: '' },
+    { id: 'f-bbbbbbbb', file: 'src/a.js', line: 2, severity: 'suggest', problem: '旧建议', fix: '' },
+  ];
+  const record = newShapeRecord({
     round: 2,
-    previousRound: {
-      round: 1,
-      headSha: 'abc123',
-      conclusion: previousConclusion,
-      items: [
-        { kind: 'blocker', id: 'b-old', file: 'src/a.js', point: '旧问题', line: 1, index: 1 },
-        { kind: 'suggestion', id: 's-old', file: 'src/a.js', point: '旧建议', line: 2, index: 2 },
-      ],
-    },
-    conclusion: null,
-    conclusionAt: 0,
-    roundHistory: [
-      {
-        round: 1,
-        headSha: 'abc123',
-        startedAt: 100,
-        finishedAt: 200,
-        conclusions: [{ version: 1, createdAt: 300, source: 'model', conclusion: previousConclusion, coverage: null }],
-        feedback: null,
-        publishedIds: [],
-      },
-      { round: 2, headSha: 'newsha', startedAt: 400, finishedAt: 0, conclusions: [], feedback: null, publishedIds: [] },
-    ],
+    revision: 0,
+    findings: [{ id: 'f-cccccccc', file: 'src/a.js', line: 1, severity: 'block', problem: '旧问题', fix: '' }],
+    conclusion: { summary: '', nextSteps: [], entries: null },
+    rounds: [{
+      round: 2,
+      headSha: 'newsha',
+      startedAt: 400,
+      finishedAt: 0,
+      baseline: { round: 1, headSha: 'abc123', findings: baseline, dismissed: [] },
+      snapshots: [],
+      published: [],
+      feedback: null,
+    }],
   });
   const plugin = await setup({ reviews: { 1: record } });
   try {
     const before = await plugin.review();
+    assert.equal(before.delta.baselineRound, 1);
+    assert.deepEqual(before.delta.undetermined.map((item) => item.problem), ['旧问题', '旧建议']);
+
     await plugin.runTool('review_update_conclusion', {
       revision: before.revision,
-      verdict: 'block',
       summary: '新结论',
-      blockers: [{ file: 'src/a.js', point: '旧问题' }],
-      suggestions: [],
-      nextSteps: [],
-      previousVerdicts: [
-        { index: 1, status: 'still-open' },
-        { index: 2, status: 'fixed' },
+      resolutions: [
+        { previousFindingId: 'f-aaaaaaaa', status: 'still-open', currentFindingId: 'f-cccccccc' },
+        { previousFindingId: 'f-bbbbbbbb', status: 'fixed' },
       ],
     });
     const after = await plugin.review();
-    assert.deepEqual(after.delta.resolved.map((item) => item.point), ['旧建议']);
-    assert.deepEqual(after.delta.stillOpen.map((item) => item.previous.point), ['旧问题']);
-    assert.equal(after.roundHistory[1].conclusions[0].previousVerdicts.length, 2);
+    assert.deepEqual(after.delta.resolved.map((item) => item.problem), ['旧建议']);
+    assert.deepEqual(after.delta.stillOpen.map((item) => item.problem), ['旧问题']);
+    assert.deepEqual(after.delta.newFindings, []);
+    assert.equal(after.rounds[0].snapshots[0].resolutions.length, 2);
   } finally {
     await plugin.dispose();
   }
@@ -2746,6 +2754,199 @@ test('review_get_round returns snapshot, resolutions and feedback', async () => 
     assert.match(text, /resolutions：1 条/);
     assert.match(text, /f-11112222 fixed（已判空）/);
     assert.match(text, /反馈：1 条/);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test('review_update_analysis writes narrative and findings atomically', async () => {
+  const harness = await setup({ reviews: { 1: newShapeRecord({ files: [{ path: 'src/a.js' }] }) } });
+  try {
+    const before = await harness.review(1);
+    const result = await harness.runTool('review_update_analysis', {
+      number: 1,
+      path: 'src/a.js',
+      revision: before.revision,
+      summary: 'file summary',
+      logic: 'logic',
+      findings: [
+        { file: 'src/a.js', line: 3, severity: 'block', problem: '会崩', fix: '判空' },
+        { file: 'src/a.js', line: 9, severity: 'suggest', problem: '补测试', fix: '' },
+      ],
+    });
+    assert.match(result, /已更新分析：src\/a\.js/);
+    const view = await harness.review(1);
+    const analysis = view.analyses.find((entry) => entry.file === 'src/a.js');
+    assert.equal(analysis.summary, 'file summary');
+    assert.equal(analysis.explanation, undefined);
+    assert.equal(view.findings.length, 2);
+    assert.equal(view.findings[0].severity, 'block');
+    assert.match(view.findings[0].id, /^f-[0-9a-f]{8}$/);
+
+    // Omitting findings keeps the file's list; an explicit [] clears it.
+    const kept = await harness.runTool('review_update_analysis', {
+      number: 1,
+      path: 'src/a.js',
+      revision: view.revision,
+      summary: 'only summary',
+    });
+    assert.match(kept, /findings 2 条/);
+    const afterKeep = await harness.review(1);
+    assert.equal(afterKeep.findings.length, 2);
+    const cleared = await harness.runTool('review_update_analysis', {
+      number: 1,
+      path: 'src/a.js',
+      revision: afterKeep.revision,
+      findings: [],
+    });
+    assert.match(cleared, /findings 0 条/);
+    assert.equal((await harness.review(1)).findings.length, 0);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test('review_update_analysis rejects unknown severity and leaves the record unchanged', async () => {
+  const harness = await setup({ reviews: { 1: newShapeRecord({ files: [{ path: 'src/a.js' }] }) } });
+  try {
+    const before = JSON.stringify((await harness.review(1)).findings);
+    await assert.rejects(
+      async () => harness.runTool('review_update_analysis', {
+        number: 1,
+        path: 'src/a.js',
+        revision: (await harness.review(1)).revision,
+        findings: [{ file: 'src/a.js', line: 3, severity: 'blocker', problem: 'x', fix: '' }],
+      }),
+      /severity/,
+    );
+    assert.equal(JSON.stringify((await harness.review(1)).findings), before);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test('review_update_report writes summary, order and whole-PR findings', async () => {
+  const harness = await setup({ reviews: { 1: newShapeRecord({ files: [{ path: 'src/a.js' }] }) } });
+  try {
+    await harness.runTool('review_update_report', {
+      number: 1,
+      revision: (await harness.review(1)).revision,
+      summary: 'digest',
+      order: [{ file: 'src/a.js', reason: 'entry' }],
+      findings: [{ file: '', line: 0, severity: 'block', problem: '缺迁移', fix: '加迁移' }],
+    });
+    const view = await harness.review(1);
+    assert.equal(view.report.summary, 'digest');
+    assert.equal(view.findings.length, 1);
+    assert.equal(view.findings[0].file, '');
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test('review_add_finding, review_update_finding and review_remove_finding(dismiss) work by id', async () => {
+  const harness = await setup({ reviews: { 1: newShapeRecord({ files: [{ path: 'src/a.js' }] }) } });
+  try {
+    const added = await harness.runTool('review_add_finding', {
+      number: 1,
+      revision: (await harness.review(1)).revision,
+      file: 'src/a.js',
+      line: 3,
+      severity: 'suggest',
+      problem: '补测试',
+      fix: '',
+    });
+    assert.match(added, /f-[0-9a-f]{8}/);
+    let view = await harness.review(1);
+    const id = view.findings[0].id;
+    await harness.runTool('review_update_finding', {
+      number: 1,
+      revision: view.revision,
+      id,
+      severity: 'block',
+      problem: '会崩',
+      fix: '判空',
+    });
+    view = await harness.review(1);
+    assert.equal(view.findings[0].severity, 'block');
+    await harness.runTool('review_remove_finding', {
+      number: 1,
+      revision: view.revision,
+      id,
+      dismiss: true,
+    });
+    view = await harness.review(1);
+    assert.equal(view.findings.length, 0);
+    assert.equal(view.dismissed[0].id, id);
+    assert.equal(view.dismissed[0].severity, 'block');
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test('review_update_conclusion freezes a snapshot and blocks invalid entries', async () => {
+  const harness = await setup({ reviews: { 1: newShapeRecord({ files: [{ path: 'src/a.js' }] }) } });
+  try {
+    await harness.runTool('review_update_analysis', {
+      number: 1,
+      path: 'src/a.js',
+      revision: (await harness.review(1)).revision,
+      findings: [{ file: 'src/a.js', line: 3, severity: 'block', problem: '会崩', fix: '判空' }],
+    });
+    const withFinding = await harness.review(1);
+    const findingIdValue = withFinding.findings[0].id;
+    await harness.runTool('review_update_conclusion', {
+      number: 1,
+      revision: withFinding.revision,
+      summary: 'final',
+      nextSteps: ['next'],
+      entries: [{ findingId: findingIdValue }],
+    });
+    const snapshot = (await harness.review(1)).rounds[0].snapshots[0];
+    assert.equal(snapshot.verdict, 'block');
+    assert.equal(snapshot.conclusion.summary, 'final');
+    assert.equal(snapshot.findings[0].id, findingIdValue);
+    assert.equal((await harness.review(1)).stale, false, 'the fresh snapshot is not instantly stale');
+
+    await assert.rejects(
+      async () => harness.runTool('review_update_conclusion', {
+        number: 1,
+        revision: (await harness.review(1)).revision,
+        entries: [{ findingId: 'f-missing' }],
+      }),
+      /findingId/,
+    );
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test('refreeze creates a human snapshot from live data and clears stale', async () => {
+  const harness = await setup({ reviews: { 1: newShapeRecord({ files: [{ path: 'src/a.js' }] }) } });
+  try {
+    await harness.runTool('review_update_analysis', {
+      number: 1,
+      path: 'src/a.js',
+      revision: (await harness.review(1)).revision,
+      findings: [{ file: 'src/a.js', line: 3, severity: 'block', problem: '会崩', fix: '判空' }],
+    });
+    await harness.runTool('review_update_conclusion', {
+      number: 1,
+      revision: (await harness.review(1)).revision,
+      summary: 's',
+    });
+    const before = await harness.review(1);
+    await delay(2);
+    await harness.runTool('review_update_finding', {
+      number: 1,
+      revision: before.revision,
+      id: before.findings[0].id,
+      severity: 'suggest',
+    });
+    assert.equal((await harness.review(1)).stale, true);
+    await harness.call('/pr-review-api/refreeze', 'POST', { number: 1 });
+    assert.equal((await harness.review(1)).stale, false);
+    assert.equal((await harness.review(1)).rounds[0].snapshots.at(-1).source, 'human');
   } finally {
     await harness.dispose();
   }

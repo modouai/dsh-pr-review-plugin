@@ -38,8 +38,6 @@ import {
   findingsOf,
   itemId,
   normalizeConclusion,
-  normalizeExplanation,
-  normalizePreviousVerdicts,
   normalizeVerdict,
   resolveSelection,
 } from './llm.js';
@@ -52,9 +50,15 @@ import {
   currentFeedback,
   deltaOf,
   fileVerdictsOf,
+  findingId,
   freezeSnapshot,
   latestSnapshotOf,
+  matchFindings,
+  normalizeProblem,
   staleOf,
+  validateEntries,
+  validateFinding,
+  validateResolutions,
   verdictOf,
 } from './review-model.js';
 
@@ -143,6 +147,26 @@ const TOOL_ERROR = Object.freeze({
 /** A tool failure with a stable machine-routable code (route on the code, never the message). */
 function toolError(code, message) {
   return new HarnessError(message, code);
+}
+
+/** Keep one walkthrough step inside the shape the panel expects. */
+function normalizeWalkthrough(raw) {
+  return (Array.isArray(raw) ? raw : [])
+    .filter((step) => step !== null && typeof step === 'object')
+    .map((step) => ({
+      title: typeof step.title === 'string' ? step.title : '',
+      detail: typeof step.detail === 'string' ? step.detail : '',
+      hunk: Number.isInteger(step.hunk) && step.hunk > 0 ? step.hunk : 0,
+      context: (() => {
+        const context = step.context;
+        const startLine = typeof context?.startLine === 'number' ? Math.floor(context.startLine) : 0;
+        const endLine = typeof context?.endLine === 'number' ? Math.floor(context.endLine) : 0;
+        const label = typeof context?.label === 'string' ? context.label.trim() : '';
+        return startLine >= 1 && endLine >= startLine && endLine - startLine <= 400 && label !== ''
+          ? { label, startLine, endLine }
+          : null;
+      })(),
+    }));
 }
 
 /** JSON response helper (no-store: every answer is a live fact). */
@@ -1787,6 +1811,41 @@ export function apply(ctx, config) {
     },
   });
 
+  route(`${PREFIX}/refreeze`, {
+    POST: async (req, res) => {
+      await ensureRepoFor(req);
+      const text = await readBoundedBody(req);
+      const body = text === null ? null : parseBody(text);
+      const number = Number(body?.number);
+      if (!Number.isInteger(number) || number <= 0) {
+        sendError(res, 400, 'bad-request', 'number must be a positive integer');
+        return;
+      }
+      const record = state.reviews.get(number);
+      if (record === undefined) {
+        sendError(res, 404, 'not-found', 'review not found');
+        return;
+      }
+      const round = currentRoundEntry(record);
+      const previous = round.snapshots[round.snapshots.length - 1] ?? null;
+      const now = Date.now();
+      const snapshot = freezeSnapshot({
+        findings: record.findings,
+        report: record.report,
+        conclusion: record.conclusion,
+        coverage: coverageOf(record.analyses, record.files),
+        resolutions: previous?.resolutions ?? [],
+        source: 'human',
+        previousVersion: previous,
+        now,
+      });
+      round.snapshots.push(snapshot);
+      record.conclusionUpdatedAt = now;
+      scheduleSave();
+      sendJson(res, 200, { ok: true, review: serializeReview(record) });
+    },
+  });
+
   route(`${PREFIX}/comment`, {
     POST: async (req, res) => {
       await ensureRepoFor(req);
@@ -2024,23 +2083,6 @@ export function apply(ctx, config) {
     if (audit.length > 100) audit.splice(0, audit.length - 100);
     record.audit = audit;
     record.revision = (record.revision ?? 0) + 1;
-  }
-
-  /** Keep one model-written issue/suggestion inside the size and shape limits. */
-  function sanitizeToolItem(item, kind) {
-    if (item === null || typeof item !== 'object') throw toolError(TOOL_ERROR.invalidArgs, `${kind} 必须是对象`);
-    const text = typeof item.point === 'string' ? item.point : (typeof item.title === 'string' ? item.title : '');
-    if (text.trim() === '') throw toolError(TOOL_ERROR.invalidArgs, `${kind} 需要 point 或 title`);
-    if (text.length > 500) throw toolError(TOOL_ERROR.limitExceeded, `${kind} 超过 500 字，请拆成多条`);
-    const line = Number.isInteger(item.line) && item.line > 0 ? item.line : 0;
-    const output = {
-      point: text,
-      line,
-    };
-    if (typeof item.severity === 'string') output.severity = item.severity === 'block' ? 'block' : 'suggest';
-    if (typeof item.file === 'string' && item.file !== '') output.file = item.file;
-    if (typeof item.suggestion === 'string' && item.suggestion.trim() !== '') output.suggestion = item.suggestion.trim().slice(0, 1000);
-    return output;
   }
 
   /** One write's before/after summary for the audit trail. */
@@ -2546,45 +2588,50 @@ export function apply(ctx, config) {
     return [
       {
         name: 'review_update_analysis',
-        description: '更新单个变更文件的逐文件分析（结论/摘要/代码逻辑/逐段分析/审查意见），改写审查数据，右栏面板随后可见。必须带 review_get 返回的 revision 做乐观锁。',
+        description: '更新单个变更文件的逐文件分析（摘要/代码逻辑/逐段分析）和该文件的 finding（一次原子写入），改写审查数据，右栏面板随后可见。必须带 review_get 返回的 revision 做乐观锁。',
         parameters: {
           type: 'object',
           additionalProperties: false,
           properties: {
             path: { type: 'string', description: '变更文件路径（相对仓库根）。' },
             revision: { type: 'integer', description: 'review_get 返回的 revision。' },
-            verdict: { type: 'string', enum: ['pass', 'suggest', 'block'], description: '该文件的结论。' },
             summary: { type: 'string', description: '该文件的一句话结论。' },
-            logic: { type: 'string', description: '代码逻辑说明（整体，不复述 diff）：先用 1-2 句说明这个文件/函数原本做什么、这次整体变成怎样，再按执行顺序分行讲关键步骤与分支；每个标识符首次出现时说清它是什么，不要把多个函数名挤进一句。' },
+            logic: { type: 'string', description: '代码逻辑说明（整体，不复述 diff）。' },
             walkthrough: {
               type: 'array',
-              description: '逐段分析（传入即整体替换，不传保留原值）：每个 diff hunk 一条，按 @@ 出现顺序；面板上点 hunk 即可看到。',
+              description: '逐段分析（传入即整体替换，不传保留原值）：每个 diff hunk 一条，按 @@ 出现顺序。',
               items: {
                 type: 'object',
                 additionalProperties: false,
                 properties: {
-                  title: { type: 'string', description: '段落/函数名 + 一句话作用；不要写 hunk 编号。' },
-                  detail: { type: 'string', description: '这段做了什么、为什么需要、影响谁、有什么风险；2-5 句，不复述 logic 的整体链路，不写审查意见。' },
-                  hunk: { type: 'integer', description: '对应的 diff hunk 序号（从 1 开始，按 @@ 出现顺序）；不确定写 0。' },
+                  title: { type: 'string' },
+                  detail: { type: 'string' },
+                  hunk: { type: 'integer' },
                   context: {
                     type: ['object', 'null'],
-                    description: '该段改动所属函数/类的完整范围（用于在 diff 里展开上下文）：{ label, startLine, endLine }，行号基于 PR head 文件；不在任何函数/类内或不确定写 null。',
                     additionalProperties: false,
-                    properties: {
-                      label: { type: 'string' },
-                      startLine: { type: 'integer' },
-                      endLine: { type: 'integer' },
-                    },
+                    properties: { label: { type: 'string' }, startLine: { type: 'integer' }, endLine: { type: 'integer' } },
                     required: ['label', 'startLine', 'endLine'],
                   },
                 },
                 required: ['title', 'detail'],
               },
             },
-            issues: {
+            findings: {
               type: 'array',
-              items: { type: 'object', additionalProperties: true },
-              description: '审查意见列表（传入即整体替换）；每条 { point, suggestion?, line?, severity? }，point 写问题与影响（≤ 500 字），suggestion 写具体修法，一条最多一条。',
+              description: '该文件的 finding（传入即整体替换）；每条 { file, line, severity, problem, fix }。',
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  file: { type: 'string', description: '变更文件路径。' },
+                  line: { type: 'integer', description: 'PR head 行号；不定位到行写 0。' },
+                  severity: { type: 'string', enum: ['block', 'suggest'] },
+                  problem: { type: 'string', description: '什么输入/状态下会坏、影响是什么；≤500 字。' },
+                  fix: { type: 'string', description: '怎么改；≤1000 字。' },
+                },
+                required: ['file', 'severity', 'problem'],
+              },
             },
             number: numberProperty,
           },
@@ -2598,71 +2645,75 @@ export function apply(ctx, config) {
           const file = (record.files ?? []).find((item) => item.path === args.path);
           if (file === undefined) throw toolError(TOOL_ERROR.notFound, `path 不在变更文件里：${args.path}`);
           assertToolRevision(record, args.revision);
-          const issues = args.issues === undefined
-            ? undefined
-            : args.issues.map((item) => sanitizeToolItem(item, 'issue'));
-          const entry = record.analyses.get(args.path) ?? {
-            file: args.path,
+          const changedFiles = new Set((record.files ?? []).map((item) => item.path));
+          const before = record.analyses.get(args.path) ?? {
             status: 'done',
             error: null,
-            explanation: null,
+            summary: '',
+            logic: '',
+            walkthrough: [],
             chat: [],
             updatedAt: 0,
           };
-          const before = entry ?? null;
-          // Normalize the merged explanation through the single shape point: issues become
-          // four-key findings (suggestion inlined), any legacy `suggestions` key is dropped,
-          // and fields the call omits (walkthrough/changes) survive the edit.
-          const next = normalizeExplanation({
-            verdict: args.verdict ?? before?.verdict,
-            summary: args.summary ?? before?.summary,
-            logic: args.logic ?? before?.logic,
-            // An explicit walkthrough replaces the list ([] clears it); omitting it keeps
-            // the existing segments, so a summary-only edit never drops them.
-            walkthrough: args.walkthrough === undefined ? before?.walkthrough : args.walkthrough,
-            changes: before?.changes,
-            issues: issues ?? before?.issues,
-          });
-          if (JSON.stringify(next).length > 12_000) {
-            throw toolError(TOOL_ERROR.limitExceeded, '该文件分析超过 12000 字符，请精简 issues 后重试。');
+          let nextFindings;
+          try {
+            nextFindings = args.findings === undefined
+              ? record.findings.filter((item) => item.file === args.path)
+              : matchFindings(
+                  record.findings.filter((item) => item.file === args.path),
+                  args.findings.map((raw) => ({ ...raw, file: args.path })),
+                  changedFiles,
+                  args.path,
+                );
+          } catch (error) {
+            throw toolError(TOOL_ERROR.invalidArgs, error.message);
           }
-          entry = next;
-          entry.status = 'done';
-          entry.error = null;
-          entry.updatedAt = Date.now();
-          record.analyses.set(args.path, entry);
+          if (JSON.stringify(nextFindings).length > 12_000) {
+            throw toolError(TOOL_ERROR.limitExceeded, '该文件 findings 超过 12000 字符，请精简后重试。');
+          }
+          const next = {
+            status: 'done',
+            error: null,
+            summary: args.summary ?? before.summary,
+            logic: args.logic ?? before.logic,
+            walkthrough: normalizeWalkthrough(args.walkthrough === undefined ? before.walkthrough : args.walkthrough),
+            chat: before.chat,
+            updatedAt: Date.now(),
+          };
+          record.analyses.set(args.path, next);
+          record.findings = [...record.findings.filter((item) => item.file !== args.path), ...nextFindings];
+          record.analysesUpdatedAt = Date.now();
+          record.findingsUpdatedAt = Date.now();
           recordToolAudit(record, exec, 'review_update_analysis', `${args.path}: ${writeSummary(before, next)}`);
           scheduleSave();
           return toolText([
             `已更新分析：${args.path}（revision ${record.revision}）`,
-            `结论：${next.verdict} · ${next.summary}`,
-            `逐段分析 ${next.walkthrough.length} 段`,
-            `意见 ${next.issues.length} 条`,
+            `摘要：${next.summary}`,
+            `findings ${nextFindings.length} 条`,
+            ...nextFindings.map((item) => `- ${item.id} [${item.severity}] ${item.problem}`),
             '需要继续修改请重新 review_get 取 revision。',
           ]);
         },
       },
       {
         name: 'review_update_report',
-        description: '更新总体报告（总体评价/摘要/总体初筛风险/审查顺序/审查重点），改写审查数据，右栏面板随后可见。必须带 review_get 返回的 revision 做乐观锁。',
+        description: '更新总体报告（改动概述/阅读顺序/整体性 finding），改写审查数据，右栏面板随后可见。必须带 review_get 返回的 revision 做乐观锁。',
         parameters: {
           type: 'object',
           additionalProperties: false,
           properties: {
             revision: { type: 'integer', description: 'review_get 返回的 revision。' },
-            verdict: { type: 'string', enum: ['pass', 'suggest', 'block'], description: '总体评价。' },
-            summary: { type: 'string', description: '总体摘要。' },
-            risks: {
-              type: 'array',
-              items: { type: 'object', additionalProperties: true },
-              description: '总体初筛风险（传入即整体替换）；每条 { severity?, file?, point }，point ≤ 500 字。',
-            },
+            summary: { type: 'string', description: '改动概述。' },
             order: {
               type: 'array',
               items: { type: 'object', additionalProperties: true },
-              description: '审查顺序（传入即整体替换）；每条 { file, reason? }。',
+              description: '阅读顺序（传入即整体替换）；每条 { file, reason? }。',
             },
-            focus: { type: 'object', additionalProperties: true, description: '审查重点（自由结构）。' },
+            findings: {
+              type: 'array',
+              items: { type: 'object', additionalProperties: true },
+              description: '整体性 finding（传入即整体替换，file 强制空串）；每条 { severity, problem, fix }。',
+            },
             number: numberProperty,
           },
           required: ['revision'],
@@ -2672,80 +2723,197 @@ export function apply(ctx, config) {
           const record = requireToolReview(exec.agent, args.number);
           assertActiveRunnerWrite(record, exec.agent);
           assertToolRevision(record, args.revision);
-          const creating = record.report === null || record.report === undefined;
-          if (creating && args.summary === undefined) {
-            throw toolError(TOOL_ERROR.invalidArgs, '首次写报告需要 summary。');
-          }
-          const before = record.report ?? { verdict: 'suggest', summary: '', risks: [], order: [], focus: {} };
+          const changedFiles = new Set((record.files ?? []).map((item) => item.path));
+          const before = record.report;
           const next = { ...before };
-          if (args.verdict !== undefined) next.verdict = normalizeVerdict(args.verdict, before.verdict ?? 'suggest');
           if (args.summary !== undefined) next.summary = String(args.summary);
-          if (args.risks !== undefined) {
-            next.risks = args.risks.map((item) => {
-              if (item === null || typeof item !== 'object') throw toolError(TOOL_ERROR.invalidArgs, 'risks 的每一行必须是对象');
-              const point = typeof item.point === 'string' ? item.point.trim() : '';
-              if (point === '') throw toolError(TOOL_ERROR.invalidArgs, 'risks 每行需要 point');
-              if (point.length > 500) throw toolError(TOOL_ERROR.limitExceeded, 'risks 某条超过 500 字，请精简');
-              return {
-                severity: item.severity === 'block' ? 'block' : 'suggest',
-                file: typeof item.file === 'string' ? item.file : '',
-                point,
-              };
-            });
-          }
           if (args.order !== undefined) {
             next.order = args.order.map((item) => {
               if (item === null || typeof item !== 'object') throw toolError(TOOL_ERROR.invalidArgs, 'order 的每一行必须是对象');
-              const file2 = typeof item.file === 'string' ? item.file : '';
-              if (file2 === '') throw toolError(TOOL_ERROR.invalidArgs, 'order 每行需要 file');
-              return { file: file2, reason: typeof item.reason === 'string' ? item.reason : '' };
+              const file = typeof item.file === 'string' ? item.file : '';
+              if (file === '') throw toolError(TOOL_ERROR.invalidArgs, 'order 每行需要 file');
+              return { file, reason: typeof item.reason === 'string' ? item.reason : '' };
             });
           }
-          if (args.focus !== undefined) next.focus = args.focus;
+          let nextFindings;
+          if (args.findings === undefined) {
+            nextFindings = record.findings.filter((item) => item.file === '');
+          } else {
+            try {
+              nextFindings = matchFindings(
+                record.findings.filter((item) => item.file === ''),
+                args.findings.map((raw) => ({ ...raw, file: '' })),
+                changedFiles,
+                '',
+              );
+            } catch (error) {
+              throw toolError(TOOL_ERROR.invalidArgs, error.message);
+            }
+          }
           if (JSON.stringify(next).length > 12_000) {
-            throw toolError(TOOL_ERROR.limitExceeded, '报告超过 12000 字符，请精简 risks/order/summary 后重试。');
+            throw toolError(TOOL_ERROR.limitExceeded, '报告超过 12000 字符，请精简后重试。');
           }
           record.report = next;
+          record.findings = [...record.findings.filter((item) => item.file !== ''), ...nextFindings];
           record.reportUpdatedAt = Date.now();
+          record.findingsUpdatedAt = Date.now();
           recordToolAudit(record, exec, 'review_update_report', `报告: ${writeSummary(before, next)}`);
           scheduleSave();
           return toolText([
-            `${creating ? '已写入' : '已更新'}总体报告（revision ${record.revision}）`,
-            `总体评价：${next.verdict ?? ''} · ${String(next.summary ?? '').slice(0, 160)}`,
-            `初筛风险 ${(next.risks ?? []).length} 条 / 审查顺序 ${(next.order ?? []).length} 个文件`,
-            '报告更新会让结论变 stale，需要重审时开新一轮。',
+            '已更新总体报告',
+            `摘要：${String(next.summary ?? '').slice(0, 160)}`,
+            `阅读顺序 ${next.order.length} 个文件 · 整体性 findings ${nextFindings.length} 条`,
+            ...nextFindings.map((item) => `- ${item.id} [${item.severity}] ${item.problem}`),
           ]);
         },
       },
       {
-        name: 'review_update_conclusion',
-        description: '调整当前轮次的最终结论（总体评价/摘要/阻塞项/修改建议/下一步）。这是下一份「发布」评论的正文来源，改完再点发布即可。必须带 review_get 返回的 revision；不要直接去平台上编辑已发布的评论。用户要改的条目不唯一时，先 review_get_round 取条目 id 并用 ask_user_question 确认改哪几条。',
+        name: 'review_add_finding',
+        description: '新增一条审查发现（finding）。severity 只有 block / suggest；problem 写触发条件与影响，fix 写修法。',
         parameters: {
           type: 'object',
           additionalProperties: false,
           properties: {
             revision: { type: 'integer', description: 'review_get 返回的 revision。' },
-            verdict: { type: 'string', enum: ['pass', 'suggest', 'block'], description: '总体评价。' },
-            summary: { type: 'string', description: '总体摘要。' },
-            blockers: {
+            file: { type: 'string', description: '变更文件路径；整体性问题写空串。' },
+            line: { type: 'integer', description: 'PR head 行号；不定位到行写 0。' },
+            severity: { type: 'string', enum: ['block', 'suggest'], description: 'block=必须修复才能合并；suggest=可以不修。' },
+            problem: { type: 'string', description: '什么输入/状态下会坏、影响是什么；≤500 字。' },
+            fix: { type: 'string', description: '怎么改；≤1000 字。' },
+            number: numberProperty,
+          },
+          required: ['revision', 'severity', 'problem'],
+        },
+        output: textOutput,
+        async execute(args, exec) {
+          const record = requireToolReview(exec.agent, args.number);
+          assertActiveRunnerWrite(record, exec.agent);
+          assertToolRevision(record, args.revision);
+          const changedFiles = new Set((record.files ?? []).map((item) => item.path));
+          let finding;
+          try {
+            finding = validateFinding(
+              { file: args.file ?? '', line: args.line ?? 0, severity: args.severity, problem: args.problem, fix: args.fix ?? '' },
+              changedFiles,
+            );
+          } catch (error) {
+            throw toolError(TOOL_ERROR.invalidArgs, error.message);
+          }
+          finding = { ...finding, id: findingId(finding.file, finding.problem) };
+          if (record.findings.some((item) => item.file === finding.file && normalizeProblem(item.problem) === normalizeProblem(finding.problem))) {
+            throw toolError(TOOL_ERROR.invalidArgs, '同一条 finding 已存在');
+          }
+          record.findings = [...record.findings, finding];
+          record.findingsUpdatedAt = Date.now();
+          recordToolAudit(record, exec, 'review_add_finding', `${finding.id}: ${finding.problem}`);
+          scheduleSave();
+          return toolText([`已新增 finding：${finding.id} [${finding.severity}] ${finding.problem}`]);
+        },
+      },
+      {
+        name: 'review_update_finding',
+        description: '编辑一条 finding（severity / problem / fix / line）。file 不可改；要移动请删除后新增。',
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            revision: { type: 'integer', description: 'review_get 返回的 revision。' },
+            id: { type: 'string', description: 'finding id（review_get_findings 返回）。' },
+            severity: { type: 'string', enum: ['block', 'suggest'] },
+            problem: { type: 'string' },
+            fix: { type: 'string' },
+            line: { type: 'integer' },
+            number: numberProperty,
+          },
+          required: ['revision', 'id'],
+        },
+        output: textOutput,
+        async execute(args, exec) {
+          const record = requireToolReview(exec.agent, args.number);
+          assertActiveRunnerWrite(record, exec.agent);
+          assertToolRevision(record, args.revision);
+          const index = record.findings.findIndex((item) => item.id === args.id);
+          if (index === -1) throw toolError(TOOL_ERROR.notFound, `finding 不存在：${args.id}`);
+          const changedFiles = new Set((record.files ?? []).map((item) => item.path));
+          const current = record.findings[index];
+          let next;
+          try {
+            next = validateFinding({
+              file: current.file,
+              line: args.line ?? current.line,
+              severity: args.severity ?? current.severity,
+              problem: args.problem ?? current.problem,
+              fix: args.fix ?? current.fix,
+            }, changedFiles);
+          } catch (error) {
+            throw toolError(TOOL_ERROR.invalidArgs, error.message);
+          }
+          next = { ...next, id: current.id };
+          record.findings = record.findings.map((item, i) => (i === index ? next : item));
+          record.findingsUpdatedAt = Date.now();
+          recordToolAudit(record, exec, 'review_update_finding', `${current.id}: ${next.problem}`);
+          scheduleSave();
+          return toolText([`已更新 finding：${next.id} [${next.severity}] ${next.problem}`]);
+        },
+      },
+      {
+        name: 'review_remove_finding',
+        description: '删除一条 finding。dismiss=true 表示“这条不成立”，写墓碑并让下一轮不再重报；否则只是删除（例如重复条目）。',
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            revision: { type: 'integer', description: 'review_get 返回的 revision。' },
+            id: { type: 'string', description: 'finding id。' },
+            dismiss: { type: 'boolean', description: 'true=写墓碑；false/省略=直接删除。' },
+            number: numberProperty,
+          },
+          required: ['revision', 'id'],
+        },
+        output: textOutput,
+        async execute(args, exec) {
+          const record = requireToolReview(exec.agent, args.number);
+          assertActiveRunnerWrite(record, exec.agent);
+          assertToolRevision(record, args.revision);
+          const index = record.findings.findIndex((item) => item.id === args.id);
+          if (index === -1) throw toolError(TOOL_ERROR.notFound, `finding 不存在：${args.id}`);
+          const [removed] = record.findings.splice(index, 1);
+          if (args.dismiss === true) {
+            record.dismissed = [...(record.dismissed ?? []), {
+              id: removed.id,
+              file: removed.file,
+              line: removed.line,
+              severity: removed.severity,
+              problem: removed.problem,
+              dismissedAt: Date.now(),
+              reason: '',
+            }];
+          }
+          record.findingsUpdatedAt = Date.now();
+          recordToolAudit(record, exec, 'review_remove_finding', `${removed.id}: ${args.dismiss === true ? 'dismiss' : 'remove'}`);
+          scheduleSave();
+          return toolText([`已删除 finding：${removed.id}${args.dismiss === true ? '（已写墓碑）' : ''}`]);
+        },
+      },
+      {
+        name: 'review_update_conclusion',
+        description: '写入当前轮次的最终结论（摘要/下一步/条目/上一轮判定）。条目引用 finding id，可改写或隐藏；这是下一份「发布」评论的正文来源，改完再点发布即可。必须带 review_get 返回的 revision。',
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            revision: { type: 'integer', description: 'review_get 返回的 revision。' },
+            summary: { type: 'string', description: '最终判断（能不能合并、为什么）；不复述 findings。' },
+            nextSteps: { type: 'array', items: { type: 'string' }, description: '下一步清单（传入即整体替换）。' },
+            entries: {
+              type: ['array', 'null'],
+              items: { type: 'object', additionalProperties: true },
+              description: '发布条目（传入即整体替换）：每条 { findingId, text?, hidden? }；省略保留原值，null 表示默认全量，[] 表示没有条目。',
+            },
+            resolutions: {
               type: 'array',
               items: { type: 'object', additionalProperties: true },
-              description: '阻塞项（传入即整体替换，[] 表示没有阻塞项）；每条 { point, file?, line? }，point ≤ 500 字。',
-            },
-            suggestions: {
-              type: 'array',
-              items: { type: 'object', additionalProperties: true },
-              description: '修改建议（传入即整体替换，[] 表示去掉该小节）；每条 { point, file?, line? }。',
-            },
-            nextSteps: {
-              type: 'array',
-              items: { type: 'string' },
-              description: '下一步清单（传入即整体替换，[] 表示清空）。',
-            },
-            previousVerdicts: {
-              type: 'array',
-              items: { type: 'object', additionalProperties: true },
-              description: '上一轮结论条目的逐项判定（传入即整体替换）：[{ index, status: "fixed"|"still-open"|"undetermined", evidence }]，index 对应任务提示里的 #编号。fixed 需要读过当前 head 的代码/测试；无法确认写 undetermined，不要默认 still-open。',
+              description: '上一轮 finding 的逐项判定（传入即整体替换）：[{ previousFindingId, status, currentFindingId?, evidence }]。',
             },
             number: numberProperty,
           },
@@ -2756,43 +2924,49 @@ export function apply(ctx, config) {
           const record = requireToolReview(exec.agent, args.number);
           assertActiveRunnerWrite(record, exec.agent);
           assertToolRevision(record, args.revision);
-          const creating = latestSnapshotOf(record) === null;
-          if (creating && args.summary === undefined) {
-            throw toolError(TOOL_ERROR.invalidArgs, '首次写结论需要 summary。');
-          }
-          const before = record.conclusion ?? { verdict: 'suggest', summary: '', blockers: [], suggestions: [], nextSteps: [] };
-          const working = {
-            verdict: args.verdict ?? before.verdict,
+          const before = record.conclusion ?? { summary: '', nextSteps: [], entries: null };
+          const next = {
             summary: args.summary ?? before.summary,
-            blockers: args.blockers === undefined
-              ? (Array.isArray(before.blockers) ? before.blockers : [])
-              : normalizeConclusionItems('blocker', args.blockers, before.blockers),
-            suggestions: args.suggestions === undefined
-              ? (Array.isArray(before.suggestions) ? before.suggestions : [])
-              : normalizeConclusionItems('suggestion', args.suggestions, before.suggestions),
             nextSteps: args.nextSteps === undefined
-              ? (Array.isArray(before.nextSteps) ? before.nextSteps : [])
+              ? before.nextSteps
               : args.nextSteps.map((item) => {
                   if (typeof item !== 'string' || item.trim() === '') throw toolError(TOOL_ERROR.invalidArgs, 'nextSteps 每条必须是非空字符串');
                   return item.trim();
                 }),
+            entries: args.entries === undefined ? before.entries : args.entries,
           };
-          const normalized = normalizeConclusion(working, {
-            files: (record.files ?? []).map((file) => file.path),
+          let entries;
+          let resolutions;
+          try {
+            entries = next.entries === null ? null : validateEntries(next.entries, record.findings);
+            const baseline = currentRoundEntry(record).baseline?.findings ?? [];
+            resolutions = args.resolutions === undefined
+              ? (latestSnapshotOf(record)?.resolutions ?? [])
+              : validateResolutions(args.resolutions, baseline, record.findings);
+          } catch (error) {
+            throw toolError(TOOL_ERROR.invalidArgs, error.message);
+          }
+          const conclusion = { ...next, entries };
+          const round = currentRoundEntry(record);
+          const now = Date.now();
+          const snapshot = freezeSnapshot({
+            findings: record.findings,
+            report: record.report,
+            conclusion,
+            coverage: coverageOf(record.analyses, record.files),
+            resolutions,
+            source: isReviewRunnerAgent(record, exec.agent) ? 'model' : 'human',
+            previousVersion: round.snapshots[round.snapshots.length - 1] ?? null,
+            now,
           });
-          const runnerAgent = isReviewRunnerAgent(record, exec.agent);
-          const previousItems = Array.isArray(currentRoundEntry(record).baseline?.findings)
-            ? currentRoundEntry(record).baseline.findings
-            : [];
-          const previousVerdicts = args.previousVerdicts === undefined
-            ? (latestSnapshotOf(record)?.previousVerdicts ?? null)
-            : normalizePreviousVerdicts(args.previousVerdicts, previousItems.length);
-          pushConclusionVersion(record, runnerAgent ? 'model' : 'human', normalized, toolCoverage(record));
-          recordToolAudit(record, exec, 'review_update_conclusion', `结论: ${writeSummary(before, normalized)}`);
+          round.snapshots.push(snapshot);
+          record.conclusion = conclusion;
+          record.conclusionUpdatedAt = now;
+          recordToolAudit(record, exec, 'review_update_conclusion', `结论: ${snapshot.verdict} · ${conclusion.summary.slice(0, 160)}`);
           scheduleSave();
           return toolText([
-            `${creating ? '已写入' : '已更新'}当前轮结论（revision ${record.revision}）：${normalized.verdict} · ${normalized.summary.slice(0, 160)}`,
-            `阻塞项 ${normalized.blockers.length} 条 · 修改建议 ${normalized.suggestions.length} 条 · 下一步 ${normalized.nextSteps.length} 条`,
+            `已写入结论（revision ${record.revision}）：${snapshot.verdict} · ${conclusion.summary.slice(0, 160)}`,
+            `阻塞项 ${conclusionViewOf(conclusion, record.findings, record.report?.order ?? []).blockers.length} 条 · 修改建议 ${conclusionViewOf(conclusion, record.findings, record.report?.order ?? []).suggestions.length} 条`,
             '这就是下一份发布评论的正文；在审查面板点「发布」并按需勾选后即可发出。',
           ]);
         },
