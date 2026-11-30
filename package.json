@@ -62,7 +62,6 @@
     "diff.js",
     "llm.js",
     "review-model.js",
-    "review-migrate.js",
     "prompts.js",
     "prompts/**/*.md",
     "cordis.patch.yml",

@@ -4,7 +4,7 @@
 
 **Goal:** 把审查数据统一到一份 finding 清单：severity 只在 finding 上，verdict 全部派生，结论引用 finding 并支持改写/排序/隐藏，跨轮判定按 findingId，作者反馈与 `dismissed` 墓碑进入 Agent 复审，发布与历史只从冻结快照渲染。
 
-**Architecture:** 新增纯函数模块 `review-model.js`（finding 身份、校验、派生、快照、delta、stale）与 `review-migrate.js`（旧缓存迁移）。`index.js` 只保留状态、工具、HTTP 与持久化，所有形状/派生规则调用 model。客户端删除 severity 归一化与 verdict 推导，只渲染服务端下发的 resolved view。Prompt 契约改为“叙述 + finding + 结论引用 + resolution”，不再有 blockers/suggestions/risks/verdict 多份副本。
+**Architecture:** 新增纯函数模块 `review-model.js`（finding 身份、校验、派生、快照、delta、stale）；不再保留历史缓存迁移，旧形状记录加载时直接忽略。`index.js` 只保留状态、工具、HTTP 与持久化，所有形状/派生规则调用 model。客户端删除 severity 归一化与 verdict 推导，只渲染服务端下发的 resolved view。Prompt 契约改为“叙述 + finding + 结论引用 + resolution”，不再有 blockers/suggestions/risks/verdict 多份副本。
 
 **Tech Stack:** Node ESM、`node:test`、`node:assert/strict`、客户端 `h()` 渲染（无框架）、DSH Agent 工具。
 
@@ -26,7 +26,7 @@
 | `harness.modelCalls()` | 在 `setup` 的 `llm` fake 里加计数器；反馈路由不应触发它 |
 | `harness.applyChatOps(ops)` | `await harness.call('/pr-review-api/finding-ops', 'POST', { number: 1, ops })` |
 
-断言优先针对 `harness.review(1)` 的序列化视图或 `runTool` 的文本输出；需要 `dismissed` 时读 `view.dismissed`（Task 2.2 已把它加入 payload）。`setup` 的 `reviews` 里放新形状记录（`findings` 数组、`analyses` 数组、`rounds` 数组）；旧形状交给 `migrateRecord` 的测试单独覆盖。
+断言优先针对 `harness.review(1)` 的序列化视图或 `runTool` 的文本输出；需要 `dismissed` 时读 `view.dismissed`（Task 2.2 已把它加入 payload）。`setup` 的 `reviews` 里放新形状记录（`findings` 数组、`analyses` 数组、`rounds` 数组）；旧形状记录加载时会被忽略。
 
 > 代码块里的 `harness.record()` 必须写成 `(await harness.review(1))`；同一测试里先取 `const view = await harness.review(1)`，后续断言都用 `view`，不要同步调用。
 
@@ -762,347 +762,56 @@ git commit -m "feat(model): add conclusion entries, delta, stale and snapshots"
 
 ---
 
-### Task 1.3：旧缓存迁移
+### Task 1.3：旧缓存不迁移
 
 **Files:**
-- Create: `review-migrate.js`
-- Test: `tests/review-migrate.test.js`
+- Modify: `package.json`（移除 `review-migrate.js`，如果存在）
+- Modify: `tests/index.test.js`（旧形状缓存加载后不存在）
+- Delete: `review-migrate.js`、`tests/review-migrate.test.js`（如果分支上已有）
 
-- [ ] **Step 1: 写失败测试**
+项目初期不做历史缓存迁移。旧形状记录在加载时直接忽略（等同未审查），下次轮询按新 head 重新审查；不保留兼容分支、不做旧字段映射、不写迁移标记。
 
-`tests/review-migrate.test.js`：
-
-```js
-import test from 'node:test';
-import assert from 'node:assert/strict';
-
-import { migrateRecord } from '../review-migrate.js';
-import { verdictOf } from '../review-model.js';
-
-const legacy = {
-  number: 7,
-  status: 'done',
-  headSha: 'abc',
-  startedAt: 1,
-  finishedAt: 2,
-  pull: { number: 7, title: 't', body: 'b', headSha: 'abc' },
-  files: [{ path: 'src/a.js' }],
-  report: {
-    summary: 'digest',
-    order: [{ file: 'src/a.js', reason: 'entry' }],
-    risks: [{ severity: 'block', file: '', point: '缺迁移' }],
-  },
-  explanations: [
-    {
-      file: 'src/a.js',
-      status: 'done',
-      error: null,
-      explanation: {
-        summary: 'file summary',
-        logic: 'logic',
-        walkthrough: [{ title: 't', detail: 'd', hunk: 1, context: null }],
-        issues: [
-          { severity: 'block', point: '空指针', suggestion: '判空', line: 3 },
-          { severity: 'unknown', point: '命名', suggestion: '', line: 4 },
-        ],
-      },
-      chat: [],
-      updatedAt: 5,
-    },
-  ],
-  conclusion: {
-    verdict: 'block',
-    summary: 'final',
-    blockers: [{ id: 'b-old', file: 'src/a.js', point: '空指针', line: 3 }],
-    suggestions: [{ id: 's-old', file: 'src/a.js', point: '补测试', line: 9 }],
-    nextSteps: ['next'],
-  },
-  conclusionAt: 6,
-  roundHistory: [],
-  published: [{ id: 99, url: 'u', round: 1, version: 1, publishedAt: 7 }],
-  publishedItems: [{ id: 'b-old', file: 'src/a.js', point: '空指针', line: 3 }],
-  feedback: { fetchedAt: 8, lastCommentId: 5, comments: [{ id: 5, author: 'a', createdAt: 'c', body: 'x' }], states: {} },
-  revision: 3,
-  audit: [],
-};
-
-test('migrateRecord folds issues and risks into findings and drops verdict fields', () => {
-  const record = migrateRecord(legacy, 7);
-  assert.equal(record.findings.length, 4); // issue + unknown issue + risk + unmatched suggestion
-  assert.equal(verdictOf(record.findings), 'block');
-  assert.equal(record.report.summary, 'digest');
-  assert.deepEqual(record.report.order, [{ file: 'src/a.js', reason: 'entry' }]);
-  assert.equal(record.report.verdict, undefined);
-  assert.equal(record.conclusion.verdict, undefined);
-  assert.equal(record.analyses.get('src/a.js').summary, 'file summary');
-  assert.equal(record.analyses.get('src/a.js').explanation, undefined);
-  assert.equal(record.analyses.get('src/a.js').issues, undefined);
-  assert.equal(record.rounds.length, 1);
-  assert.equal(record.rounds[0].snapshots.length, 1);
-  assert.equal(record.rounds[0].snapshots[0].verdict, 'block');
-  assert.equal(record.rounds[0].published[0].id, 99);
-  assert.equal(record.rounds[0].published[0].snapshotVersion, 1);
-  assert.equal(record.rounds[0].feedback.comments[0].id, 5);
-  assert.equal(record.migration.defaultedSeverity, 1);
-  assert.equal(record.migration.from, 1);
-});
-
-test('migrateRecord maps conclusion items to entries and creates findings for unmatched items', () => {
-  const record = migrateRecord(legacy, 7);
-  const snapshot = record.rounds[0].snapshots[0];
-  assert.equal(snapshot.conclusion.entries.length, 2);
-  const ids = new Set(snapshot.findings.map((item) => item.id));
-  for (const entry of snapshot.conclusion.entries) assert.ok(ids.has(entry.findingId));
-  assert.equal(snapshot.conclusion.summary, 'final');
-  assert.deepEqual(snapshot.conclusion.nextSteps, ['next']);
-});
-
-test('migrateRecord returns a needs-re-review marker for structurally broken records', () => {
-  const broken = { number: 8, status: 'done', files: 'not-an-array' };
-  assert.throws(() => migrateRecord(broken, 8), /needs-re-review|无法构造/);
-});
-```
-
-- [ ] **Step 2: 运行测试确认失败**
-
-Run: `node --test tests/review-migrate.test.js`
-Expected: FAIL，报 `Cannot find module '../review-migrate.js'`。
-
-- [ ] **Step 3: 实现 `review-migrate.js`**
-
-```js
-/**
- * One-time migration from the pre-single-source cache shape to the finding model.
- * Old conclusions, issues, risks and per-file explanations are folded into one finding
- * list; verdicts are dropped; the latest round gets a synthesized snapshot.
- */
-import {
-  ModelError,
-  coverageOf,
-  findingId,
-  normalizeProblem,
-  verdictOf,
-} from './review-model.js';
-
-function clone(value) {
-  return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
-}
-
-function pushFinding(list, seen, candidate) {
-  const key = `${candidate.file}\u0000${normalizeProblem(candidate.problem)}`;
-  if (seen.has(key)) return;
-  seen.add(key);
-  list.push({ ...candidate, id: findingId(candidate.file, candidate.problem) });
-}
-
-function oldSeverity(value, counters) {
-  if (value === 'block' || value === 'suggest') return value;
-  counters.defaultedSeverity += 1;
-  return 'suggest';
-}
-
-function analysisOf(entry) {
-  const explanation = entry?.explanation ?? {};
-  return {
-    status: entry?.status ?? 'done',
-    error: entry?.error ?? null,
-    summary: typeof explanation.summary === 'string' ? explanation.summary : '',
-    logic: typeof explanation.logic === 'string' ? explanation.logic : '',
-    walkthrough: Array.isArray(explanation.walkthrough) ? explanation.walkthrough : [],
-    chat: Array.isArray(entry?.chat) ? entry.chat : [],
-    updatedAt: entry?.updatedAt ?? 0,
-  };
-}
-
-function findingFromIssue(file, issue, counters) {
-  const problem = typeof issue?.point === 'string' ? issue.point.trim() : '';
-  if (problem === '') return null;
-  return {
-    file,
-    line: Number.isInteger(issue?.line) && issue.line > 0 ? issue.line : 0,
-    severity: oldSeverity(issue?.severity, counters),
-    problem,
-    fix: typeof issue?.suggestion === 'string' ? issue.suggestion.trim() : '',
-  };
-}
-
-/**
- * @returns {object} new-shape record
- * @throws {ModelError} when the record cannot be reconstructed
- */
-export function migrateRecord(saved, key) {
-  if (saved === null || typeof saved !== 'object' || Array.isArray(saved)) {
-    throw new ModelError('needs-re-review: 无法构造审查记录');
-  }
-  const number = Number(saved.number ?? key);
-  if (!Number.isInteger(number) || number <= 0) throw new ModelError('needs-re-review: 记录缺少 PR 编号');
-  if (saved.files !== undefined && !Array.isArray(saved.files)) throw new ModelError('needs-re-review: files 必须是数组');
-  if (saved.explanations !== undefined && !Array.isArray(saved.explanations)) throw new ModelError('needs-re-review: explanations 必须是数组');
-  if (saved.report !== undefined && saved.report !== null && (typeof saved.report !== 'object' || Array.isArray(saved.report))) throw new ModelError('needs-re-review: report 必须是对象');
-  if (saved.conclusion !== undefined && saved.conclusion !== null && (typeof saved.conclusion !== 'object' || Array.isArray(saved.conclusion))) throw new ModelError('needs-re-review: conclusion 必须是对象');
-  if (saved.roundHistory !== undefined && !Array.isArray(saved.roundHistory)) throw new ModelError('needs-re-review: roundHistory 必须是数组');
-  if (saved.published !== undefined && !Array.isArray(saved.published)) throw new ModelError('needs-re-review: published 必须是数组');
-  if (saved.feedback !== undefined && saved.feedback !== null && (typeof saved.feedback !== 'object' || Array.isArray(saved.feedback))) throw new ModelError('needs-re-review: feedback 必须是对象');
-  if (Array.isArray(saved.files) && saved.files.some((file) => file === null || typeof file !== 'object' || Array.isArray(file) || typeof file.path !== 'string')) {
-    throw new ModelError('needs-re-review: files 每项需要 path');
-  }
-  if (Array.isArray(saved.published) && saved.published.some((entry) => entry === null || typeof entry !== 'object' || Array.isArray(entry) || !Number.isFinite(entry.id))) {
-    throw new ModelError('needs-re-review: published 每项需要 id');
-  }
-  if (saved.report?.risks !== undefined && !Array.isArray(saved.report.risks)) throw new ModelError('needs-re-review: report.risks 必须是数组');
-  if (saved.conclusion?.blockers !== undefined && !Array.isArray(saved.conclusion.blockers)) throw new ModelError('needs-re-review: conclusion.blockers 必须是数组');
-  if (saved.conclusion?.suggestions !== undefined && !Array.isArray(saved.conclusion.suggestions)) throw new ModelError('needs-re-review: conclusion.suggestions 必须是数组');
-  if (saved.feedback?.comments !== undefined && !Array.isArray(saved.feedback.comments)) throw new ModelError('needs-re-review: feedback.comments 必须是数组');
-  const files = Array.isArray(saved.files) ? saved.files : [];
-  const counters = { defaultedSeverity: 0 };
-  const findings = [];
-  const seen = new Set();
-  const analyses = new Map();
-  for (const entry of Array.isArray(saved.explanations) ? saved.explanations : []) {
-    if (typeof entry?.file !== 'string') continue;
-    analyses.set(entry.file, analysisOf(entry));
-    for (const issue of Array.isArray(entry.explanation?.issues) ? entry.explanation.issues : []) {
-      if (issue === null || typeof issue !== 'object') continue;
-      const candidate = findingFromIssue(entry.file, issue, counters);
-      if (candidate === null) continue;
-      pushFinding(findings, seen, candidate);
-    }
-  }
-  for (const risk of Array.isArray(saved.report?.risks) ? saved.report.risks : []) {
-    if (risk === null || typeof risk !== 'object' || typeof risk.point !== 'string' || risk.point.trim() === '') continue;
-    pushFinding(findings, seen, {
-      file: typeof risk.file === 'string' ? risk.file : '',
-      line: 0,
-      severity: oldSeverity(risk.severity, counters),
-      problem: risk.point.trim(),
-      fix: '',
-    });
-  }
-  const report = {
-    summary: typeof saved.report?.summary === 'string' ? saved.report.summary : '',
-    order: Array.isArray(saved.report?.order) ? saved.report.order : [],
-  };
-
-  const oldConclusion = saved.conclusion ?? null;
-  const entries = [];
-  const byProblem = new Map();
-  for (const finding of findings) {
-    const key2 = `${finding.file}\u0000${normalizeProblem(finding.problem)}`;
-    if (!byProblem.has(key2)) byProblem.set(key2, []);
-    byProblem.get(key2).push(finding);
-  }
-  const seenEntryIds = new Set();
-  const addEntry = (kind, item) => {
-    if (item === null || typeof item !== 'object' || typeof item.point !== 'string' || item.point.trim() === '') return;
-    const file = typeof item.file === 'string' ? item.file : '';
-    const bucket = byProblem.get(`${file}\u0000${normalizeProblem(item.point)}`) ?? [];
-    let finding = bucket[0];
-    if (finding === undefined) {
-      finding = {
-        id: findingId(file, item.point),
-        file,
-        line: Number.isInteger(item.line) && item.line > 0 ? item.line : 0,
-        severity: kind === 'blocker' ? 'block' : 'suggest',
-        problem: item.point.trim(),
-        fix: '',
-      };
-      findings.push(finding);
-      const createdKey = `${finding.file}\u0000${normalizeProblem(finding.problem)}`;
-      if (!byProblem.has(createdKey)) byProblem.set(createdKey, []);
-      byProblem.get(createdKey).push(finding);
-      seen.add(createdKey);
-    }
-    if (seenEntryIds.has(finding.id)) return;
-    seenEntryIds.add(finding.id);
-    const entry = { findingId: finding.id };
-    if (item.point.trim() !== finding.problem) entry.text = item.point.trim();
-    entries.push(entry);
-  };
-  for (const item of Array.isArray(oldConclusion?.blockers) ? oldConclusion.blockers : []) addEntry('blocker', item);
-  for (const item of Array.isArray(oldConclusion?.suggestions) ? oldConclusion.suggestions : []) addEntry('suggestion', item);
-
-  const conclusion = {
-    summary: typeof oldConclusion?.summary === 'string' ? oldConclusion.summary : '',
-    nextSteps: Array.isArray(oldConclusion?.nextSteps) ? oldConclusion.nextSteps : [],
-    entries: entries.length === 0 ? null : entries,
-  };
-  const coverage = coverageOf(analyses, files);
-  const snapshot = {
-    version: 1,
-    createdAt: saved.conclusionAt || saved.finishedAt || saved.startedAt || Date.now(),
-    source: 'model',
-    findings: clone(findings),
-    report: clone(report),
-    conclusion: clone(conclusion),
-    verdict: verdictOf(findings),
-    coverage,
-    resolutions: [],
-  };
-  const round = {
-    round: Number.isFinite(saved.round) && saved.round > 0 ? saved.round : 1,
-    headSha: saved.headSha ?? '',
-    startedAt: saved.startedAt ?? 0,
-    finishedAt: saved.finishedAt ?? 0,
-    baseline: { round: 0, headSha: '', findings: [], dismissed: [] },
-    snapshots: [snapshot],
-    published: (Array.isArray(saved.published) ? saved.published : []).map((entry) => ({
-      id: entry.id,
-      url: typeof entry.url === 'string' ? entry.url : '',
-      round: entry.round ?? 1,
-      snapshotVersion: Number.isFinite(entry.version) ? entry.version : 1,
-      includeIds: null,
-      publishedAt: entry.publishedAt ?? 0,
-      itemCount: Array.isArray(saved.publishedItems) ? saved.publishedItems.length : 0,
-    })),
-    feedback: saved.feedback
-      ? {
-          fetchedAt: saved.feedback.fetchedAt ?? 0,
-          lastCommentId: saved.feedback.lastCommentId ?? 0,
-          comments: Array.isArray(saved.feedback.comments) ? saved.feedback.comments : [],
-        }
-      : null,
-  };
-  return {
-    number,
-    round: round.round,
-    status: saved.status === 'reviewing' ? 'error' : (saved.status ?? 'done'),
-    startedAt: saved.startedAt ?? 0,
-    finishedAt: saved.finishedAt ?? 0,
-    headSha: saved.headSha ?? '',
-    error: saved.status === 'reviewing' ? '应用重启，上一轮审查中断。' : (saved.error ?? null),
-    pull: saved.pull ?? null,
-    files,
-    filesTruncated: saved.filesTruncated === true,
-    analyses,
-    findings,
-    report,
-    conclusion,
-    dismissed: [],
-    rounds: [round],
-    revision: Number.isInteger(saved.revision) && saved.revision >= 0 ? saved.revision : 0,
-    findingsUpdatedAt: saved.conclusionAt ?? 0,
-    analysesUpdatedAt: saved.conclusionAt ?? 0,
-    reportUpdatedAt: saved.reportUpdatedAt ?? 0,
-    conclusionUpdatedAt: saved.conclusionAt ?? 0,
-    migration: { from: 1, at: Date.now(), defaultedSeverity: counters.defaultedSeverity },
-    audit: Array.isArray(saved.audit) ? saved.audit : [],
-    run: saved.run ?? null,
-  };
-}
-```
-
-> 旧 `roundHistory` 的多轮历史折叠为最新一轮：旧轮没有 finding 快照，强行还原会伪造历史。`migration` 标记让面板提示“历史已迁移，发布以最新快照为准”。
-
-- [ ] **Step 4: 运行测试确认通过**
-
-Run: `node --test tests/review-migrate.test.js`
-Expected: PASS（3 个测试）。
-
-- [ ] **Step 5: 提交**
+- [ ] **Step 1: 删除迁移模块**
 
 ```bash
-git add review-migrate.js tests/review-migrate.test.js
-git commit -m "feat(model): migrate legacy cache into the finding model"
+git rm review-migrate.js tests/review-migrate.test.js
+```
+
+从 `package.json` 的 `files` 中删除 `"review-migrate.js"`。
+
+- [ ] **Step 2: 写失败测试**
+
+在 `tests/index.test.js` 中追加：
+
+```js
+test('an old-shape cache record is ignored instead of migrated', async () => {
+  const harness = await setup({
+    reviews: { 1: { number: 1, status: 'done', files: [], explanations: [], report: null, conclusion: null } },
+    skipLoadedCheck: true,
+  });
+  assert.equal(await harness.review(1), null);
+});
+```
+
+- [ ] **Step 3: 运行测试确认失败**
+
+Run: `node --test tests/index.test.js --test-name-pattern="old-shape cache"`
+Expected: FAIL（旧形状仍被加载，或 `review` 返回非 null）。
+
+- [ ] **Step 4: 让 `restoreReviewRecord` 只接受新形状**
+
+在 Task 2.1 的 `restoreReviewRecord` 里，`saved.findings` 不是数组时直接 `return null`；不要调用任何迁移函数。`loadCache` 跳过 null。
+
+- [ ] **Step 5: 运行测试确认通过**
+
+Run: `node --test tests/index.test.js --test-name-pattern="old-shape cache"`
+Expected: PASS。
+
+- [ ] **Step 6: 提交**
+
+```bash
+git add -A
+git commit -m "chore: drop legacy cache migration; ignore old cache records"
 ```
 
 ---
@@ -1153,7 +862,6 @@ function newShapeRecord() {
     analysesUpdatedAt: 0,
     reportUpdatedAt: 0,
     conclusionUpdatedAt: 0,
-    migration: null,
     pullChat: [],
     audit: [],
   };
@@ -1289,7 +997,6 @@ function newReviewRecord(number, now) {
     analysesUpdatedAt: 0,
     reportUpdatedAt: 0,
     conclusionUpdatedAt: 0,
-    migration: null,
     pullChat: [],
     comment: null,
     publishing: false,
@@ -1364,14 +1071,14 @@ function persistedRecord(record) {
   };
 }
 
-/** Rebuild one persisted record; legacy caches go through the one-time migration. */
+/** Rebuild one persisted record; old-shape caches are ignored. */
 function restoreReviewRecord(saved, key) {
   if (saved === null || typeof saved !== 'object') return null;
-  if (!Array.isArray(saved.findings)) return migrateRecord(saved, key);
+  if (!Array.isArray(saved.findings) || !Array.isArray(saved.analyses) || !Array.isArray(saved.rounds)) return null;
   const number = Number(saved.number ?? key);
-  if (!Number.isFinite(number)) return null;
+  if (!Number.isInteger(number) || number <= 0) return null;
   const analyses = new Map();
-  for (const entry of Array.isArray(saved.analyses) ? saved.analyses : []) {
+  for (const entry of saved.analyses) {
     if (typeof entry?.file !== 'string') continue;
     const { file, ...rest } = entry;
     analyses.set(file, rest);
@@ -1400,7 +1107,6 @@ function restoreReviewRecord(saved, key) {
     analysesUpdatedAt: saved.analysesUpdatedAt ?? 0,
     reportUpdatedAt: saved.reportUpdatedAt ?? 0,
     conclusionUpdatedAt: saved.conclusionUpdatedAt ?? 0,
-    migration: saved.migration ?? null,
     pullChat: Array.isArray(saved.pullChat) ? saved.pullChat : [],
     comment: saved.comment ?? null,
     publishing: false,
@@ -1412,7 +1118,7 @@ function restoreReviewRecord(saved, key) {
 }
 ```
 
-把 `saveNow` 里写入缓存的记录改为 `persistedRecord(record)`；缓存 payload 增加 `version: 2`。`loadCache` 读到 `version !== 2` 时仍逐条走 `restoreReviewRecord`（它会自动迁移旧记录）。
+把 `saveNow` 里写入缓存的记录改为 `persistedRecord(record)`；缓存 payload 增加 `version: 2`。`loadCache` 逐条走 `restoreReviewRecord`；旧形状记录返回 null 并被跳过，不做迁移。
 
 - [ ] **Step 7: 运行测试**
 
@@ -1479,7 +1185,6 @@ test('serializeReview sends derived verdict, fileVerdicts, coverage and conclusi
     audit: [],
     pullChat: [],
     publishing: false,
-    migration: null,
   };
   const harness = await setup({ reviews: { 1: record } });
   const view = await harness.review(1);
@@ -1550,7 +1255,6 @@ function serializeReview(record) {
     rounds: record.rounds,
     published: allPublished(record),
     feedback: currentFeedback(record),
-    migration: record.migration ?? null,
     pullChat: record.pullChat ?? [],
     publishing: record.publishing === true,
     revision: record.revision ?? 0,
@@ -1922,7 +1626,6 @@ import {
   validateResolutions,
   verdictOf,
 } from './review-model.js';
-import { migrateRecord } from './review-migrate.js';
 
 /** Keep one walkthrough step inside the shape the panel expects. */
 function normalizeWalkthrough(raw) {
@@ -3719,7 +3422,7 @@ git commit -m "docs: describe the finding single-source review model"
 git push -u origin feat/findings-single-source
 ```
 
-PR 描述按仓库惯例写：背景（总览/结论对不上）、方案（finding 单一事实源 + 派生 verdict + 引用结论）、迁移说明、验收清单。
+PR 描述按仓库惯例写：背景（总览/结论对不上）、方案（finding 单一事实源 + 派生 verdict + 引用结论）、缓存升级说明、验收清单。
 
 ---
 
@@ -3729,5 +3432,5 @@ PR 描述按仓库惯例写：背景（总览/结论对不上）、方案（find
 2. **旧测试不是回归保护**：它们断言的是被删除的重复结构。删除旧测试时，确保新测试覆盖同一用户可见行为（总览/结论/发布）。
 3. **不要恢复 `severity` 的静默降级**：任何非 `block`/`suggest` 的值都必须报错。
 4. **不要在客户端重新推导 verdict**：所有 verdict/fileVerdicts/coverage/delta/conclusionView 必须来自服务端。
-5. **迁移失败要显式**：`needs-re-review` 不能被当成 `done`。
+5. **旧缓存直接忽略**：不要写迁移兼容代码；`restoreReviewRecord` 只接受新形状。
 6. **快照不可变**：发布、历史、反馈状态只读快照；live 编辑后必须重新冻结才能发布。

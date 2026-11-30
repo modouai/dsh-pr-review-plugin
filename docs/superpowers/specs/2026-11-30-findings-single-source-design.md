@@ -231,7 +231,6 @@ interface ReviewRecord {
   analysesUpdatedAt: number;
   reportUpdatedAt: number;
   conclusionUpdatedAt: number;
-  migration: { from: number; at: number; defaultedSeverity: number } | null;
 }
 ```
 
@@ -389,24 +388,9 @@ interface ReviewRecord {
 - 聊天 contract 改为按 findingId 的 ops：`addFinding / updateFinding / removeFinding(dismiss?) / updateConclusion / updateEntries / updateReport`。
 - 任务提示明确：只写核实过的 finding；不写未验证怀疑；不写本次改动之前的问题；linter/类型检查能直接抓到的不写。
 
-## 9. 迁移
+## 9. 缓存升级
 
-缓存版本升级，旧记录按以下映射转换：
-
-| 旧字段 | 新字段 | 规则 |
-|---|---|---|
-| `explanations[].issues` | `findings` | `problem = point`，`fix = suggestion`，severity 保留；缺失/未知 → `suggest` 并标记 `migrated` |
-| `report.risks` | `findings` | `file`/`point`/`severity` 直接映射 |
-| `conclusion.blockers` | `entries` + `findings` | 匹配已有 finding → entry 引用，`text` 取旧 point；匹配不到 → 新 finding（severity `block`）再引用 |
-| `conclusion.suggestions` | 同上 | severity `suggest` |
-| `report.verdict` / `conclusion.verdict` / `explanations.verdict` | 丢弃 | 由 findings 派生 |
-| `previousVerdicts`（index） | 丢弃 | 旧轮已折叠，`resolutions` 为空；`migration` 标记提示历史已折叠，下一轮由 Agent 重新判定 |
-| `humanItemIds` | 丢弃 | 原本只写不读 |
-| `focus` / `changes` | 丢弃 | 无读取方 |
-| `publishedItems` | 发布快照推导 | 不再单独存储 |
-| `feedback.states` | 丢弃旧 states，保留 comments 原文 | 新状态由下一次复审的 `resolutions` 派生 |
-
-迁移成功的记录写 `migration = { from, at, defaultedSeverity }`；结构损坏、无法构造新记录的标记 `needs-re-review`，不静默当成已审查。多轮 `roundHistory` 折叠为最新一轮，旧轮次不合成快照。
+项目初期不做历史数据迁移。缓存格式升级后，加载时只接受新形状（`findings` 是数组、`analyses` 是数组、`rounds` 是数组）；旧形状记录直接忽略（等同未审查），下次轮询按新 head 重新审查。不保留兼容分支、不做旧字段映射、不写迁移标记。
 
 ## 10. 测试与验收
 
@@ -436,9 +420,9 @@ Prompt：
 - baseline 带 finding id 与作者回复。
 - severity 必填；复审必须写 resolutions。
 
-迁移：
+缓存升级：
 
-- 旧记录 → 新记录；未匹配的结论条目转 finding；verdict 丢弃。
+- 旧形状记录加载时被忽略；新形状正常加载。
 
 验收用例：
 
@@ -448,11 +432,11 @@ Prompt：
 4. 删除并 dismiss 一条误报 → 下一轮 baseline 带墓碑，Agent 不再报。
 5. 作者回复后复审 → resolutions 逐项带证据，delta 正确显示 fixed / still-open / undetermined。
 6. 结论后改 finding → stale，发布被挡；重新冻结后可发布。
-7. 旧缓存迁移后总览/结论一致，不再出现“结论阻塞、总览全建议”。
+7. 升级缓存格式后，旧记录不再出现；新审查的总览/结论一致，不再出现“结论阻塞、总览全建议”。
 
 ## 11. 模块边界
 
-- 新增 `review-model.js`：记录形状、finding id/匹配、`verdictOf`、coverage、delta、stale、快照、迁移。
+- 新增 `review-model.js`：记录形状、finding id/匹配、`verdictOf`、coverage、delta、stale、快照。
 - `index.js`：状态、工具、HTTP；只调用 model 函数。
 - `client.*`：渲染服务端视图；删除推导逻辑。
 - `prompts/`：任务、框架、聊天 contract 重写。
@@ -465,4 +449,4 @@ Prompt：
 - **快照体积**：每轮保存 findings 副本；对大 PR 需要限制每轮保留的快照数量（建议 20），并去重。
 - **反馈状态延迟**：作者评论原文立即可见，逐项状态要等 Agent 复审；这是用准确性换即时性。
 - **pass 语义变化**：一条 nit 也会让 verdict 变成 suggest；这是派生规则的直接结果，不引入 `optional` 标记。
-- **迁移复杂度**：旧结论条目可能匹配不到 finding；匹配不到的转成新 finding，记录标记 `migrated`；结构损坏的标记 `needs-re-review`。
+- **旧缓存丢弃**：不做历史迁移，升级后旧记录直接忽略并重新审查；以初期项目的简单性换掉兼容代码。
