@@ -91,10 +91,13 @@ function similarity(left, right) {
  * Order: explicit id -> exact normalized problem -> best similarity >= 0.62 -> new id.
  */
 export function matchFindings(existing, incoming, changedFiles, file) {
+  const scope = typeof file === 'string' ? file : null;
+  const pool = (Array.isArray(existing) ? existing : [])
+    .filter((item) => scope === null || item.file === scope);
   const used = new Set();
   const byId = new Map();
   const byProblem = new Map();
-  for (const item of Array.isArray(existing) ? existing : []) {
+  for (const item of pool) {
     byId.set(item.id, item);
     const key = normalizeProblem(item.problem);
     if (!byProblem.has(key)) byProblem.set(key, []);
@@ -117,7 +120,7 @@ export function matchFindings(existing, incoming, changedFiles, file) {
     if (match === null) {
       let best = null;
       let bestScore = 0;
-      for (const item of Array.isArray(existing) ? existing : []) {
+      for (const item of pool) {
         if (used.has(item.id)) continue;
         const score = similarity(item.problem, candidate.problem);
         if (score >= 0.62 && score > bestScore) {

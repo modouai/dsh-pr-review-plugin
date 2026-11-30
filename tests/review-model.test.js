@@ -43,17 +43,20 @@ test('matchFindings reuses ids by explicit id, exact problem and similarity', ()
   const existing = [
     { id: 'f-11111111', file: 'src/a.js', line: 1, severity: 'block', problem: '空指针会崩', fix: '判空' },
     { id: 'f-22222222', file: 'src/a.js', line: 2, severity: 'suggest', problem: '补测试', fix: '' },
+    { id: 'f-33333333', file: 'src/a.js', line: 5, severity: 'suggest', problem: '补集成测试', fix: '' },
   ];
   const matched = matchFindings(existing, [
     { id: 'f-11111111', file: 'src/a.js', line: 1, severity: 'block', problem: '空指针会崩', fix: '判空' },
     { id: null, file: 'src/a.js', line: 2, severity: 'suggest', problem: '补测试', fix: '' },
     { id: null, file: 'src/a.js', line: 9, severity: 'block', problem: '空指针会崩溃', fix: '判空' },
+    { id: null, file: 'src/a.js', line: 6, severity: 'suggest', problem: '补集成测试用例', fix: '' },
     { id: null, file: 'src/a.js', line: 4, severity: 'suggest', problem: '新问题', fix: '' },
   ], changed, 'src/a.js');
   assert.deepEqual(matched.map((item) => item.id), [
     'f-11111111',
     'f-22222222',
     findingId('src/a.js', '空指针会崩溃'),
+    'f-33333333',
     findingId('src/a.js', '新问题'),
   ]);
 });
