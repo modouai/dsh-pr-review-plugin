@@ -369,7 +369,7 @@ window.__ModuleLoader__.load({
           if (mode !== 'conclusion') return;
           // The server sends conclusionView: null until a snapshot is frozen; prefetching before
           // that would hit /comment/preview and surface a "generate a conclusion first" error.
-          if (!conclusionViewMissing(review)) return;
+          if (review === null || review === undefined || conclusionViewMissing(review)) return;
           if (preview !== null || previewBusy === true || publishError !== '') return;
           void requestPreview({ quiet: true });
         }, [mode, review, preview, previewBusy, publishError, requestPreview, conclusionViewMissing]);

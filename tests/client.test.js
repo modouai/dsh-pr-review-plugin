@@ -2166,6 +2166,16 @@ test('hidden preview items are never selected by default or published', () => {
     items,
   });
   assert.deepEqual(Array.from(includeIds), ['f-visible']);
+
+  // An all-hidden conclusion is a summary-only publish: omit includeIds, not [].
+  const allHidden = parts.previewItemsOf([
+    { id: 'f-hidden', kind: 'blocker', file: 'src/b.js', point: '隐藏', line: 0, hidden: true },
+  ]);
+  assert.equal(parts.selectionIncludeIds({
+    selectionSupported: true,
+    selectedIds: parts.defaultSelectedIdsOf(allHidden),
+    items: allHidden,
+  }), null);
 });
 
 test('conclusion pending follows the server conclusionView, not the live draft', () => {

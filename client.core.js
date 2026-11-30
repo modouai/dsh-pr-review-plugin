@@ -544,11 +544,10 @@ window.__ModuleLoader__.load({
       if (preview === null || preview === undefined) return null;
       if (preview.selectionSupported !== true) return null;
       if (!Array.isArray(preview.selectedIds)) return null;
-      const hidden = new Set(
-        (Array.isArray(preview.items) ? preview.items : [])
-          .filter((item) => item.hidden === true)
-          .map((item) => item.id),
-      );
+      const items = Array.isArray(preview.items) ? preview.items : null;
+      // No visible entries means a summary-only publish: omit includeIds instead of [].
+      if (items !== null && items.every((item) => item.hidden === true)) return null;
+      const hidden = new Set((items ?? []).filter((item) => item.hidden === true).map((item) => item.id));
       return preview.selectedIds.filter((id) => !hidden.has(id));
     }
 
