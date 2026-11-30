@@ -452,15 +452,6 @@ function currentRoundEntry(record) {
   return record.rounds[record.rounds.length - 1];
 }
 
-/** Copy the newest snapshot's live conclusion back onto the record's working fields. */
-function syncTopLevelFromSnapshot(record) {
-  const snapshot = latestSnapshotOf(record);
-  record.conclusion = snapshot === null ? { summary: '', nextSteps: [], entries: null } : cloneJson(snapshot.conclusion);
-  record.conclusionUpdatedAt = snapshot === null ? 0 : snapshot.createdAt;
-  record.round = currentRoundEntry(record).round;
-  return currentRoundEntry(record);
-}
-
 /** Freeze the live state as a new snapshot of the current round (model generation or human edit). */
 function pushConclusionVersion(record, source, conclusion, coverage) {
   if (conclusion === null || conclusion === undefined) return null;
@@ -729,10 +720,13 @@ export function apply(ctx, config) {
     }, 800);
   }
 
-  /** Persist the Map-shaped analysis table as an array; everything else is JSON-ready. */
+  /** Persist the Map-shaped analysis table as an array; drop the process-local diff caches. */
   function persistedRecord(record) {
+    const rest = { ...record };
+    delete rest.diffFiles;
+    delete rest.fileContents;
     return {
-      ...record,
+      ...rest,
       analyses: [...record.analyses.entries()].map(([file, entry]) => ({ file, ...entry })),
     };
   }
