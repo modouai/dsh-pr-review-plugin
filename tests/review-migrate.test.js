@@ -82,6 +82,31 @@ test('migrateRecord maps conclusion items to entries and creates findings for un
   assert.deepEqual(snapshot.conclusion.nextSteps, ['next']);
 });
 
+test('migrateRecord reuses one finding for duplicate unmatched conclusion items', () => {
+  const duplicate = {
+    number: 9,
+    status: 'done',
+    files: [{ path: 'src/b.js' }],
+    report: {},
+    explanations: [],
+    conclusion: {
+      summary: '',
+      blockers: [
+        { file: 'src/b.js', point: '重复问题', line: 2 },
+        { file: 'src/b.js', point: '重复问题', line: 2 },
+      ],
+      suggestions: [],
+      nextSteps: [],
+    },
+    roundHistory: [],
+  };
+  const record = migrateRecord(duplicate, 9);
+  const matches = record.findings.filter((item) => item.file === 'src/b.js' && item.problem === '重复问题');
+  assert.equal(matches.length, 1);
+  assert.equal(record.conclusion.entries.length, 2);
+  for (const entry of record.conclusion.entries) assert.equal(entry.findingId, matches[0].id);
+});
+
 test('migrateRecord returns a needs-re-review marker for structurally broken records', () => {
   const broken = { number: 8, status: 'done', files: 'not-an-array' };
   assert.throws(() => migrateRecord(broken, 8), /needs-re-review|无法构造/);

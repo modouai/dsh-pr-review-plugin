@@ -59,7 +59,7 @@ export function migrateRecord(saved, key) {
     throw new ModelError('needs-re-review: 无法构造审查记录');
   }
   const number = Number(saved.number ?? key);
-  if (!Number.isFinite(number)) throw new ModelError('needs-re-review: 记录缺少 PR 编号');
+  if (!Number.isInteger(number) || number <= 0) throw new ModelError('needs-re-review: 记录缺少 PR 编号');
   if (saved.files !== undefined && !Array.isArray(saved.files)) {
     throw new ModelError('needs-re-review: 无法构造审查记录');
   }
@@ -104,7 +104,8 @@ export function migrateRecord(saved, key) {
   const addEntry = (kind, item) => {
     if (item === null || typeof item !== 'object' || typeof item.point !== 'string' || item.point.trim() === '') return;
     const file = typeof item.file === 'string' ? item.file : '';
-    const bucket = byProblem.get(`${file}\u0000${normalizeProblem(item.point)}`) ?? [];
+    const key2 = `${file}\u0000${normalizeProblem(item.point)}`;
+    const bucket = byProblem.get(key2) ?? [];
     let finding = bucket[0];
     if (finding === undefined) {
       finding = {
@@ -116,6 +117,8 @@ export function migrateRecord(saved, key) {
         fix: '',
       };
       findings.push(finding);
+      byProblem.set(key2, [finding]);
+      seen.add(key2);
     }
     const entry = { findingId: finding.id };
     if (item.point.trim() !== finding.problem) entry.text = item.point.trim();
