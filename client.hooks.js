@@ -11,7 +11,7 @@ window.__ModuleLoader__.load({
       const {
         api, postJson, roundsOf, versionsOf, applyRoundSelection, buildPreviewBody,
         buildPublishBody, previewItemsOf, previewSelectionSupported, selectionIncludeIds,
-        previewConflictOf, isAnalyzing, fileSeverityOf, fileContentCache, fileContentKey,
+        previewConflictOf, isAnalyzing, fileContentCache, fileContentKey,
       } = core;
 
       /**
@@ -650,9 +650,9 @@ window.__ModuleLoader__.load({
 
       /** Pure derivations for the workspace: the ordered file list, findings, and the open file. */
       function useWorkspaceDerived(review, filePath) {
-        const explanationFor = React.useMemo(() => (target) => {
+        const analysisFor = React.useMemo(() => (target) => {
           if (review === null || target === '') return null;
-          return (review.explanations ?? []).find((entry) => entry.file === target) ?? null;
+          return (review.analyses ?? []).find((entry) => entry.file === target) ?? null;
         }, [review]);
 
         const orderedFiles = React.useMemo(() => {
@@ -661,10 +661,7 @@ window.__ModuleLoader__.load({
           const orderList = review.report?.order ?? [];
           const orderIndex = new Map(orderList.map((item, index) => [item.file, index]));
           const reasonMap = new Map(orderList.map((item) => [item.file, item.reason]));
-          const severityMap = new Map();
-          for (const entry of review.explanations ?? []) {
-            severityMap.set(entry.file, fileSeverityOf(entry));
-          }
+          const verdicts = review.fileVerdicts ?? {};
           const paths = [];
           const seen = new Set();
           for (const item of orderList) {
@@ -688,45 +685,37 @@ window.__ModuleLoader__.load({
               deletions: file.deletions ?? 0,
               order: (orderIndex.get(path) ?? orderIndex.size) + 1,
               reason: reasonMap.get(path) ?? '',
-              severity: severityMap.get(path) ?? '',
+              severity: verdicts[path] ?? '',
             };
           });
         }, [review]);
 
-        const explainedCount = React.useMemo(
-          () => (review?.explanations ?? []).filter((entry) => entry.status === 'done').length,
-          [review],
-        );
-
         const fileFindings = React.useMemo(() => {
           const groups = [];
           const orderIndex = new Map((review?.report?.order ?? []).map((item, index) => [item.file, index]));
-          for (const entry of review?.explanations ?? []) {
-            if (entry.status !== 'done' || entry.explanation === null || entry.explanation === undefined) continue;
-            const findings = entry.explanation.issues ?? [];
-            if (findings.length === 0) continue;
-            groups.push({ file: entry.file, findings });
+          const byFile = new Map();
+          for (const finding of review?.findings ?? []) {
+            if (!byFile.has(finding.file)) byFile.set(finding.file, []);
+            byFile.get(finding.file).push(finding);
           }
-          groups.sort(
-            (a, b) =>
-              (orderIndex.get(a.file) ?? Number.MAX_SAFE_INTEGER) - (orderIndex.get(b.file) ?? Number.MAX_SAFE_INTEGER),
-          );
+          for (const [file, findings] of byFile) {
+            if (findings.length === 0) continue;
+            groups.push({ file, findings });
+          }
+          groups.sort((a, b) => (orderIndex.get(a.file) ?? Number.MAX_SAFE_INTEGER) - (orderIndex.get(b.file) ?? Number.MAX_SAFE_INTEGER));
           return groups;
         }, [review]);
 
-        const currentExplanation = explanationFor(filePath);
-        const currentLogic =
-          currentExplanation !== null && currentExplanation.status === 'done' && currentExplanation.explanation !== null
-            ? (currentExplanation.explanation.logic ?? '')
-            : '';
-        const currentWalkthrough =
-          currentExplanation !== null && currentExplanation.status === 'done' && currentExplanation.explanation !== null
-            ? (currentExplanation.explanation.walkthrough ?? [])
-            : [];
-
+        const currentAnalysis = analysisFor(filePath);
+        const currentLogic = currentAnalysis?.logic ?? '';
+        const currentWalkthrough = currentAnalysis?.walkthrough ?? [];
         return {
-          orderedFiles, explainedCount, fileFindings,
-          currentExplanation, currentLogic, currentWalkthrough,
+          orderedFiles,
+          explainedCount: (review?.analyses ?? []).filter((entry) => entry.status === 'done').length,
+          fileFindings,
+          currentAnalysis,
+          currentLogic,
+          currentWalkthrough,
         };
       }
 

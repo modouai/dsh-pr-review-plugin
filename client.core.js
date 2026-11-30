@@ -84,27 +84,9 @@ window.__ModuleLoader__.load({
       return sha === '' ? '—' : sha.slice(0, 7);
     }
 
-    /**
-     * Rounds for a review, ascending. Records written before the history existed
-     * (no `roundHistory`) are treated as a single round so the UI still works.
-     */
+    /** Rounds for a review, ascending, as the server serialized them. */
     function roundsOf(review) {
-      const history = Array.isArray(review?.roundHistory) ? review.roundHistory : [];
-      const list = history.filter(
-        (entry) => entry !== null && entry !== undefined && typeof entry.round === 'number',
-      );
-      if (list.length > 0) return list.slice().sort((a, b) => a.round - b.round);
-      const round = typeof review?.round === 'number' ? review.round : 1;
-      return [{
-        round,
-        headSha: text(review?.headSha),
-        startedAt: review?.startedAt ?? 0,
-        finishedAt: review?.finishedAt ?? 0,
-        conclusions: [],
-        delta: review?.delta ?? null,
-        feedback: review?.feedback ?? null,
-        publishedIds: [],
-      }];
+      return Array.isArray(review?.rounds) ? review.rounds : [];
     }
 
     /**
@@ -180,54 +162,34 @@ window.__ModuleLoader__.load({
       return headSha === '' || headSha !== review.headSha;
     }
 
-    /** All versions of one round's conclusion, ascending; falls back to the top-level conclusion. */
-    function versionsOf(review, roundEntry, isCurrent) {
-      const raw = Array.isArray(roundEntry?.conclusions) ? roundEntry.conclusions : [];
-      const list = raw.filter(
-        (entry) => entry !== null && entry !== undefined && typeof entry.version === 'number',
-      );
-      if (list.length > 0) return list.slice().sort((a, b) => a.version - b.version);
-      if (isCurrent === true && review?.conclusion !== null && review?.conclusion !== undefined) {
-        return [{
-          version: 1,
-          createdAt: typeof review.conclusionAt === 'number' ? review.conclusionAt : 0,
-          source: 'model',
-          conclusion: review.conclusion,
-          coverage: review.coverage ?? null,
-        }];
-      }
-      return [];
+    /** All snapshots of one round, ascending; the newest is the round's current conclusion. */
+    function versionsOf(review, roundEntry) {
+      const entry = roundEntry ?? roundsOf(review).find(
+        (item) => item.round === (review?.round ?? 1),
+      ) ?? null;
+      const list = Array.isArray(entry?.snapshots) ? entry.snapshots : [];
+      return list
+        .filter((item) => item !== null && item !== undefined && typeof item.version === 'number')
+        .slice()
+        .sort((a, b) => a.version - b.version);
     }
 
-    /** Published comments that belong to one round (older records may lack `entry.round`). */
-    function publishedOfRound(review, roundNumber) {
-      const list = Array.isArray(review?.published) ? review.published : [];
-      return list.filter(
-        (entry) => entry !== null && entry !== undefined
-          && (typeof entry.round !== 'number' || entry.round === roundNumber),
-      );
+    /** Published comments that belong to one round. */
+    function publishedOfRound(review, round) {
+      const entry = roundsOf(review).find((item) => item.round === round);
+      return Array.isArray(entry?.published) ? entry.published : [];
     }
 
     /**
-     * Changes that landed after the latest conclusion: per-file updates (and the report),
-     * used for the actionable stale notice and the regenerate button label.
+     * Staleness as the server reports it: the latest snapshot no longer covers the live
+     * findings. The payload carries only the flag, so the notice reports the state without
+     * re-deriving which files changed.
      */
     function staleInfoOf(review, versions) {
-      if (review === null || review === undefined) return null;
+      if (review === null || review === undefined || review.stale !== true) return null;
       const latest = Array.isArray(versions) && versions.length > 0 ? versions[versions.length - 1] : null;
-      const rawCreated = latest === null ? review.conclusionAt : (latest.createdAt ?? review.conclusionAt);
-      const createdAt = typeof rawCreated === 'number' ? rawCreated : 0;
-      if (createdAt <= 0) return null;
-      const reportNewer = (review.reportUpdatedAt ?? 0) > createdAt;
-      const files = [];
-      for (const entry of review.explanations ?? []) {
-        if ((entry.updatedAt ?? 0) > createdAt && typeof entry.file === 'string' && entry.file !== '') {
-          files.push(entry.file);
-        }
-      }
-      files.sort((a, b) => a.localeCompare(b));
-      if (!reportNewer && files.length === 0) return null;
-      return { createdAt, files, reportNewer, count: files.length + (reportNewer ? 1 : 0) };
+      const createdAt = typeof latest?.createdAt === 'number' ? latest.createdAt : 0;
+      return { createdAt, files: [], reportNewer: false, count: 0 };
     }
 
     /**
@@ -624,22 +586,6 @@ window.__ModuleLoader__.load({
     /** Severity → localized label. */
     function severityLabel(severity, t) {
       return t(VERDICT_KEY[severity] ?? 'verdictUnknown');
-    }
-
-    /**
-     * Dot tone for one file row: 'block' | 'suggest' | 'pass' | '' (no dot). A finished analysis
-     * is authoritative — its verdict drives the dot exactly as the pill shows it, and an unknown
-     * verdict means no dot (the pill's idle tone). Only an unfinished analysis falls back to the
-     * findings it already has; that fallback describes work in progress, not a final verdict.
-     */
-    function fileSeverityOf(entry) {
-      if (entry?.status === 'done') {
-        const tone = verdictTone(entry?.explanation?.verdict);
-        return tone === 'idle' ? '' : tone;
-      }
-      const issues = Array.isArray(entry?.explanation?.issues) ? entry.explanation.issues : [];
-      if (issues.some((issue) => issue?.severity === 'block')) return 'block';
-      return issues.length > 0 ? 'suggest' : '';
     }
 
     const STATUS_KEY = {
@@ -1208,7 +1154,7 @@ window.__ModuleLoader__.load({
         sidebarReviewAddress, parseSidebarReviewAddress, actionsBridge, fileContentCache,
         fileContentKey, STAGE_KEY, scrollToNewLine, fileLineLabel, previewItemsOf,
         previewSelectionSupported, selectionIncludeIds, buildPreviewBody, buildPublishBody, text,
-        severityLabel, fileSeverityOf, STATUS_KEY, cleanStepTitle,
+        severityLabel, STATUS_KEY, cleanStepTitle,
         parseUnifiedDiff, mapWalkthroughToHunks, hunkRange, CSS,
         findingKey, FEEDBACK_LABEL_KEYS, VerdictPill, Btn, RefreshIcon, FileRow, isAnalyzing,
         derivePhase, shouldAutoSwitchPhase, overviewFooterVisible, phaseStateText, overviewStateText,

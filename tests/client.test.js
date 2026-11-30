@@ -65,7 +65,6 @@ const EXPOSED = [
   'FilesPane',
   'FileDetailPanel',
   'isAnalyzing',
-  'fileSeverityOf',
   'fileContentKey',
   'ConclusionBlock',
   'DiffView',
@@ -88,8 +87,6 @@ const EXPOSED = [
   'filesBadgeTone',
   'PhaseBar',
   'FindingList',
-  'findingsOf',
-  'cleanCountOf',
   'ConclusionPage',
   'ConclusionAppendix',
   'PublishPreviewSection',
@@ -420,6 +417,8 @@ function makeVersion(version, summary, options = {}) {
     version,
     createdAt: options.createdAt ?? 1000 * version,
     source: options.source ?? 'model',
+    findings: options.findings ?? [],
+    report: options.report ?? { summary: '', order: [] },
     conclusion: {
       verdict: options.verdict ?? 'suggest',
       summary,
@@ -427,20 +426,26 @@ function makeVersion(version, summary, options = {}) {
       suggestions: [],
       nextSteps: [],
     },
+    verdict: options.verdict ?? 'suggest',
     coverage: options.coverage ?? null,
+    resolutions: options.resolutions ?? [],
   };
 }
 
 function makeRound(round, options = {}) {
+  const snapshots = options.snapshots ?? options.conclusions ?? [];
   return {
     round,
     headSha: options.headSha ?? `sha-${round}-0123456789`,
     startedAt: options.startedAt ?? 1000 * round,
     finishedAt: options.finishedAt ?? 1000 * round + 500,
-    conclusions: options.conclusions ?? [],
-    delta: options.delta ?? null,
+    baseline: options.baseline ?? { round: 0, headSha: '', findings: [], dismissed: [] },
+    snapshots,
+    published: options.published ?? [],
     feedback: options.feedback ?? null,
-    publishedIds: options.publishedIds ?? [],
+    // Fixture-only alias: most cases build a round from `conclusions`.
+    conclusions: snapshots,
+    delta: options.delta ?? null,
   };
 }
 
@@ -453,16 +458,61 @@ function makeReport() {
   };
 }
 
+/** Fixture-only verdict of a finding list (the server derives this field). */
+function verdictOfFindings(findings) {
+  const list = Array.isArray(findings) ? findings : [];
+  if (list.some((item) => item?.severity === 'block')) return 'block';
+  if (list.some((item) => item?.severity === 'suggest')) return 'suggest';
+  return 'pass';
+}
+
 function makeReview(options = {}) {
   const round = options.round ?? 3;
+  const files = options.files ?? [{ path: 'src/a.js', status: 'modified', additions: 1, deletions: 0 }];
+  const analyses = options.analyses ?? [];
+  const findings = options.findings ?? [];
+  const rawRounds = options.rounds ?? options.roundHistory;
+  const rounds = Array.isArray(rawRounds)
+    ? rawRounds
+    : [makeRound(round, { headSha: `sha-${round}-0123456789` })];
+  const published = options.published ?? [];
+  const coverage = options.coverage !== undefined ? options.coverage : {
+    analyzed: analyses.filter((entry) => entry?.status === 'done').length,
+    total: files.length,
+    unanalyzed: files
+      .filter((file) => !analyses.some((entry) => entry?.file === file.path && entry?.status === 'done'))
+      .map((file) => file.path),
+  };
+  const fileVerdicts = options.fileVerdicts ?? Object.fromEntries(
+    files.map((file) => [
+      file.path,
+      verdictOfFindings(findings.filter((finding) => finding.file === file.path)),
+    ]),
+  );
+  // The server serializes published entries inside their round; keep the fixture honest.
+  for (const entry of published) {
+    const roundNumber = typeof entry?.round === 'number' ? entry.round : round;
+    let owner = rounds.find((item) => item.round === roundNumber);
+    if (owner === undefined) {
+      owner = makeRound(roundNumber);
+      rounds.push(owner);
+    }
+    owner.published = [...(owner.published ?? []), entry];
+  }
   return {
     number: 7,
     status: options.status ?? 'done',
     round,
     headSha: `sha-${round}-0123456789`,
     report: options.report !== undefined ? options.report : makeReport(),
-    files: options.files ?? [{ path: 'src/a.js', status: 'modified', additions: 1, deletions: 0 }],
-    explanations: options.explanations ?? [],
+    files,
+    analyses,
+    findings,
+    dismissed: options.dismissed ?? [],
+    verdict: options.verdict ?? verdictOfFindings(findings),
+    fileVerdicts,
+    coverage,
+    conclusionView: options.conclusionView ?? null,
     pull: options.pull ?? {
       title: 'PR 标题',
       author: 'dev',
@@ -473,22 +523,20 @@ function makeReview(options = {}) {
       changedFiles: 1,
       url: 'https://example.test/pr/7',
     },
-    reportUpdatedAt: options.reportUpdatedAt ?? 0,
     conclusionEditedAt: options.conclusionEditedAt ?? 0,
     conclusion: options.conclusion ?? null,
     conclusionAt: options.conclusionAt ?? 0,
-    coverage: options.coverage ?? null,
-    roundHistory: options.roundHistory ?? [],
+    rounds,
     delta: options.delta ?? null,
     feedback: options.feedback ?? null,
-    published: options.published ?? [],
-    publishedItems: [],
+    stale: options.stale ?? false,
+    published,
     concluding: options.concluding ?? null,
     analyzing: options.analyzing ?? null,
     concludeError: null,
     publishing: false,
-    comment: null,
     pullChat: [],
+    revision: options.revision ?? 0,
   };
 }
 
@@ -527,6 +575,18 @@ function renderOverview(client, review, extra = {}) {
     overviewProps(parts, review, extra),
   );
   return fake.render(element);
+}
+
+/** Run the pure workspace derivation once and return its result. */
+function useWorkspaceDerivedForTest(client, review, filePath) {
+  const { parts, fake } = client;
+  let derived = null;
+  function Probe() {
+    derived = parts.useWorkspaceDerived(review, filePath);
+    return null;
+  }
+  fake.render(fake.React.createElement(Probe));
+  return derived;
 }
 
 // ---------- §4.2: round 1 has no delta / feedback / check button ----------
@@ -675,16 +735,19 @@ test('the preview opens in the append flow when the conclusion was already publi
   assert.equal(parts.previewConflictOf(published), 'already-published');
   assert.equal(parts.previewConflictOf(fresh), '');
   assert.equal(parts.previewConflictOf(makeReview({ round: 1, conclusion: null, roundHistory: [makeRound(1)] })), '');
-  // Only the same round and version counts: another version or another round is a fresh publish.
-  assert.equal(parts.previewConflictOf({
-    ...published,
-    published: [{ round: 1, version: 2, url: 'https://example.test/comment/2' }],
-  }), '');
-  assert.equal(parts.previewConflictOf({
-    ...published,
-    published: [{ round: 2, version: 1, url: 'https://example.test/comment/3' }],
-  }), '');
-  assert.equal(parts.previewConflictOf({ ...published, published: [] }), '');
+  // Only the same round and version counts: another version is a fresh publish.
+  assert.equal(parts.previewConflictOf(makeReview({
+    round: 1,
+    roundHistory: [makeRound(1, {
+      conclusions: [version],
+      published: [{ round: 1, version: 2, url: 'https://example.test/comment/2' }],
+    })],
+  })), '');
+  assert.equal(parts.previewConflictOf(makeReview({
+    round: 1,
+    roundHistory: [makeRound(1, { conclusions: [version] })],
+    published: [],
+  })), '');
 });
 
 
@@ -1281,95 +1344,63 @@ test('selecting a round follows the latest on the overview or pins history onto 
   });
 });
 
-test('the file detail renders one findings list where each row may carry a suggestion', () => {
+test('the file detail renders the analysis and its findings with the fix block', () => {
   const client = loadClient();
   const { parts, fake } = client;
   const t = translator(parts);
-  // 服务端 explanation 永远是合并形状：每条意见自带 suggestion（'' = 无建议），无 suggestions 键。
   const { textOnly, elements } = fake.render(fake.React.createElement(parts.FileDetailPanel, {
     t,
     filePath: 'src/a.js',
-    explanation: {
+    analysis: {
       status: 'done',
-      explanation: {
-        verdict: 'suggest',
-        summary: '文件摘要',
-        logic: '',
-        changes: '',
-        issues: [
-          { severity: 'block', point: '会崩', suggestion: '加判空', line: 3 },
-          { severity: 'suggest', point: '补测试', suggestion: '', line: 0 },
-        ],
-      },
+      error: null,
+      summary: '文件摘要',
+      logic: '代码逻辑说明',
+      walkthrough: [{ title: '第一段', detail: '逐段细节' }],
     },
+    findings: [
+      { id: 'f-1', severity: 'block', problem: '会崩', fix: '加判空', line: 3 },
+      { id: 'f-2', severity: 'suggest', problem: '补测试', fix: '', line: 0 },
+    ],
     onExplain: () => {},
   }));
 
-  // 只有一个意见区块：旧的独立建议键已随合并删除，旧「改进建议」区块不得再出现。
-  const titles = elements.filter((node) => node.props.className === 'prr-h2' && node.children === t('issues'));
-  assert.equal(titles.length, 1, 'the findings section renders exactly once');
-  assert.doesNotMatch(textOnly, /改进建议/);
+  assert.match(textOnly, /文件摘要/);
+  assert.match(textOnly, /代码逻辑说明/);
+  assert.match(textOnly, /第一段/);
+  assert.match(textOnly, /逐段细节/);
   assert.match(textOnly, /会崩/);
   assert.match(textOnly, /补测试/);
-  // 有建议的意见行内联渲染建议块（suggestionTag 标签 + 建议文本）；无建议行不渲染。
-  const tags = elements.filter((node) => node.props.className === 'prr-tag');
-  assert.equal(tags.length, 1, 'only the row carrying a suggestion renders the suggestion tag');
   assert.match(textOnly, /加判空/);
-  // 非 pass 判定不需要「供参考」徽标（意见与判定语义一致）。
-  assert.doesNotMatch(textOnly, /供参考/);
-});
-
-test('a pass verdict with findings explains itself as suggestions for reference', () => {
-  const client = loadClient();
-  const { parts, fake } = client;
-  const t = translator(parts);
-  // pass + 意见 = approve with comments：徽标解释这个组合，读者不必猜 pill 与列表哪个过期。
-  const { textOnly, elements } = fake.render(fake.React.createElement(parts.FileDetailPanel, {
-    t,
-    filePath: 'src/a.js',
-    explanation: {
-      status: 'done',
-      explanation: {
-        verdict: 'pass',
-        summary: '文件摘要',
-        logic: '',
-        changes: '',
-        issues: [
-          { severity: 'suggest', point: 'nit：命名可以更短', suggestion: '', line: 0 },
-          { severity: 'suggest', point: '可选：抽公共 helper', suggestion: '抽成函数', line: 0 },
-        ],
-      },
-    },
-    onExplain: () => {},
-  }));
-  assert.match(textOnly, /2 条建议供参考/);
-  // 徽标 prr-tag × 1 + 带建议的意见块 prr-tag × 1。
+  assert.match(textOnly, /行 3/);
+  // One findings section; only the row carrying a fix renders the fix tag.
+  const titles = elements.filter((node) => node.props.className === 'prr-h2' && node.children === t('issues'));
+  assert.equal(titles.length, 1, 'the findings section renders exactly once');
   const tags = elements.filter((node) => node.props.className === 'prr-tag');
-  assert.equal(tags.length, 2);
+  assert.equal(tags.length, 1, 'only the row carrying a fix renders the tag');
+  assert.doesNotMatch(textOnly, /具体改动/);
+  assert.doesNotMatch(textOnly, /改进建议/);
 });
-
 
 test('the file detail renders the merged findings a review_update_analysis write produces', () => {
   const client = loadClient();
   const { parts, fake } = client;
   const t = translator(parts);
-  // 工具写回的合并意见：suggestion 直接跟在各自 point 后渲染，行号随行展示。
+  // 工具写回的合并意见：problem / fix 与行号随各自 finding 渲染。
   const { textOnly, elements } = fake.render(fake.React.createElement(parts.FileDetailPanel, {
     t,
     filePath: 'src/a.js',
-    explanation: {
+    analysis: {
       status: 'done',
-      explanation: {
-        verdict: 'suggest',
-        summary: '文件摘要',
-        logic: '',
-        changes: '',
-        issues: [
-          { severity: 'suggest', point: '提取常量', suggestion: '把魔数移到模块顶部', line: 12 },
-          { severity: 'block', point: '空指针', suggestion: '', line: 7 },
-        ],
-      },
+      error: null,
+      summary: '文件摘要',
+      logic: '',
+      walkthrough: [],
     },
+    findings: [
+      { id: 'f-1', severity: 'suggest', problem: '提取常量', fix: '把魔数移到模块顶部', line: 12 },
+      { id: 'f-2', severity: 'block', problem: '空指针', fix: '', line: 7 },
+    ],
     onExplain: () => {},
   }));
 
@@ -1379,7 +1410,7 @@ test('the file detail renders the merged findings a review_update_analysis write
   assert.match(textOnly, /行 12/);
   assert.match(textOnly, /行 7/);
   const tags = elements.filter((node) => node.props.className === 'prr-tag');
-  assert.equal(tags.length, 1, 'blank suggestions render no suggestion block');
+  assert.equal(tags.length, 1, 'blank fixes render no fix block');
 });
 
 test('the detail header keeps only the pane title', () => {
@@ -1471,56 +1502,22 @@ test('isAnalyzing only accepts a usable progress total', () => {
 
 // ---------- v2: right-sidebar review tab ----------
 
-test('a file row dot follows the per-file verdict; only unfinished files fall back to findings', () => {
-  const { parts } = loadClient();
-
-  // A finished analysis is authoritative: a pass with no findings is still a pass.
-  assert.equal(parts.fileSeverityOf({
-    status: 'done',
-    explanation: { verdict: 'pass', issues: [] },
-  }), 'pass');
-  assert.equal(parts.fileSeverityOf({
-    status: 'done',
-    explanation: { verdict: 'suggest', issues: [] },
-  }), 'suggest');
-  assert.equal(parts.fileSeverityOf({
-    status: 'done',
-    explanation: { verdict: 'block', issues: [{ severity: 'block' }] },
-  }), 'block');
-
-  // Nothing decided yet: the findings the model already produced keep the dot meaningful.
-  assert.equal(parts.fileSeverityOf({
-    status: 'pending',
-    explanation: { verdict: 'pass', issues: [{ severity: 'block' }] },
-  }), 'block');
-  assert.equal(parts.fileSeverityOf({
-    status: 'error',
-    explanation: { issues: [{ severity: 'suggest' }] },
-  }), 'suggest');
-  // A missing status is unfinished too.
-  assert.equal(parts.fileSeverityOf({ explanation: { issues: [{ severity: 'block' }] } }), 'block');
-  assert.equal(parts.fileSeverityOf({ status: 'pending' }), '');
-  assert.equal(parts.fileSeverityOf(null), '');
-
-  // The verdict wins over its own findings, in both directions.
-  assert.equal(parts.fileSeverityOf({
-    status: 'done',
-    explanation: { verdict: 'pass', issues: [{ severity: 'block' }] },
-  }), 'pass');
-  assert.equal(parts.fileSeverityOf({
-    status: 'done',
-    explanation: { verdict: 'block', issues: [{ severity: 'suggest' }] },
-  }), 'block');
-
-  // An unknown or missing verdict is idle for the pill, so the row shows no dot either.
-  assert.equal(parts.fileSeverityOf({
-    status: 'done',
-    explanation: { verdict: 'unknown', issues: [{ severity: 'block' }] },
-  }), '');
-  assert.equal(parts.fileSeverityOf({
-    status: 'done',
-    explanation: { issues: [{ severity: 'block' }] },
-  }), '');
+test('useWorkspaceDerived reads file verdicts from the server payload', () => {
+  const client = loadClient();
+  const review = {
+    files: [{ path: 'src/a.js' }, { path: 'src/b.js' }],
+    findings: [
+      { id: 'f-1', file: 'src/a.js', line: 3, severity: 'block', problem: '会崩', fix: '判空' },
+    ],
+    fileVerdicts: { 'src/a.js': 'block', 'src/b.js': 'pass' },
+    report: { summary: 'digest', order: [{ file: 'src/a.js', reason: '' }] },
+  };
+  const derived = useWorkspaceDerivedForTest(client, review, 'src/a.js');
+  assert.equal(derived.orderedFiles.find((item) => item.path === 'src/a.js').severity, 'block');
+  assert.equal(derived.orderedFiles.find((item) => item.path === 'src/b.js').severity, 'pass');
+  assert.equal(derived.fileFindings[0].findings[0].severity, 'block');
+  assert.equal(derived.fileFindings[0].findings[0].id, 'f-1');
+  assert.equal(derived.currentAnalysis, null);
 });
 
 test('the pass dot uses the same green as the verdict pill', () => {
@@ -1848,16 +1845,13 @@ test('api surfaces host conflict codes for the publish branch', async () => {
 
 // ---------- defensive fallbacks ----------
 
-test('legacy records without roundHistory render as a single round', () => {
+test('records without rounds expose no client-side fallback round', () => {
   const client = loadClient();
   const review = makeReview({ round: 2, roundHistory: [] });
   review.conclusion = makeVersion(1, '旧数据结论').conclusion;
   review.conclusionAt = 900;
-  delete review.roundHistory;
 
-  const rounds = client.parts.roundsOf(review);
-  assert.equal(rounds.length, 1);
-  assert.equal(rounds[0].round, 2);
+  assert.deepEqual(plain(client.parts.roundsOf(review)), []);
 
   const { textOnly } = renderOverview(client, review);
   assert.match(textOnly, /改动概述/);
@@ -2385,7 +2379,7 @@ test('the workspace view renders the open file in the narrow sidebar layout', ()
     contextError: '',
     contextBlocked: false,
     setContextAttempt: () => {},
-    currentExplanation: { chat: [], logic: '', walkthrough: [] },
+    currentAnalysis: { chat: [], logic: '', walkthrough: [] },
     suggestionNotice: '',
     reviewRounds: [],
     latestRoundNumber: 1,
@@ -2598,97 +2592,40 @@ test('PhaseBar renders the round and the phase text', () => {
   assert.equal(empty.textOnly, '');
 });
 
-test('findingsOf flattens and orders file findings', () => {
-  const { parts } = loadClient();
-  // 合并形状：每条意见四键，suggestion '' 表示无建议。
-  const groups = [
-    {
-      file: 'src/b.js',
-      findings: [
-        { severity: 'suggest', point: 'b 问题', suggestion: 'b 这样改', line: 3 },
-        { severity: 'suggest', point: 'b 提示', suggestion: '', line: 0 },
-      ],
-    },
-    {
-      file: 'src/a.js',
-      findings: [
-        { severity: 'block', point: 'a 阻塞', suggestion: 'a 先修这个', line: 8 },
-        { severity: 'suggest', point: 'a 问题', suggestion: '', line: 2 },
-      ],
-    },
-  ];
-  const rows = parts.findingsOf(groups);
-  assert.deepEqual(plain(rows.map((row) => [row.severity, row.file])), [
-    ['block', 'src/a.js'],
-    ['suggest', 'src/a.js'],
-    ['suggest', 'src/b.js'],
-    ['suggest', 'src/b.js'],
-  ]);
-  assert.equal(rows[0].line, 8);
-  assert.equal(rows[0].suggestion, 'a 先修这个');
-  assert.equal(rows[1].suggestion, '');
-  assert.equal(parts.findingsOf([]).length, 0);
-});
-
-test('fileFindings derives one merged group per analyzed file from the review', () => {
-  const { parts, fake } = loadClient();
-  // 真实 review 形状：explanations[].explanation.issues 四键，没有 suggestions 键。
+test('fileFindings groups the server findings by file in reading order', () => {
+  const client = loadClient();
   const review = makeReview({
     round: 1,
     report: {
-      verdict: 'suggest',
       summary: '总',
-      risks: [],
       order: [{ file: 'src/a.js', reason: '入口' }, { file: 'src/b.js', reason: '工具类' }],
     },
-    explanations: [
-      {
-        file: 'src/b.js',
-        status: 'done',
-        explanation: {
-          verdict: 'suggest', summary: '', logic: '', changes: '',
-          issues: [{ severity: 'block', point: 'b 会崩', suggestion: 'b 加判空', line: 3 }],
-        },
-      },
-      {
-        file: 'src/a.js',
-        status: 'done',
-        explanation: {
-          verdict: 'pass', summary: '', logic: '', changes: '',
-          issues: [{ severity: 'suggest', point: 'a 提示', suggestion: '', line: 2 }],
-        },
-      },
-      { file: 'src/c.js', status: 'error', explanation: null },
+    files: [{ path: 'src/a.js' }, { path: 'src/b.js' }, { path: 'src/c.js' }],
+    findings: [
+      { id: 'f-b', file: 'src/b.js', line: 3, severity: 'block', problem: 'b 会崩', fix: 'b 加判空' },
+      { id: 'f-a', file: 'src/a.js', line: 2, severity: 'suggest', problem: 'a 提示', fix: '' },
     ],
   });
-  function Probe() {
-    const { fileFindings } = parts.useWorkspaceDerived(review, '');
-    return fake.React.createElement('div', null, JSON.stringify(fileFindings));
-  }
-  const { textOnly } = fake.render(fake.React.createElement(Probe));
-  // 每个分析过的文件一组，组内只有一份 findings，按阅读顺序排列；未完成/空分析不产生组。
-  assert.deepEqual(JSON.parse(textOnly), [
-    { file: 'src/a.js', findings: [{ severity: 'suggest', point: 'a 提示', suggestion: '', line: 2 }] },
-    { file: 'src/b.js', findings: [{ severity: 'block', point: 'b 会崩', suggestion: 'b 加判空', line: 3 }] },
+  const derived = useWorkspaceDerivedForTest(client, review, '');
+  assert.deepEqual(plain(derived.fileFindings.map((group) => [group.file, group.findings.map((finding) => finding.id)])), [
+    ['src/a.js', ['f-a']],
+    ['src/b.js', ['f-b']],
   ]);
+  // A file without findings produces no group.
+  assert.equal(derived.fileFindings.length, 2);
 });
 
-test('FindingList renders rows, block first, with the suggestion block in the detail', () => {
+test('FindingList renders rows and the fix block in the detail', () => {
   const { parts, fake } = loadClient();
   const t = translator(parts);
-  // 真实四键形状：带建议与空建议混装。
-  const groups = [{
-    file: 'src/a.js',
-    findings: [
-      { severity: 'suggest', point: 'a 提示', suggestion: '', line: 2 },
-      { severity: 'block', point: 'a 阻塞', suggestion: 'a 加判空', line: 8 },
-    ],
-  }];
-  const empty = fake.render(fake.React.createElement(parts.FindingList, { groups: [], t, onOpenFile: () => {} }));
+  const findings = [
+    { id: 'f-1', file: 'src/a.js', line: 8, severity: 'block', problem: 'a 阻塞', fix: 'a 加判空' },
+    { id: 'f-2', file: 'src/a.js', line: 2, severity: 'suggest', problem: 'a 提示', fix: '' },
+  ];
+  const empty = fake.render(fake.React.createElement(parts.FindingList, { findings: [], t, onOpenFile: () => {} }));
   assert.ok(empty.textOnly.includes('未发现问题'));
 
-  const view = fake.render(fake.React.createElement(parts.FindingList, { groups, t, onOpenFile: () => {} }));
-  // block 行排在前；头部 pill 一律走 VerdictPill，收起态不再有建议 tag 分支。
+  const view = fake.render(fake.React.createElement(parts.FindingList, { findings, t, onOpenFile: () => {} }));
   const heads = view.elements.filter((node) => node.props.className === 'prr-finding-head');
   assert.equal(heads.length, 2);
   assert.match(heads[0].props.title, /a 阻塞/);
@@ -2705,71 +2642,47 @@ test('FindingList renders rows, block first, with the suggestion block in the de
     let n = 0;
     fake.React.useState = (...args) => (n++ === 0 ? [key, () => {}] : originalUseState(...args));
     try {
-      return fake.render(fake.React.createElement(parts.FindingList, { groups, t, onOpenFile: () => {} }));
+      return fake.render(fake.React.createElement(parts.FindingList, { findings, t, onOpenFile: () => {} }));
     } finally {
       fake.React.useState = originalUseState;
     }
   };
-  // 展开 block 行（key = file-line-index）：detail 里有建议块。
-  const opened = openWith('src/a.js-8-0');
+  // 展开带修复的行（key = file-line-id）：detail 里有 fix 块。
+  const opened = openWith('src/a.js-8-f-1');
   const detail = opened.elements.find((node) => node.props.className === 'prr-finding-detail');
   assert.ok(detail, 'the opened row renders its detail');
   assert.match(fake.textOf(detail), /a 阻塞/);
   assert.match(fake.textOf(detail), /a 加判空/);
   const openTags = opened.elements.filter((node) => node.props.className === 'prr-tag');
-  assert.equal(openTags.length, 1, 'only the suggestion-carrying row renders the suggestion block');
-  // 展开无建议行：detail 里没有建议块。
-  const openedPlain = openWith('src/a.js-2-1');
+  assert.equal(openTags.length, 1, 'only the fix-carrying row renders the fix block');
+  // 展开无修复行：detail 里没有 fix 块。
+  const openedPlain = openWith('src/a.js-2-f-2');
   assert.ok(
     openedPlain.elements.every((node) => node.props.className !== 'prr-tag'),
-    'a row without a suggestion renders no suggestion block',
+    'a row without a fix renders no fix block',
   );
 });
 
-test('cleanCountOf counts finished analyses without issues', () => {
-  const { parts } = loadClient();
+
+test('OverviewPage renders server verdict, coverage and findings without coercion', () => {
+  const client = loadClient();
   const review = {
-    explanations: [
-      { file: 'a.js', status: 'done', explanation: { issues: [] } },
-      { file: 'b.js', status: 'done', explanation: { issues: [{ severity: 'block', point: 'x' }] } },
-      { file: 'c.js', status: 'error', explanation: null },
+    status: 'done',
+    report: { summary: 'digest', order: [] },
+    verdict: 'block',
+    coverage: { analyzed: 1, total: 2, unanalyzed: ['src/b.js'] },
+    findings: [
+      { id: 'f-1', file: 'src/a.js', line: 3, severity: 'block', problem: '会崩', fix: '判空' },
     ],
+    delta: null,
+    feedback: null,
   };
-  assert.deepEqual(plain(parts.cleanCountOf(review)), { done: 2, clean: 1, failed: 1 });
-});
-
-
-test('OverviewPage shows digest, findings and completeness — no initial risks, no verdict', () => {
-  const { parts, fake } = loadClient();
-  const t = translator(parts);
-  const review = makeReview({ round: 1 });
-  const view = fake.render(fake.React.createElement(parts.OverviewPage, {
-    review,
-    t,
-    selectedRoundNumber: null,
-    onOpenFile: () => {},
-    explainedCount: 1,
-    totalFiles: 1,
-    fileFindings: [{
-      file: 'src/a.js',
-      findings: [
-        { severity: 'block', point: 'a 阻塞', suggestion: 'a 加判空', line: 8 },
-        { severity: 'suggest', point: 'a 提示', suggestion: '', line: 2 },
-      ],
-    }],
-    feedbackBusy: false,
-    onCheckFeedback: () => {},
-  }));
-  const text = view.textOnly;
-  assert.ok(text.includes('整体总结内容'));
-  assert.ok(!text.includes('总体初筛风险'));
-  assert.ok(!text.includes('初筛风险点'));
-  assert.ok(text.includes('审查发现'));
-  // 合并后每组只有一份 findings，总览计数即意见条数（不再叠加建议）。
-  assert.ok(text.includes('审查发现 · 2'));
-  assert.ok(text.includes('src/a.js:8'));
-  assert.ok(text.includes('审查完备性'));
-  assert.ok(text.includes('1/1'));
+  const view = renderOverview(client, review);
+  assert.match(view.textOnly, /阻塞/);
+  assert.match(view.textOnly, /会崩/);
+  assert.match(view.textOnly, /1\/2/);
+  assert.doesNotMatch(view.textOnly, /总体初筛风险/);
+  assert.doesNotMatch(view.textOnly, /初筛风险点/);
 });
 
 test('OverviewPage historical rounds keep the fix record and show the digest placeholder', () => {
@@ -2983,6 +2896,7 @@ test('ConclusionPage shows the mirrored empty sections and no appendix without d
     roundHistory: [makeRound(1, { conclusions: [version] })],
     conclusion: version.conclusion,
     conclusionAt: 1000,
+    coverage: null,
   });
   const view = fake.render(fake.React.createElement(parts.ConclusionPage, {
     review,
@@ -3021,14 +2935,10 @@ test('ConclusionAppendix collapses by default, opens with defaultOpen and skips 
   const t = translator(parts);
   const sources = {
     risks: [{ severity: 'block', file: 'src/a.js', point: '初筛风险' }],
-    findings: [{
-      file: 'src/a.js',
-      // 合并行：每条意见四键自带 suggestion，没有 kind 字段。
-      findings: [
-        { severity: 'block', point: '文件发现', suggestion: '文件这样改', line: 8 },
-        { severity: 'suggest', point: '提示发现', suggestion: '', line: 9 },
-      ],
-    }],
+    findings: [
+      { id: 'f-1', severity: 'block', file: 'src/a.js', line: 8, problem: '文件发现', fix: '文件这样改' },
+      { id: 'f-2', severity: 'suggest', file: 'src/a.js', line: 9, problem: '提示发现', fix: '' },
+    ],
     order: [{ file: 'src/a.js', reason: '入口改动' }],
   };
   const coverage = { analyzed: 1, total: 2, unanalyzed: ['src/b.js'] };
@@ -3380,7 +3290,7 @@ test('the publish modal opens only when the preview flag is set alongside a prev
     contextError: '',
     contextBlocked: false,
     setContextAttempt: () => {},
-    currentExplanation: null,
+    currentAnalysis: null,
     suggestionNotice: '',
     reviewRounds: [],
     latestRoundNumber: 1,

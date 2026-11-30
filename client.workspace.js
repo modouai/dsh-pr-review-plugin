@@ -372,7 +372,7 @@ window.__ModuleLoader__.load({
 
         const {
           orderedFiles, explainedCount, fileFindings,
-          currentExplanation, currentLogic, currentWalkthrough,
+          currentAnalysis, currentLogic, currentWalkthrough,
         } = useWorkspaceDerived(review, filePath);
 
         // The shell only wires state and loads; `WorkspaceView` owns the whole render tree.
@@ -401,7 +401,7 @@ window.__ModuleLoader__.load({
           // Actions and derived data.
           startReview, refreshPulls, openFile, wrap, setWrap,
           orderedFiles, explainedCount, fileFindings,
-          currentExplanation, currentLogic, currentWalkthrough,
+          currentAnalysis, currentLogic, currentWalkthrough,
           // Feedback.
           feedbackBusy, feedbackError, checkFeedback,
           // Chat and overlay composer.
@@ -429,7 +429,7 @@ window.__ModuleLoader__.load({
           embedded, sidebar, rootRef,
           list, listError, listBusy, prNumber, setPrNumber, review, reviewError, filePath,
           contextBusy, contextError, contextBlocked, setContextAttempt,
-          currentExplanation, suggestionNotice,
+          currentAnalysis, suggestionNotice,
           reviewRounds, latestRoundNumber, selectedRoundNumber, selectRound,
           mode, setMode, phase, sidebarPane, setSidebarPane, sidebarWidth,
           filesWidth, setFilesWidth, detailWidth, setDetailWidth,
@@ -609,7 +609,7 @@ window.__ModuleLoader__.load({
         const paneHeader = h(DetailHeader, { t, extra: narrowToggle });
 
         const pullChat = review?.pullChat ?? [];
-        const fileChat = currentExplanation?.chat ?? [];
+        const fileChat = currentAnalysis?.chat ?? [];
         const chatBox = (scopeName) => (sidebar ? null : h(ChatBox, {
           key: 'chat',
           t,
@@ -835,7 +835,7 @@ window.__ModuleLoader__.load({
           t, list, review, prNumber, sidebar,
           selectedRoundNumber, selectRound,
           reviewBusy,
-          openFile, explainedCount, fileFindings, phase,
+          openFile, explainedCount, phase,
           feedbackBusy, checkFeedback,
         } = model;
         return h(
@@ -857,7 +857,6 @@ window.__ModuleLoader__.load({
                 onOpenFile: (path, line) => void openFile(path, line),
                 explainedCount,
                 totalFiles: (review?.files ?? []).length,
-                fileFindings,
                 feedbackBusy,
                 onCheckFeedback: () => void checkFeedback(),
               }),
@@ -872,7 +871,7 @@ window.__ModuleLoader__.load({
         const {
           t, review, prNumber, sidebar, list, selectedRoundNumber,
           reviewBusy,
-          openFile, explainedCount, fileFindings, phase,
+          openFile, explainedCount, phase,
           publishBusy, previewBusy, previewRefreshBusy, feedbackBusy, checkFeedback,
           preview, togglePreviewItem, staleInfo, requestPreview,
         } = model;
@@ -906,7 +905,7 @@ window.__ModuleLoader__.load({
                 staleInfo,
                 appendixSources: {
                   risks: review?.report?.risks ?? [],
-                  findings: fileFindings ?? [],
+                  findings: review?.findings ?? [],
                   order: review?.report?.order ?? [],
                 },
               }),
@@ -918,13 +917,15 @@ window.__ModuleLoader__.load({
 
       /** Analysis column: the open file's review, or the empty state before one is picked. */
       function WorkspaceAnalysisPane({ model }) {
-        const { t, filePath, currentExplanation, suggestionNotice } = model;
+        const { t, filePath, currentAnalysis, fileFindings, suggestionNotice } = model;
+        const findings = (fileFindings ?? []).find((group) => group.file === filePath)?.findings ?? [];
         return h(
           'div',
           { className: 'prr-detail-body' },
           h(FileDetailPanel, {
             filePath,
-            explanation: currentExplanation,
+            analysis: currentAnalysis,
+            findings,
             t,
             notice: suggestionNotice,
           }),

@@ -41,9 +41,8 @@ window.__ModuleLoader__.load({
         // A batch always reports a positive total; anything else is not usable progress and
         // falls back to the plain file count instead of showing "0/0".
         const analyzing = isAnalyzing(props.analyzing) ? props.analyzing : null;
-        const fileCounts = React.useMemo(() => cleanCountOf(review), [review]);
-        const failedFiles = fileCounts.failed;
-        const analyzedFiles = fileCounts.done;
+        const failedFiles = (review?.analyses ?? []).filter((entry) => entry?.status === 'error').length;
+        const analyzedFiles = review?.coverage?.analyzed ?? 0;
         // Batch progress speaks the global ledger (analyzed / all changed files): the same
         // two numbers as the completeness line, so the header and the overview can never
         // disagree about how much is left. The batch object only answers "is a run active"
@@ -144,64 +143,19 @@ window.__ModuleLoader__.load({
         );
       }
 
-      /**
-       * Flatten the per-file findings into the page's single ordered list: block first, then
-       * suggest; ties break by path and line. Each row carries its own suggestion, rendered
-       * inline. This is the one place the overview speaks about findings.
-       */
-      function findingsOf(groups) {
-        const rows = [];
-        for (const group of Array.isArray(groups) ? groups : []) {
-          if (group === null || typeof group !== 'object') continue;
-          const file = typeof group.file === 'string' ? group.file : '';
-          for (const finding of Array.isArray(group.findings) ? group.findings : []) {
-            if (finding === null || typeof finding !== 'object') continue;
-            const point = typeof finding.point === 'string' ? finding.point.trim() : '';
-            if (point === '') continue;
-            rows.push({
-              severity: finding.severity === 'block' ? 'block' : 'suggest',
-              point,
-              suggestion: typeof finding.suggestion === 'string' ? finding.suggestion : '',
-              file,
-              line: Number.isFinite(finding.line) && finding.line > 0 ? Math.floor(finding.line) : 0,
-            });
-          }
-        }
-        rows.sort((a, b) => (a.severity === b.severity ? 0 : a.severity === 'block' ? -1 : 1)
-          || a.file.localeCompare(b.file)
-          || a.line - b.line);
-        return rows;
-      }
-
-      /**
-       * One inline suggestion line (`tag + text`), shared by the FindingList detail and the
-       * FileDetailPanel rows so both keep the exact same block shape. A blank or missing
-       * suggestion renders nothing instead of an empty tag row.
-       */
-      function suggestionBlock(t, suggestion) {
-        return typeof suggestion === 'string' && suggestion !== ''
-          ? h(
-              'div',
-              { className: 'prr-text' },
-              h('span', { className: 'prr-tag' }, t('suggestionTag')),
-              ` ${suggestion}`,
-            )
-          : null;
-      }
-
       /** The expandable findings list: one row per finding, detail unfolds in place. */
       function FindingList(props) {
-        const { groups, t, onOpenFile } = props;
-        const rows = findingsOf(groups);
+        const { findings, t, onOpenFile } = props;
+        const rows = Array.isArray(findings) ? findings : [];
         const [openKey, setOpenKey] = React.useState(null);
         if (rows.length === 0) return h('div', { className: 'prr-subtle' }, t('findingListEmpty'));
         return h(
           'div',
           { className: 'prr-card' },
           rows.map((row, index) => {
-            const key = `${row.file}-${row.line}-${index}`;
+            const key = `${row.file}-${row.line}-${row.id ?? index}`;
             const open = openKey === key;
-            const label = row.file === '' ? row.point : `${fileLineLabel(row.file, row.line)} — ${row.point}`;
+            const label = row.file === '' ? row.problem : `${fileLineLabel(row.file, row.line)} — ${row.problem}`;
             return h(
               'div',
               { className: 'prr-finding', key },
@@ -211,7 +165,7 @@ window.__ModuleLoader__.load({
                   type: 'button',
                   className: 'prr-finding-head',
                   'data-open': open ? 'true' : 'false',
-                  title: row.point,
+                  title: row.problem,
                   onClick: () => setOpenKey(open ? null : key),
                 },
                 h(VerdictPill, { verdict: row.severity, t }),
@@ -222,8 +176,15 @@ window.__ModuleLoader__.load({
                 ? h(
                     'div',
                     { className: 'prr-finding-detail' },
-                    h('div', { className: 'prr-text' }, row.point),
-                    suggestionBlock(t, row.suggestion),
+                    h('div', { className: 'prr-text' }, row.problem),
+                    row.fix === ''
+                      ? null
+                      : h(
+                          'div',
+                          { className: 'prr-text' },
+                          h('span', { className: 'prr-tag' }, t('fixTag')),
+                          ` ${row.fix}`,
+                        ),
                     row.file === ''
                       ? null
                       : h(
@@ -240,23 +201,6 @@ window.__ModuleLoader__.load({
             );
           }),
         );
-      }
-
-      /** How many finished analyses found no issues: the review's visible negative result. */
-      function cleanCountOf(review) {
-        const entries = Array.isArray(review?.explanations) ? review.explanations : [];
-        let done = 0;
-        let clean = 0;
-        let failed = 0;
-        for (const entry of entries) {
-          if (entry === null || typeof entry !== 'object') continue;
-          if (entry.status === 'error') failed += 1;
-          if (entry.status !== 'done' || entry.explanation === null || entry.explanation === undefined) continue;
-          done += 1;
-          const issues = Array.isArray(entry.explanation.issues) ? entry.explanation.issues : [];
-          if (issues.length === 0) clean += 1;
-        }
-        return { done, clean, failed };
       }
 
       function DiffView(props) {
@@ -423,23 +367,23 @@ window.__ModuleLoader__.load({
         );
       }
 
-      /** Per-file review detail: logic, walkthrough, changes, and the one findings list. */
+      /** Per-file review detail: summary, logic, walkthrough and that file's findings. */
       function FileDetailPanel(props) {
-        const { t, filePath, explanation } = props;
-        if (explanation === null || explanation === undefined) {
+        const { t, filePath, analysis } = props;
+        const findings = Array.isArray(props.findings) ? props.findings : [];
+        if (analysis === null || analysis === undefined) {
           return h('div', { className: 'prr-zero' }, t('noExplanation'));
         }
-        if (explanation.status === 'error') {
+        if (analysis.status === 'error') {
           return h(
             'div',
             null,
-            h('div', { className: 'prr-banner', style: { margin: '0 0 10px' } }, explanation.error ?? t('statusError')),
+            h('div', { className: 'prr-banner', style: { margin: '0 0 10px' } }, analysis.error ?? t('statusError')),
           );
         }
-        if (explanation.status !== 'done' || explanation.explanation === null) {
+        if (analysis.status !== 'done') {
           return h('div', { className: 'prr-zero' }, t('explaining'));
         }
-        const detail = explanation.explanation;
         const section = (title, body) =>
           body === ''
             ? null
@@ -449,7 +393,25 @@ window.__ModuleLoader__.load({
                 h('div', { className: 'prr-h2' }, title),
                 h('div', { className: 'prr-card prr-text' }, body),
               );
-        const issues = (detail.issues ?? []).length === 0
+        const walkthrough = Array.isArray(analysis.walkthrough) ? analysis.walkthrough : [];
+        const walkthroughSection = walkthrough.length === 0
+          ? null
+          : h(
+              'div',
+              null,
+              h('div', { className: 'prr-h2' }, t('walkthrough')),
+              walkthrough.map((step, index) =>
+                h(
+                  'div',
+                  { className: 'prr-walk', key: index },
+                  h('div', { className: 'prr-walk-title' }, step?.title ?? ''),
+                  typeof step?.detail === 'string' && step.detail !== ''
+                    ? h('div', { className: 'prr-text' }, step.detail)
+                    : null,
+                ),
+              ),
+            );
+        const findingsSection = findings.length === 0
           ? null
           : h(
               'div',
@@ -458,18 +420,25 @@ window.__ModuleLoader__.load({
               h(
                 'div',
                 { className: 'prr-card' },
-                detail.issues.map((issue, index) =>
+                findings.map((finding, index) =>
                   h(
                     'div',
-                    { className: 'prr-rowitem', key: index },
-                    h(VerdictPill, { verdict: issue.severity, t }),
+                    { className: 'prr-rowitem', key: finding.id ?? index },
+                    h(VerdictPill, { verdict: finding.severity, t }),
                     h(
                       'div',
                       { className: 'prr-rowmain' },
-                      h('div', { className: 'prr-text' }, issue.point),
-                      suggestionBlock(t, issue.suggestion),
-                      issue.line > 0
-                        ? h('div', { className: 'prr-subtle' }, `${t('severityLine')} ${issue.line}`)
+                      h('div', { className: 'prr-text' }, finding.problem),
+                      finding.fix === ''
+                        ? null
+                        : h(
+                            'div',
+                            { className: 'prr-text' },
+                            h('span', { className: 'prr-tag' }, t('fixTag')),
+                            ` ${finding.fix}`,
+                          ),
+                      finding.line > 0
+                        ? h('div', { className: 'prr-subtle' }, `${t('severityLine')} ${finding.line}`)
                         : null,
                     ),
                   ),
@@ -482,18 +451,12 @@ window.__ModuleLoader__.load({
           h(
             'div',
             { className: 'prr-verdictline' },
-            h(VerdictPill, { verdict: detail.verdict, t }),
-            // A pass that still carries findings is the "approve with comments" shape; the
-            // badge explains the combination instead of leaving the reader to guess whether
-            // the pill or the list is stale.
-            (detail.verdict === 'pass' && (detail.issues ?? []).length > 0)
-              ? h('span', { className: 'prr-tag' }, fill(t('suggestionsForReference'), { count: String((detail.issues ?? []).length) }))
-              : null,
             h('span', { className: 'prr-meta2 prr-filetag' }, filePath),
           ),
-          h('div', { className: 'prr-card prr-text' }, detail.summary),
-          section(t('changes'), detail.changes),
-          issues,
+          h('div', { className: 'prr-card prr-text' }, analysis.summary ?? ''),
+          section(t('logic'), analysis.logic ?? ''),
+          walkthroughSection,
+          findingsSection,
         );
       }
 
@@ -590,114 +553,51 @@ window.__ModuleLoader__.load({
 
       /**
        * Overview page: the fix record first (round >= 2), then the change digest, the single
-       * findings list and the completeness line. Only verified facts and pending actions live
-       * here — initial-screen risks and the report verdict are pipeline
-       * internals and never render; the only decision surface is the conclusion page.
+       * findings list and the completeness line. Verdict, coverage and findings are the
+       * server's derived views; nothing here re-derives them.
        */
       function OverviewPage(props) {
         const { review, t, phase } = props;
-        const report = review.report;
         const rounds = React.useMemo(() => roundsOf(review), [review]);
         const latestRound = rounds.length === 0 ? null : rounds[rounds.length - 1];
         const requestedRound = typeof props.selectedRoundNumber === 'number' ? props.selectedRoundNumber : null;
-        const selectedRound = requestedRound === null
-          ? latestRound
-          : (rounds.find((entry) => entry.round === requestedRound) ?? latestRound);
+        const selectedRound = requestedRound === null ? latestRound : (rounds.find((entry) => entry.round === requestedRound) ?? latestRound);
         const roundNumber = selectedRound === null ? 1 : selectedRound.round;
         const isCurrent = latestRound === null || selectedRound === null || selectedRound.round === latestRound.round;
-        const feedback = isCurrent ? (review.feedback ?? selectedRound?.feedback ?? null) : (selectedRound?.feedback ?? null);
-        // Workspace-only comparison: the live aggregation rides the current review; a
-        // pinned historical round has no comparison of its own.
+        const feedback = isCurrent ? (review.feedback ?? null) : (selectedRound?.feedback ?? null);
         const delta = isCurrent ? (review.delta ?? null) : null;
         const anyPublished = Array.isArray(review.published) && review.published.length > 0;
-
-        // The whole-review footer (conclusion/publish actions plus notices) is rendered above
-        // the composer by whichever surface owns it; both surfaces read it from `actionsBridge`.
-        // Hooks run unconditionally and BEFORE any early return: the dock clears wherever this
-        // page has nothing to act on (`overviewFooter` answers `{ actions: null, notice: null }`
-        // for pending and historical rounds) — and the hook count never varies by path.
-        // The footer is rendered above the composer by whichever surface owns it.
-        // conclusion exists its actions belong to the conclusion page, so the dock clears
-        // here instead of re-offering a job this page cannot supervise.
         const footer = overviewFooterVisible(phase)
-          ? overviewFooter(props, {
-              report,
-              pull: review.pull ?? {},
-              selectedVersion: null,
-              staleInfo: null,
-              isCurrent,
-              hasVersion: false,
-              selectedPublished: false,
-              page: 'overview',
-            })
+          ? overviewFooter(props, { report: review.report ?? null, pull: review.pull ?? {}, selectedVersion: null, staleInfo: review.stale ? { files: [] } : null, isCurrent, hasVersion: false, selectedPublished: false, page: 'overview' })
           : { actions: null, notice: null };
-        React.useEffect(() => {
-          actionsBridge.set(footer.actions);
-          actionsBridge.setNotice(footer.notice);
-          return undefined;
-        }, [footer.actions, footer.notice]);
-        // Leaving the overview must clear the dock instead of leaving stale buttons behind.
-        React.useEffect(() => () => {
-          actionsBridge.set(null);
-          actionsBridge.setNotice(null);
-        }, []);
-
-        // The current round needs a report before anything renders; a historical round keeps
-        // its own feedback even though `record.report` is reset on a new round.
-        if ((report === null || report === undefined) && isCurrent) {
+        React.useEffect(() => { actionsBridge.set(footer.actions); actionsBridge.setNotice(footer.notice); return undefined; }, [footer.actions, footer.notice]);
+        React.useEffect(() => () => { actionsBridge.set(null); actionsBridge.setNotice(null); }, []);
+        if (isCurrent && (review.report === null || review.report === undefined
+          || (review.report.summary === '' && (review.report.order ?? []).length === 0))) {
           return h('div', { className: 'prr-zero' }, review.status === 'reviewing' ? t('reportPending') : t('noReport'));
         }
-
         const roundTop = roundNumber >= 2
-          ? h(
-              React.Fragment,
-              null,
-              h(FeedbackBlock, {
-                feedback,
-                t,
-                canCheck: isCurrent === true && anyPublished === true,
-                hasBaseline: anyPublished === true,
-                feedbackBusy: props.feedbackBusy,
-                onCheckFeedback: props.onCheckFeedback,
-              }),
+          ? h(React.Fragment, null,
+              h(FeedbackBlock, { feedback, t, canCheck: isCurrent === true && anyPublished === true, hasBaseline: anyPublished === true, feedbackBusy: props.feedbackBusy, onCheckFeedback: props.onCheckFeedback }),
               h(DeltaBlock, { delta, t }),
             )
           : null;
-
-        if (!isCurrent) {
-          return h(
-            'div',
-            null,
-            roundTop,
-            h('div', { className: 'prr-zero' }, t('historyNoReport')),
-          );
-        }
-
-        const findingCount = (props.fileFindings ?? []).reduce(
-          (sum, group) => sum + (group.findings?.length ?? 0),
-          0,
-        );
-        const clean = cleanCountOf(review);
-        const coverage = review.coverage ?? null;
-        const analyzed = coverage !== null && typeof coverage.analyzed === 'number'
-          ? coverage.analyzed
-          : (typeof props.explainedCount === 'number' ? props.explainedCount : clean.done);
-        const total = coverage !== null && typeof coverage.total === 'number' ? coverage.total : (props.totalFiles ?? 0);
-
-        return h(
-          'div',
-          null,
+        if (!isCurrent) return h('div', null, roundTop, h('div', { className: 'prr-zero' }, t('historyNoReport')));
+        const findings = Array.isArray(review.findings) ? review.findings : [];
+        const coverage = review.coverage ?? { analyzed: 0, total: 0, unanalyzed: [] };
+        return h('div', null,
           roundTop,
+          h('div', { className: 'prr-verdict-row' },
+            h(VerdictPill, { verdict: review.verdict ?? 'pass', t }),
+            fill(t('completenessCoverage'), { analyzed: coverage.analyzed, total: coverage.total }),
+          ),
           h('div', { className: 'prr-h2' }, t('digestTitle')),
-          h('div', { className: 'prr-card' }, h('div', { className: 'prr-text' }, report.summary)),
-          h('div', { className: 'prr-h2' }, `${t('findingList')} · ${findingCount}`),
-          h(FindingList, { groups: props.fileFindings ?? [], t, onOpenFile: props.onOpenFile }),
+          h('div', { className: 'prr-card' }, h('div', { className: 'prr-text' }, review.report?.summary ?? '')),
+          h('div', { className: 'prr-h2' }, `${t('findingList')} · ${findings.length}`),
+          h(FindingList, { findings, t, onOpenFile: props.onOpenFile }),
           h('div', { className: 'prr-h2' }, t('completenessTitle')),
-          h(
-            'div',
-            { className: 'prr-completeness' },
-            fill(t('completenessCoverage'), { analyzed, total }),
-            clean.clean > 0 ? ` · ${fill(t('completenessClean'), { clean: clean.clean })}` : null,
+          h('div', { className: 'prr-completeness' },
+            coverage.unanalyzed.length === 0 ? t('coverageComplete') : `${t('coverageIncomplete')}：${coverage.unanalyzed.join('、')}`,
           ),
         );
       }
@@ -735,7 +635,7 @@ window.__ModuleLoader__.load({
         const [open, setOpen] = React.useState(props.defaultOpen === true);
         const risks = Array.isArray(sources?.risks) ? sources.risks : [];
         const order = Array.isArray(sources?.order) ? sources.order : [];
-        const rows = findingsOf(Array.isArray(sources?.findings) ? sources.findings : []);
+        const findings = Array.isArray(sources?.findings) ? sources.findings : [];
         const unanalyzed = Array.isArray(coverage?.unanalyzed) ? coverage.unanalyzed : [];
         const describe = (item) => {
           if (item === null || typeof item !== 'object') return '';
@@ -766,15 +666,18 @@ window.__ModuleLoader__.load({
               .map((item, index) => line(`${severityPrefix(item?.severity)}${describe(item)}`, `r-${index}`)),
           ), 'risks'));
         }
-        if (rows.length > 0) {
+        if (findings.length > 0) {
           sections.push(section(t('appendixFiles'), h(
             'div',
             null,
-            rows.flatMap((row, index) => {
-              const base = row.file === '' ? row.point : `${fileLineLabel(row.file, row.line)} — ${row.point}`;
-              const main = line(`${severityPrefix(row.severity)}${base}`, `f-${index}`);
-              if (row.suggestion === '') return [main];
-              return [main, line(`[${t('suggestionTag')}] ${row.suggestion}`, `fs-${index}`)];
+            findings.flatMap((finding, index) => {
+              if (finding === null || typeof finding !== 'object') return [];
+              const file = typeof finding.file === 'string' ? finding.file : '';
+              const problem = typeof finding.problem === 'string' ? finding.problem : '';
+              const base = file === '' ? problem : `${fileLineLabel(file, finding.line)} — ${problem}`;
+              const main = line(`${severityPrefix(finding.severity)}${base}`, `f-${index}`);
+              if (typeof finding.fix !== 'string' || finding.fix === '') return [main];
+              return [main, line(`[${t('suggestionTag')}] ${finding.fix}`, `fs-${index}`)];
             }),
           ), 'files'));
         }
@@ -1072,7 +975,7 @@ window.__ModuleLoader__.load({
       }
 
       return {
-        FilesPane, PhaseBar, FindingList, findingsOf, cleanCountOf, DiffView, FullFileView,
+        FilesPane, PhaseBar, FindingList, DiffView, FullFileView,
         FileDetailPanel, ChatBox, OverviewPage, ConclusionPage, ConclusionAppendix,
         PublishPreviewSection, WorkspaceCenter,
       };
