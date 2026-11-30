@@ -6,16 +6,51 @@ import { createReviewRunner, userMessage } from '../review-runner.js';
 function fakeRecord(files) {
   return {
     number: 1,
+    round: 1,
     headSha: 'abc',
     pull: { number: 1, repo: 'acme/demo', platform: 'github', title: 't' },
     files: files.map((path) => ({ path })),
-    explanations: new Map(),
+    analyses: new Map(),
+    findings: [],
+    dismissed: [],
     report: null,
     reportUpdatedAt: 0,
     conclusion: null,
-    conclusionAt: 0,
+    conclusionUpdatedAt: 0,
+    rounds: [{
+      round: 1,
+      headSha: 'abc',
+      startedAt: 0,
+      finishedAt: 0,
+      baseline: { round: 0, headSha: '', findings: [], dismissed: [] },
+      snapshots: [],
+      published: [],
+      feedback: null,
+    }],
     run: null,
   };
+}
+
+/** Write the report + frozen conclusion a completed run needs. */
+function completeReview(record) {
+  const at = Date.now();
+  record.report = { summary: '报告', order: [] };
+  record.reportUpdatedAt = at;
+  const conclusion = { summary: '结论', nextSteps: [], entries: null };
+  record.conclusion = conclusion;
+  record.conclusionUpdatedAt = at;
+  const round = record.rounds[record.rounds.length - 1];
+  round.snapshots.push({
+    version: round.snapshots.length + 1,
+    createdAt: at,
+    source: 'model',
+    findings: [],
+    report: record.report,
+    conclusion,
+    verdict: 'pass',
+    coverage: { analyzed: 0, total: 0, unanalyzed: [] },
+    resolutions: [],
+  });
 }
 
 function fakeCtx(onFollowup, whenIdle = async () => {}) {
@@ -101,11 +136,8 @@ test('the runner creates a read-only review agent and sends the task prompt', as
   const prompts = [];
   const ctx = fakeCtx((message) => {
     prompts.push(message.content[0].text);
-    record.explanations.set('src/a.js', { status: 'done', explanation: { issues: [] }, updatedAt: Date.now() });
-    record.report = { verdict: 'pass', summary: '报告', risks: [], order: [], focus: {} };
-    record.reportUpdatedAt = Date.now();
-    record.conclusion = { verdict: 'pass', summary: '结论', blockers: [], suggestions: [], nextSteps: [] };
-    record.conclusionAt = Date.now();
+    record.analyses.set('src/a.js', { status: 'done', updatedAt: Date.now() });
+    completeReview(record);
   });
   await runnerFor(record, ctx).start();
   assert.equal(ctx.created.length, 1);
@@ -134,11 +166,8 @@ test('the task prompt asks for a per-hunk walkthrough on every file analysis', a
   const prompts = [];
   const ctx = fakeCtx((message) => {
     prompts.push(message.content[0].text);
-    record.explanations.set('src/a.js', { status: 'done', explanation: { issues: [] }, updatedAt: Date.now() });
-    record.report = { verdict: 'pass', summary: '报告', risks: [], order: [], focus: {} };
-    record.reportUpdatedAt = Date.now();
-    record.conclusion = { verdict: 'pass', summary: '结论', blockers: [], suggestions: [], nextSteps: [] };
-    record.conclusionAt = Date.now();
+    record.analyses.set('src/a.js', { status: 'done', updatedAt: Date.now() });
+    completeReview(record);
   });
   await runnerFor(record, ctx).start();
   assert.match(prompts[0], /walkthrough/);
@@ -153,11 +182,8 @@ test('the task prompt asks for a readable logic narrative', async () => {
   const prompts = [];
   const ctx = fakeCtx((message) => {
     prompts.push(message.content[0].text);
-    record.explanations.set('src/a.js', { status: 'done', explanation: { issues: [] }, updatedAt: Date.now() });
-    record.report = { verdict: 'pass', summary: '报告', risks: [], order: [], focus: {} };
-    record.reportUpdatedAt = Date.now();
-    record.conclusion = { verdict: 'pass', summary: '结论', blockers: [], suggestions: [], nextSteps: [] };
-    record.conclusionAt = Date.now();
+    record.analyses.set('src/a.js', { status: 'done', updatedAt: Date.now() });
+    completeReview(record);
   });
   await runnerFor(record, ctx).start();
   assert.match(prompts[0], /`logic` 写给读代码的人看/);
@@ -169,43 +195,61 @@ test('the runner exposes the created agent for PR binding', async () => {
   const record = fakeRecord(['src/a.js']);
   const seen = [];
   const ctx = fakeCtx((message) => {
-    record.explanations.set('src/a.js', { status: 'done', explanation: { issues: [] }, updatedAt: Date.now() });
-    record.report = { verdict: 'pass', summary: '报告', risks: [], order: [], focus: {} };
-    record.reportUpdatedAt = Date.now();
-    record.conclusion = { verdict: 'pass', summary: '结论', blockers: [], suggestions: [], nextSteps: [] };
-    record.conclusionAt = Date.now();
+    record.analyses.set('src/a.js', { status: 'done', updatedAt: Date.now() });
+    completeReview(record);
   });
   await runnerFor(record, ctx, {}, { onAgent: (agent) => seen.push(agent.id) }).start();
   assert.equal(seen.length, 1);
   assert.equal(seen[0], record.run.agentSessionId);
 });
 
-test('the task prompt includes the previous conclusion items for re-judgement', async () => {
+test('the task prompt includes the baseline findings, dismissed tombstones and author replies', async () => {
   const record = fakeRecord(['src/a.js']);
   record.round = 2;
-  record.previousRound = {
-    round: 1,
-    items: [
-      { kind: 'blocker', id: 'b-1', file: 'src/a.js', point: '旧问题', line: 3, index: 1 },
-      { kind: 'suggestion', id: 's-2', file: 'src/a.js', point: '旧建议', line: 4, index: 2 },
-    ],
-  };
+  record.rounds.push({
+    round: 2,
+    headSha: 'def',
+    startedAt: 0,
+    finishedAt: 0,
+    baseline: {
+      round: 1,
+      headSha: 'old',
+      findings: [
+        { id: 'f-1', severity: 'block', file: 'src/a.js', problem: '旧问题', line: 3 },
+        { id: 'f-2', severity: 'suggest', file: 'src/a.js', problem: '旧建议', line: 4 },
+      ],
+      dismissed: [
+        { id: 'f-3', severity: 'suggest', file: 'src/b.js', problem: '已否决', line: 5 },
+      ],
+    },
+    snapshots: [],
+    published: [],
+    feedback: {
+      fetchedAt: 1,
+      lastCommentId: 700,
+      comments: [{ id: 700, author: 'dev', createdAt: '', body: '已修复' }],
+    },
+  });
   let prompt = '';
   const ctx = fakeCtx((message) => { prompt = message.content[0].text; });
   await runnerFor(record, ctx, { reviewCoverageRetries: 0 }).start();
-  assert.match(prompt, /上一轮（第 1 轮）结论中的 2 项/);
-  assert.match(prompt, /#1 \[blocker\] src\/a\.js:3 旧问题/);
-  assert.match(prompt, /#2 \[suggestion\] src\/a\.js:4 旧建议/);
-  assert.match(prompt, /已修复的不要列出/);
-  assert.match(prompt, /previousVerdicts/);
-  assert.doesNotMatch(prompt, /baselineVerdicts/);
+  assert.match(prompt, /上一轮（第 1 轮）的 finding/);
+  assert.match(prompt, /- f-1 \[block\] src\/a\.js:3 旧问题/);
+  assert.match(prompt, /- f-2 \[suggest\] src\/a\.js:4 旧建议/);
+  assert.match(prompt, /已被审核人否决/);
+  assert.match(prompt, /- f-3 \[suggest\] src\/b\.js:5 已否决/);
+  assert.match(prompt, /作者对上一份发布评论的回复/);
+  assert.match(prompt, /- dev：已修复/);
+  assert.match(prompt, /resolutions/);
+  assert.match(prompt, /previousFindingId/);
+  assert.match(prompt, /上一轮：第 1 轮，head old/);
 });
 
 test('a same-round retry counts analyses written by the failed attempt', async () => {
   const record = fakeRecord(['src/a.js', 'src/b.js']);
   record.round = 3;
   record.run = { round: 3, headSha: 'abc', status: 'error' };
-  record.explanations.set('src/a.js', { status: 'done', explanation: { issues: [] }, updatedAt: 100 });
+  record.analyses.set('src/a.js', { status: 'done', updatedAt: 100 });
   const ctx = fakeCtx(() => {});
   await runnerFor(record, ctx, { reviewCoverageRetries: 0 }).start();
   assert.equal(record.run.status, 'incomplete');
@@ -217,7 +261,7 @@ test('a same-round retry with a different head re-analyzes every file', async ()
   const record = fakeRecord(['src/a.js']);
   record.round = 3;
   record.run = { round: 3, headSha: 'old-head', status: 'error' };
-  record.explanations.set('src/a.js', { status: 'done', explanation: { issues: [] }, updatedAt: 100 });
+  record.analyses.set('src/a.js', { status: 'done', updatedAt: 100 });
   const ctx = fakeCtx(() => {});
   await runnerFor(record, ctx, { reviewCoverageRetries: 0 }).start();
   assert.deepEqual(record.run.missingFiles, ['src/a.js']);
@@ -228,10 +272,7 @@ test('analyze=false asks only for report and conclusion', async () => {
   const prompts = [];
   const ctx = fakeCtx((message) => {
     prompts.push(message.content[0].text);
-    record.report = { verdict: 'pass', summary: '报告', risks: [], order: [], focus: {} };
-    record.reportUpdatedAt = Date.now();
-    record.conclusion = { verdict: 'pass', summary: '结论', blockers: [], suggestions: [], nextSteps: [] };
-    record.conclusionAt = Date.now();
+    completeReview(record);
   });
   await runnerFor(record, ctx, {}, { analyze: false }).start();
   assert.match(prompts[0], /只写总体报告/);
@@ -297,7 +338,7 @@ test('cancel writes a terminal run status instead of leaving running', async () 
 
 test('a pre-existing analysis does not satisfy this run coverage', async () => {
   const record = fakeRecord(['src/a.js']);
-  record.explanations.set('src/a.js', { status: 'done', explanation: { issues: [{ point: '旧意见' }] }, updatedAt: 100 });
+  record.analyses.set('src/a.js', { status: 'done', updatedAt: 100 });
   const ctx = fakeCtx(() => {});
   await runnerFor(record, ctx, { reviewCoverageRetries: 0 }).start();
   assert.equal(record.run.status, 'incomplete');
@@ -308,11 +349,11 @@ test('a same-round retry still requires fresh report and conclusion', async () =
   const record = fakeRecord(['src/a.js']);
   record.round = 3;
   record.run = { round: 3, headSha: 'abc', status: 'error' };
-  record.explanations.set('src/a.js', { status: 'done', explanation: { issues: [] }, updatedAt: 100 });
+  record.analyses.set('src/a.js', { status: 'done', updatedAt: 100 });
   record.report = { verdict: 'pass', summary: '旧报告', risks: [], order: [], focus: {} };
   record.reportUpdatedAt = 100;
-  record.conclusion = { verdict: 'pass', summary: '旧结论', blockers: [], suggestions: [], nextSteps: [] };
-  record.conclusionAt = 100;
+  record.conclusion = { summary: '旧结论', nextSteps: [], entries: null };
+  record.conclusionUpdatedAt = 100;
   const ctx = fakeCtx(() => {});
   await runnerFor(record, ctx, { reviewCoverageRetries: 0 }).start();
   assert.deepEqual(record.run.missingFiles, []);
@@ -324,7 +365,7 @@ test('a same-round retry restates files missing from the failed attempt', async 
   const record = fakeRecord(['src/a.js', 'src/b.js']);
   record.round = 3;
   record.run = { round: 3, headSha: 'abc', status: 'error', missingFiles: ['src/b.js'] };
-  record.explanations.set('src/a.js', { status: 'done', explanation: { issues: [] }, updatedAt: 100 });
+  record.analyses.set('src/a.js', { status: 'done', updatedAt: 100 });
   const prompts = [];
   const ctx = fakeCtx((message) => { prompts.push(message.content[0].text); });
   await runnerFor(record, ctx, { reviewCoverageRetries: 1 }).start();
@@ -338,8 +379,8 @@ test('a same-round retry still counts a write-failed file as missing', async () 
   const record = fakeRecord(['src/a.js', 'src/b.js']);
   record.round = 3;
   record.run = { round: 3, headSha: 'abc', status: 'error' };
-  record.explanations.set('src/a.js', { status: 'done', explanation: { issues: [] }, updatedAt: 100 });
-  record.explanations.set('src/b.js', { status: 'error', explanation: null, error: 'stale revision', updatedAt: 100 });
+  record.analyses.set('src/a.js', { status: 'done', updatedAt: 100 });
+  record.analyses.set('src/b.js', { status: 'error', error: 'stale revision', updatedAt: 100 });
   const prompts = [];
   const ctx = fakeCtx((message) => { prompts.push(message.content[0].text); });
   await runnerFor(record, ctx, { reviewCoverageRetries: 1 }).start();
@@ -352,7 +393,7 @@ test('a cancelled prior run does not relax coverage', async () => {
   const record = fakeRecord(['src/a.js']);
   record.round = 3;
   record.run = { round: 3, headSha: 'abc', status: 'cancelled' };
-  record.explanations.set('src/a.js', { status: 'done', explanation: { issues: [] }, updatedAt: 100 });
+  record.analyses.set('src/a.js', { status: 'done', updatedAt: 100 });
   const ctx = fakeCtx(() => {});
   await runnerFor(record, ctx, { reviewCoverageRetries: 0 }).start();
   assert.deepEqual(record.run.missingFiles, ['src/a.js']);

@@ -189,6 +189,31 @@ function legacyReview(overrides = {}) {
   };
 }
 
+/** One round with a single frozen snapshot, for publish/re-render tests. */
+function roundWithSnapshot(findings, conclusion, extra = {}) {
+  return {
+    round: 1,
+    headSha: 'abc123',
+    startedAt: 100,
+    finishedAt: 200,
+    baseline: { round: 0, headSha: '', findings: [], dismissed: [] },
+    snapshots: [{
+      version: 1,
+      createdAt: 500,
+      source: 'model',
+      findings,
+      report: { summary: '初步报告', order: [{ file: 'src/a.js', reason: '' }] },
+      conclusion,
+      verdict: findings.some((item) => item.severity === 'block') ? 'block' : 'suggest',
+      coverage: { analyzed: 1, total: 1, unanalyzed: [] },
+      resolutions: [],
+    }],
+    published: [],
+    feedback: null,
+    ...extra,
+  };
+}
+
 function makeRes() {
   return {
     statusCode: 0,
@@ -638,78 +663,64 @@ test('a failed review is retried in the same round, never as a new round', async
   }
 });
 
-test('/feedback reads implementer replies under the previous round without publishing this round', async () => {
-  const previousConclusion = {
-    verdict: 'block',
-    summary: '上一轮结论',
-    blockers: [{ file: 'src/a.js', point: '旧问题', id: 'b-abc123' }],
-    suggestions: [],
-    nextSteps: [],
-  };
-  const previousItems = [
-    { index: 1, kind: 'blocker', file: 'src/a.js', point: '旧问题', id: 'b-abc123', key: 'b-abc123' },
-  ];
-  // Round 1 was published; round 2 is current and has NOT been published.
-  const review = legacyReview({
-    round: 2,
-    conclusion: null,
-    conclusionAt: 0,
-    published: [{ id: 555, url: 'https://git.example/comment/555', round: 1, version: 1, publishedAt: 300, itemCount: 1 }],
-    publishedItems: [],
-    previousRound: { round: 1, headSha: 'abc123', conclusion: previousConclusion, items: previousItems },
-    feedback: null,
-    roundHistory: [
-      {
-        round: 1,
-        headSha: 'abc123',
-        startedAt: 100,
-        finishedAt: 200,
-        conclusions: [{ version: 1, createdAt: 500, source: 'model', conclusion: previousConclusion, coverage: null }],
-        delta: null,
-        feedback: null,
-        publishedIds: [555],
-      },
-      { round: 2, headSha: 'abc123', startedAt: 600, finishedAt: 700, conclusions: [], delta: null, feedback: null, publishedIds: [] },
-    ],
+test('/feedback stores raw implementer replies without calling the model', async () => {
+  const previousFinding = { id: 'f-1', severity: 'block', file: 'src/a.js', line: 3, problem: '旧问题' };
+  const round1 = roundWithSnapshot([], { summary: '上一轮结论', nextSteps: [], entries: null }, {
+    published: [{ id: 555, url: 'https://git.example/comment/555', round: 1, snapshotVersion: 1, includeIds: null, publishedAt: 300, itemCount: 1 }],
   });
+  const round2 = {
+    round: 2,
+    headSha: 'abc123',
+    startedAt: 600,
+    finishedAt: 700,
+    baseline: { round: 1, headSha: 'abc123', findings: [previousFinding], dismissed: [] },
+    snapshots: [],
+    published: [],
+    feedback: null,
+  };
   const comments = [
     { id: 555, user: { login: 'reviewer' }, created_at: '2026-01-01T00:00:00Z', body: '审查评论' },
     { id: 700, user: { login: 'dev' }, created_at: '2026-01-02T00:00:00Z', body: '**已修复** 第 1 条' },
   ];
+  let modelCalls = 0;
   const plugin = await setup({
-    reviews: { 1: review },
+    reviews: { 1: legacyReview({ round: 2, conclusion: null, rounds: [round1, round2], feedback: null }) },
     fetch: async (url) => {
       const target = String(url);
       if (target.includes('/pulls?state=open')) return jsonResponse(200, []);
       if (target.includes('/issues/1/comments')) return jsonResponse(200, comments);
       throw new Error(`unexpected fetch in feedback test: ${target}`);
     },
-    llm: llmFromText(JSON.stringify({
-      items: [{ index: 1, status: 'fixed-claimed', reason: '已修复' }],
-      notes: ['整体看过'],
-    })),
+    llm: (options) => {
+      modelCalls += 1;
+      return llmFromText('{}')(options);
+    },
   });
   try {
     const result = await plugin.call('/pr-review-api/feedback', 'POST', { number: 1 });
     assert.equal(result.status, 200);
-    assert.equal(result.json.parsed, true);
+    assert.equal(result.json.parsed, false);
+    assert.equal(modelCalls, 0, 'feedback never calls the model');
     // Only the implementer's reply is kept, markdown intact for the client renderer.
     assert.equal(result.json.feedback.comments.length, 1);
     assert.equal(result.json.feedback.comments[0].body, '**已修复** 第 1 条');
-    assert.equal(result.json.feedback.states['b-abc123'].status, 'fixed-claimed');
 
     const stored = await plugin.review();
-    assert.equal(stored.round, 2);
-    assert.equal(stored.published.length, 1, 'the current round stays unpublished');
-    assert.equal(stored.feedback.states['b-abc123'].status, 'fixed-claimed');
+    const currentRound = stored.rounds[stored.rounds.length - 1];
+    assert.equal(currentRound.round, 2);
+    assert.equal(currentRound.published.length, 0, 'the current round stays unpublished');
+    assert.equal(stored.feedback.comments[0].body, '**已修复** 第 1 条');
+    assert.equal(stored.feedback.lastCommentId, 700);
+    assert.equal(stored.feedback.states, undefined, 'raw comments are not parsed into states');
   } finally {
     await plugin.dispose();
   }
 });
 
 test('/feedback reports no-previous-review before any comment is published', async () => {
+  const round = roundWithSnapshot([], { summary: '结论', nextSteps: [], entries: null });
   const plugin = await setup({
-    reviews: { 1: legacyReview({ published: [], publishedItems: [], previousRound: null }) },
+    reviews: { 1: legacyReview({ rounds: [round], feedback: null, comment: null }) },
     fetch: async (url) => {
       const target = String(url);
       if (target.includes('/pulls?state=open')) return jsonResponse(200, []);
@@ -1399,7 +1410,16 @@ test('review_get_links returns the PR and latest comment links', async () => {
 });
 
 test('review_publish posts the current conclusion as a PR comment', async () => {
+  const finding = { id: 'f-1', severity: 'block', file: 'src/a.js', line: 3, problem: '必须修' };
+  const conclusion = { summary: '旧结论', nextSteps: ['旧下一步'], entries: null };
   const plugin = await setup({
+    reviews: {
+      1: legacyReview({
+        findings: [finding],
+        conclusion,
+        rounds: [roundWithSnapshot([finding], conclusion)],
+      }),
+    },
     fetch: async (url, init) => {
       const target = String(url);
       if (target.includes('/pulls?state=open')) return jsonResponse(200, []);
@@ -1415,8 +1435,11 @@ test('review_publish posts the current conclusion as a PR comment', async () => 
     assert.match(text, /https:\/\/git\.example\/comment\/901/);
 
     const stored = await plugin.review();
-    assert.ok(stored.published.some((entry) => entry.id === 901));
-    assert.equal(stored.comment.id, 901);
+    const published = stored.published.find((entry) => entry.id === 901);
+    assert.ok(published, 'the publish entry is recorded on the round');
+    assert.equal(published.url, 'https://git.example/comment/901');
+    assert.equal(published.snapshotVersion, 1);
+    assert.equal(published.itemCount, 1);
 
     // The same round/version cannot be published twice without force.
     await assert.rejects(() => plugin.runTool('review_publish'), /已经发布过/);
@@ -1427,24 +1450,68 @@ test('review_publish posts the current conclusion as a PR comment', async () => 
   }
 });
 
+test('review_publish blocks a stale conclusion or incomplete coverage', async () => {
+  const finding = { id: 'f-1', severity: 'block', file: 'src/a.js', line: 3, problem: '必须修' };
+  const conclusion = { summary: '旧结论', nextSteps: [], entries: null };
+  const stale = await setup({
+    reviews: {
+      1: legacyReview({
+        findings: [finding],
+        conclusion,
+        findingsUpdatedAt: 600,
+        rounds: [roundWithSnapshot([finding], conclusion)],
+      }),
+    },
+  });
+  try {
+    await assert.rejects(() => stale.runTool('review_publish'), /结论已过期/);
+  } finally {
+    await stale.dispose();
+  }
+
+  const partial = await setup({
+    reviews: {
+      1: legacyReview({
+        files: [
+          { path: 'src/a.js', previousPath: '', status: 'modified', additions: 1, deletions: 0, changes: 1 },
+          { path: 'src/b.js', previousPath: '', status: 'modified', additions: 1, deletions: 0, changes: 1 },
+        ],
+        findings: [finding],
+        conclusion,
+        rounds: [roundWithSnapshot([finding], conclusion)],
+      }),
+    },
+  });
+  try {
+    await assert.rejects(() => partial.runTool('review_publish'), /审查未完成/);
+  } finally {
+    await partial.dispose();
+  }
+});
+
 
 test('review_publish honours includeIds for a partial comment', async () => {
   const captured = [];
+  const findings = [
+    { id: 'f-keep', severity: 'suggest', file: 'src/a.js', line: 1, problem: '保留的建议' },
+    { id: 'f-drop', severity: 'suggest', file: 'src/a.js', line: 2, problem: '不要发的建议' },
+    { id: 'f-hidden', severity: 'suggest', file: 'src/a.js', line: 3, problem: '已隐藏的建议' },
+  ];
+  const conclusion = {
+    summary: '部分发布测试',
+    nextSteps: ['旧下一步'],
+    entries: [
+      { findingId: 'f-keep' },
+      { findingId: 'f-drop' },
+      { findingId: 'f-hidden', hidden: true },
+    ],
+  };
   const plugin = await setup({
     reviews: {
       1: legacyReview({
-        conclusion: {
-          verdict: 'suggest',
-          summary: '部分发布测试',
-          blockers: [],
-          suggestions: [
-            { point: '保留的建议', file: 'src/a.js', line: 1 },
-            { point: '不要发的建议', file: 'src/a.js', line: 2 },
-          ],
-          nextSteps: ['旧下一步'],
-        },
-        published: [],
-        publishedItems: [],
+        findings,
+        conclusion,
+        rounds: [roundWithSnapshot(findings, conclusion)],
         comment: null,
       }),
     },
@@ -1459,19 +1526,13 @@ test('review_publish honours includeIds for a partial comment', async () => {
     },
   });
   try {
-    const stored = await plugin.review();
-    const [keep] = stored.conclusion.suggestions;
-    assert.ok(typeof keep.id === 'string' && keep.id !== '');
-
-    const roundText = await plugin.runTool('review_get_round', { round: 1 });
-    assert.match(roundText, new RegExp(`\\[${keep.id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\]`));
-
-    const written = await plugin.runTool('review_publish', { includeIds: [keep.id] });
+    const written = await plugin.runTool('review_publish', { includeIds: ['f-keep'] });
     assert.match(written, /已发布审查评论/);
     assert.match(written, /本次仅纳入 1 条勾选条目/);
     assert.equal(captured.length, 1);
     assert.match(captured[0].body, /保留的建议/);
     assert.doesNotMatch(captured[0].body, /不要发的建议/);
+    assert.doesNotMatch(captured[0].body, /已隐藏的建议/);
     assert.match(captured[0].body, /旧下一步/);
 
     // Selecting nothing is rejected instead of publishing an empty review.
@@ -1479,8 +1540,55 @@ test('review_publish honours includeIds for a partial comment', async () => {
       () => plugin.runTool('review_publish', { includeIds: ['missing-id'], force: true }),
       /至少选择一条/,
     );
+    // Hidden entries can never be re-included through includeIds.
+    await assert.rejects(
+      () => plugin.runTool('review_publish', { includeIds: ['f-keep', 'f-hidden'], force: true }),
+      /不能包含已隐藏/,
+    );
   } finally {
     await plugin.dispose();
+  }
+});
+
+test('/comment/preview renders the latest snapshot and blocks a stale conclusion', async () => {
+  const findings = [
+    { id: 'f-1', severity: 'suggest', file: 'src/a.js', line: 1, problem: '可见问题' },
+    { id: 'f-2', severity: 'suggest', file: 'src/a.js', line: 2, problem: '隐藏问题' },
+  ];
+  const conclusion = {
+    summary: '预览测试',
+    nextSteps: ['下一步'],
+    entries: [{ findingId: 'f-1' }, { findingId: 'f-2', hidden: true }],
+  };
+  const plugin = await setup({
+    reviews: { 1: legacyReview({ findings, conclusion, rounds: [roundWithSnapshot(findings, conclusion)] }) },
+  });
+  try {
+    const result = await plugin.call('/pr-review-api/comment/preview', 'POST', { number: 1 });
+    assert.equal(result.status, 200);
+    assert.match(result.json.markdown, /预览测试/);
+    assert.match(result.json.markdown, /可见问题/);
+    assert.doesNotMatch(result.json.markdown, /隐藏问题/);
+    assert.match(result.json.markdown, /下一步/);
+    assert.deepEqual(
+      result.json.items.map((item) => [item.id, item.hidden]),
+      [['f-1', false], ['f-2', true]],
+    );
+  } finally {
+    await plugin.dispose();
+  }
+
+  const stale = await setup({
+    reviews: {
+      1: legacyReview({ findings, conclusion, findingsUpdatedAt: 600, rounds: [roundWithSnapshot(findings, conclusion)] }),
+    },
+  });
+  try {
+    const result = await stale.call('/pr-review-api/comment/preview', 'POST', { number: 1 });
+    assert.equal(result.status, 400);
+    assert.equal(result.json.error.code, 'stale-conclusion');
+  } finally {
+    await stale.dispose();
   }
 });
 

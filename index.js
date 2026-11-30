@@ -29,11 +29,8 @@ import { parseDiff } from './diff.js';
 import {
   buildChatPrompt,
   buildCommentMarkdown,
-  buildFeedbackPrompt,
-  commentItems,
   ensureConclusionIds,
   parseChatReply,
-  parseFeedbackReply,
   callModel,
   findingsOf,
   itemId,
@@ -548,25 +545,6 @@ function sanitizeRoundEntry(entry, index) {
 /** Write feedback on the current round entry. */
 function setCurrentRoundFeedback(record, feedback) {
   currentRoundEntry(record).feedback = feedback ?? null;
-}
-
-/**
- * Copy a conclusion with only the item ids in `includeIds` kept (publish selection).
- * summary/verdict/nextSteps always survive; unknown ids are ignored, so an empty
- * list publishes the summary without any numbered item.
- */
-function filterConclusionItems(conclusion, includeIds) {
-  const allowed = new Set((Array.isArray(includeIds) ? includeIds : []).filter((id) => typeof id === 'string' && id !== ''));
-  const keep = (kind, item) => {
-    if (item === null || typeof item !== 'object') return false;
-    const id = typeof item.id === 'string' && item.id !== '' ? item.id : itemId(kind, item.file, item.point);
-    return allowed.has(id);
-  };
-  return {
-    ...conclusion,
-    blockers: (Array.isArray(conclusion?.blockers) ? conclusion.blockers : []).filter((item) => keep('blocker', item)),
-    suggestions: (Array.isArray(conclusion?.suggestions) ? conclusion.suggestions : []).filter((item) => keep('suggestion', item)),
-  };
 }
 
 export function apply(ctx, config) {
@@ -1654,105 +1632,73 @@ export function apply(ctx, config) {
     },
   });
 
-  /** Publish-selection counts so a partial comment never reads as "no blockers". */
-  function selectionInfo(record, conclusion) {
-    const all = commentItems(record.conclusion ?? null);
-    const kept = commentItems(conclusion ?? null);
-    const countOf = (list, kind) => list.filter((item) => item.kind === kind).length;
-    return {
-      total: all.length,
-      included: kept.length,
-      omittedBlockers: countOf(all, 'blocker') - countOf(kept, 'blocker'),
-      omittedSuggestions: countOf(all, 'suggestion') - countOf(kept, 'suggestion'),
-    };
-  }
-
   /**
-   * Appendix payload for the PR comment: the review content that would otherwise stay in the
-   * panel only (initial risks, per-file findings, reading order, re-review comparison, and the
-   * files that were not analyzed at all).
-   */
-  function commentAppendixOf(record) {
-    const report = record.report ?? {};
-    const severityOf = (value) => (value === 'block' ? 'block' : value === 'suggest' ? 'suggest' : '');
-    const pointOf = (item) => (typeof item?.point === 'string' ? item.point : '');
-    const risks = (Array.isArray(report.risks) ? report.risks : [])
-      .map((item) => ({
-        severity: severityOf(item?.severity),
-        file: typeof item?.file === 'string' ? item.file : '',
-        point: pointOf(item),
-      }))
-      .filter((item) => item.point !== '');
-    const files = [];
-    for (const file of Array.isArray(record.files) ? record.files : []) {
-      const entry = record.analyses.get(file.path);
-      if (entry === undefined || entry.status !== 'done' || entry === null || entry === undefined) continue;
-      const findings = findingsOf(entry);
-      if (findings.length === 0) continue;
-      files.push({ file: file.path, findings });
-    }
-    const order = (Array.isArray(report.order) ? report.order : [])
-      .map((item) => ({
-        file: typeof item?.file === 'string' ? item.file : '',
-        reason: typeof item?.reason === 'string' ? item.reason : '',
-      }))
-      .filter((item) => item.file !== '');
-    const coverage = toolCoverage(record);
-    const unanalyzed = Array.isArray(coverage?.unanalyzed)
-      ? coverage.unanalyzed.filter((file) => typeof file === 'string' && file !== '')
-      : [];
-    return {
-      risks,
-      files,
-      order,
-      unanalyzed,
-    };
-  }
-
-  /** Markdown for a conclusion (defaults to the current one), with no side effects. */
-  /**
-   * Publish the current round's conclusion as one PR comment. Throws a code-tagged error the
-   * route turns into an HTTP status and the tool surfaces to the model. Returns what it posted.
+   * Publish the current round's latest frozen snapshot as one PR comment. Throws a code-tagged
+   * error the route turns into an HTTP status and the tool surfaces to the model.
    */
   async function publishReviewComment(record, options) {
-    if (latestSnapshotOf(record) === null) {
+    const snapshot = latestSnapshotOf(record);
+    if (snapshot === null) {
       throw new HarnessError('请先生成最终结论，再发布审查评论', 'no-conclusion');
     }
     if (record.publishing === true) {
       throw new HarnessError('正在发布评论，请稍候。', 'publishing');
     }
     const round = record.round ?? 1;
-    const version = latestSnapshotOf(record);
-    const versionNumber = version === null ? 0 : (Number(version.version) || 0);
+    const versionNumber = Number(snapshot.version) || 0;
     const alreadyPublished = allPublished(record)
       .some((entry) => (entry.round ?? 1) === round && (Number(entry.snapshotVersion) || 0) === versionNumber);
     if (alreadyPublished && options.force !== true) {
       throw new HarnessError('这一轮的这个结论版本已经发布过；如需再追加一条评论请显式 force。', 'already-published');
     }
+    if (staleOf(record)) {
+      throw new HarnessError('结论已过期：请重新冻结后再发布', 'stale-conclusion');
+    }
+    const coverage = coverageOf(record.analyses, record.files);
+    if (coverage.unanalyzed.length > 0) {
+      throw new HarnessError('审查未完成：仍有未分析文件', 'incomplete-review');
+    }
+    const view = conclusionViewOf(snapshot.conclusion, snapshot.findings, snapshot.report.order);
     const includeIds = Array.isArray(options.includeIds) ? options.includeIds : null;
-    const publishConclusion = includeIds === null ? record.conclusion : filterConclusionItems(record.conclusion, includeIds);
-    const totalItems = commentItems(record.conclusion ?? null).length;
-    if (includeIds !== null && totalItems > 0 && commentItems(publishConclusion).length === 0) {
+    const selected = includeIds === null
+      ? view.all.filter((entry) => entry.hidden !== true)
+      : view.all.filter((entry) => entry.hidden !== true && includeIds.includes(entry.findingId));
+    if (selected.length === 0) {
       throw new HarnessError('请至少选择一条审查意见再发布。', 'empty-selection');
     }
+    const hiddenIds = new Set(view.all.filter((entry) => entry.hidden === true).map((entry) => entry.findingId));
+    if (includeIds !== null && includeIds.some((id) => hiddenIds.has(id))) {
+      throw new HarnessError('includeIds 不能包含已隐藏的条目', 'hidden-selection');
+    }
+    const nonHidden = view.all.filter((entry) => entry.hidden !== true);
+    const markdown = buildCommentMarkdown({
+      verdict: snapshot.verdict,
+      summary: snapshot.conclusion.summary,
+      nextSteps: snapshot.conclusion.nextSteps,
+      blockers: selected.filter((entry) => entry.finding.severity === 'block'),
+      suggestions: selected.filter((entry) => entry.finding.severity === 'suggest'),
+      coverage: snapshot.coverage,
+    }, record.pull, round, {
+      language: commentLanguage(),
+      headSha: record.headSha,
+      version: versionNumber,
+      selection: { total: nonHidden.length, included: selected.length },
+    });
     record.publishing = true;
     try {
       const client = await ensureClient();
-      const items = commentItems(publishConclusion);
-      const markdown = commentMarkdown(record, publishConclusion, { selection: includeIds !== null });
       const result = await client.createComment(record.number, markdown);
       const entry = {
         id: result.id,
         url: typeof result.url === 'string' ? result.url : '',
         round,
         snapshotVersion: versionNumber,
-        includeIds,
+        includeIds: includeIds === null ? null : [...includeIds],
         publishedAt: Date.now(),
-        itemCount: items.length,
+        itemCount: selected.length,
       };
       record.comment = { id: result.id, url: entry.url, publishedAt: entry.publishedAt };
-      const current = currentRoundEntry(record);
-      current.published.push(entry);
+      currentRoundEntry(record).published.push(entry);
       setCurrentRoundFeedback(record, null);
       scheduleSave();
       return { comment: record.comment, published: allPublished(record) };
@@ -1770,18 +1716,26 @@ export function apply(ctx, config) {
     return { pullUrl, latestCommentUrl: published[0]?.url ?? (record.comment?.url ?? '') };
   }
 
-  function commentMarkdown(record, conclusion = record.conclusion, options = {}) {
-    const version = latestSnapshotOf(record);
-    const headSha = typeof record.headSha === 'string' && record.headSha !== ''
-      ? record.headSha
-      : (typeof record.pull?.headSha === 'string' ? record.pull.headSha : '');
-    return buildCommentMarkdown(conclusion, record.pull, record.round ?? 1, {
+  function commentMarkdown(record, snapshot = latestSnapshotOf(record), options = {}) {
+    if (snapshot === null) return '';
+    const view = conclusionViewOf(snapshot.conclusion, snapshot.findings, snapshot.report.order);
+    const includeIds = Array.isArray(options.includeIds) ? options.includeIds : null;
+    const selected = includeIds === null
+      ? view.all.filter((entry) => entry.hidden !== true)
+      : view.all.filter((entry) => entry.hidden !== true && includeIds.includes(entry.findingId));
+    const nonHidden = view.all.filter((entry) => entry.hidden !== true);
+    return buildCommentMarkdown({
+      verdict: snapshot.verdict,
+      summary: snapshot.conclusion.summary,
+      nextSteps: snapshot.conclusion.nextSteps,
+      blockers: selected.filter((entry) => entry.finding.severity === 'block'),
+      suggestions: selected.filter((entry) => entry.finding.severity === 'suggest'),
+      coverage: snapshot.coverage,
+    }, record.pull, record.round, {
       language: commentLanguage(),
-      coverage: toolCoverage(record),
-      headSha,
-      version: version === null ? 0 : (Number(version.version) || 0),
-      selection: options.selection === true ? selectionInfo(record, conclusion) : null,
-      appendix: commentAppendixOf(record),
+      headSha: record.headSha,
+      version: snapshot.version,
+      selection: { total: nonHidden.length, included: selected.length },
     });
   }
 
@@ -1800,23 +1754,29 @@ export function apply(ctx, config) {
         sendError(res, 404, 'not-found', 'review not found');
         return;
       }
-      if (latestSnapshotOf(record) === null) {
+      const snapshot = latestSnapshotOf(record);
+      if (snapshot === null) {
         sendError(res, 400, 'bad-request', '请先生成最终结论，再预览 PR 评论');
         return;
       }
+      if (staleOf(record)) {
+        sendError(res, 400, 'stale-conclusion', '结论已过期：请重新冻结后再预览');
+        return;
+      }
       // Optional publish selection: only the checked item ids go into the markdown.
-      const includeIds = Array.isArray(body?.includeIds) ? body.includeIds : null;
-      const previewConclusion = includeIds === null ? record.conclusion : filterConclusionItems(record.conclusion, includeIds);
-      const items = commentItems(record.conclusion).map((item) => ({
-        id: item.id,
-        kind: item.kind,
-        file: item.file,
-        point: item.point,
-        line: item.line,
+      const includeIds = Array.isArray(body?.includeIds) ? body.includeIds : undefined;
+      const view = conclusionViewOf(snapshot.conclusion, snapshot.findings, snapshot.report.order);
+      const items = view.all.map((entry) => ({
+        id: entry.findingId,
+        kind: entry.finding.severity === 'block' ? 'blocker' : 'suggestion',
+        file: entry.finding.file,
+        point: entry.text,
+        line: entry.finding.line,
+        hidden: entry.hidden === true,
       }));
       sendJson(res, 200, {
         ok: true,
-        markdown: commentMarkdown(record, previewConclusion, { selection: includeIds !== null }),
+        markdown: commentMarkdown(record, snapshot, { includeIds }),
         language: commentLanguage(),
         items,
       });
@@ -1909,19 +1869,7 @@ export function apply(ctx, config) {
       // NOT need to be published first — only an earlier published comment must exist.
       const published = allPublished(record);
       const latest = published.length === 0 ? null : published[published.length - 1];
-      // Re-review feedback is keyed by the current round's baseline findings.
-      const baseline = currentRoundEntry(record).baseline;
-      const previousFindings = Array.isArray(baseline?.findings) ? baseline.findings : [];
-      const items = previousFindings.map((finding, index) => ({
-        index: index + 1,
-        key: finding.id,
-        id: finding.id,
-        kind: finding.severity === 'block' ? 'blocker' : 'suggestion',
-        file: finding.file,
-        point: finding.problem,
-        line: finding.line,
-      }));
-      if (latest === null || items.length === 0) {
+      if (latest === null) {
         sendJson(res, 200, { ok: true, feedback: currentFeedback(record), parsed: false, reason: 'no-previous-review' });
         return;
       }
@@ -1932,44 +1880,26 @@ export function apply(ctx, config) {
       const ourIds = new Set(published.map((entry) => entry.id));
       const candidates = (lastIndex >= 0 ? comments.slice(lastIndex + 1) : [])
         .filter((comment) => comment.body.trim() !== '' && !ourIds.has(comment.id));
-      const knownCommentId = currentFeedback(record)?.lastCommentId ?? 0;
+      const round = currentRoundEntry(record);
+      const knownCommentId = round.feedback?.lastCommentId ?? 0;
       const fresh = candidates.filter((comment) => comment.id > knownCommentId);
       if (fresh.length === 0) {
         sendJson(res, 200, { ok: true, feedback: currentFeedback(record), parsed: false });
         return;
       }
-      const prompt = buildFeedbackPrompt(
-        record.pull ?? { number, title: '', repo: provider.repo, platform: provider.platform },
-        items,
-        fresh,
-        { language: commentLanguage() },
-      );
-      const parsed = parseFeedbackReply(await callModel(ctx, settings, prompt));
-      const states = { ...(currentFeedback(record)?.states ?? {}) };
-      const previousStates = { ...(currentFeedback(record)?.states ?? {}) };
-      for (const item of parsed.states) {
-        const target = items.find((entry) => entry.index === item.index);
-        if (target === undefined) continue;
-        // Feedback is keyed by the stable item id (legacy item key as fallback).
-        const stateKey = typeof target.id === 'string' && target.id !== '' ? target.id : target.key;
-        states[stateKey] = {
-          status: item.status,
-          reason: item.reason,
-          commentId: fresh[fresh.length - 1].id,
-          updatedAt: Date.now(),
-        };
-      }
       const feedback = {
         fetchedAt: Date.now(),
         lastCommentId: fresh.reduce((max, comment) => Math.max(max, comment.id), knownCommentId),
-        comments: fresh.slice(-20).map((comment) => ({ id: comment.id, author: comment.author, createdAt: comment.createdAt, body: comment.body.slice(0, 6000) })),
-        states,
-        previousStates,
-        notes: parsed.notes,
+        comments: fresh.slice(-20).map((comment) => ({
+          id: comment.id,
+          author: comment.author,
+          createdAt: comment.createdAt,
+          body: comment.body.slice(0, 6000),
+        })),
       };
-      setCurrentRoundFeedback(record, feedback);
+      round.feedback = feedback;
       scheduleSave();
-      sendJson(res, 200, { ok: true, feedback: currentFeedback(record), parsed: true });
+      sendJson(res, 200, { ok: true, feedback, parsed: false });
     },
   });
 

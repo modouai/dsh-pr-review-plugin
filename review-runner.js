@@ -28,36 +28,37 @@ function currentRound(record) {
     : null;
 }
 
-/** The previous round's baseline findings: this round's re-review comparison baseline. */
-function baselineOf(record) {
-  const baseline = currentRound(record)?.baseline;
-  const findings = Array.isArray(baseline?.findings) ? baseline.findings : [];
-  if (baseline === undefined || baseline === null || findings.length === 0) return null;
-  return {
-    round: baseline.round,
-    items: findings.map((finding, index) => ({
-      index: index + 1,
-      kind: finding.severity === 'block' ? 'blocker' : 'suggestion',
-      file: finding.file,
-      point: finding.problem,
-      line: finding.line,
-    })),
-  };
+/** The current round's baseline: the previous round's findings and dismissed tombstones. */
+function currentBaseline(record) {
+  const round = record.rounds?.[record.rounds.length - 1];
+  return round?.baseline ?? { round: 0, headSha: '', findings: [], dismissed: [] };
 }
 
 function baselinePrompt(record) {
-  const baseline = baselineOf(record);
-  if (baseline === null) return '';
+  const baseline = currentBaseline(record);
+  if (baseline === null || baseline === undefined || baseline.findings.length === 0) return '';
   const lines = [
-    `上一轮（第 ${baseline.round} 轮）结论中的 ${baseline.items.length} 项：`,
-    ...baseline.items.map((item) => {
-      const kind = item.kind === 'blocker' ? 'blocker' : 'suggestion';
+    `上一轮（第 ${baseline.round} 轮）的 finding：`,
+    ...baseline.findings.map((item) => {
       const line = Number.isInteger(item.line) && item.line > 0 ? `:${item.line}` : '';
-      return `- #${item.index} [${kind}] ${item.file ?? ''}${line} ${item.point}`;
+      return `- ${item.id} [${item.severity}] ${item.file ?? ''}${line} ${item.problem}`;
     }),
-    '写本轮结论时，仍未解决的项要按相同 file/point 保留在这一轮的 blockers/suggestions 里（措辞可以改，但不能遗漏）；已修复的不要列出。',
-    '同时在本轮 `review_update_conclusion` 里传 `previousVerdicts: [{ index, status, evidence }]`；index 对应上面的 #编号。status 只能是 fixed / still-open / undetermined：只有读过当前 head 的代码或测试、确认修复才写 fixed；确认仍存在写 still-open；无法确认写 undetermined（不要默认 still-open）。evidence 写 file:line 或测试名。',
+    '逐项写 resolutions：[{ previousFindingId, status, currentFindingId?, evidence }]。status 只能是 fixed / still-open / undetermined；只有读过当前 head 的代码或测试、确认修复才写 fixed；确认仍存在写 still-open 并用 currentFindingId 链接本轮 finding；无法确认写 undetermined。',
   ];
+  if (baseline.dismissed.length > 0) {
+    lines.push('以下 finding 已被审核人否决，不要重报；除非代码变化让它重新成立，并在 problem 里说明原因：');
+    for (const item of baseline.dismissed) {
+      lines.push(`- ${item.id} [${item.severity}] ${item.file ?? ''}${item.line > 0 ? `:${item.line}` : ''} ${item.problem}`);
+    }
+  }
+  const round = record.rounds?.[record.rounds.length - 1];
+  const feedback = round?.feedback;
+  if (feedback !== null && feedback !== undefined && feedback.comments.length > 0) {
+    lines.push('作者对上一份发布评论的回复（复审时逐项核对）：');
+    for (const comment of feedback.comments.slice(-5)) {
+      lines.push(`- ${comment.author}：${comment.body.slice(0, 300)}`);
+    }
+  }
   return lines.join('\n');
 }
 
