@@ -47,9 +47,11 @@ import { loadPrompt } from './prompts.js';
 import { createReviewRunner } from './review-runner.js';
 import {
   allPublished,
+  conclusionViewOf,
   coverageOf,
   currentFeedback,
   deltaOf,
+  fileVerdictsOf,
   freezeSnapshot,
   latestSnapshotOf,
   staleOf,
@@ -215,9 +217,11 @@ function restoreRun(raw) {
   return run;
 }
 
-/** Serialize one review record for the browser half (no diff text, no Maps, no abort handles). */
+/** Serialize one review record for the browser half: canonical data plus derived views. */
 function serializeReview(record) {
   if (record === undefined) return null;
+  const round = record.rounds?.[record.rounds.length - 1] ?? null;
+  const snapshot = latestSnapshotOf(record);
   return {
     number: record.number,
     status: record.status,
@@ -229,37 +233,30 @@ function serializeReview(record) {
     pull: record.pull,
     files: record.files,
     filesTruncated: record.filesTruncated === true,
-    report: record.report,
     analyses: [...record.analyses.entries()].map(([file, entry]) => ({ file, ...entry })),
-    findings: Array.isArray(record.findings) ? record.findings : [],
-    dismissed: Array.isArray(record.dismissed) ? record.dismissed : [],
-    rounds: Array.isArray(record.rounds) ? record.rounds : [],
-    pullChat: record.pullChat,
-    findingsUpdatedAt: record.findingsUpdatedAt ?? 0,
-    analysesUpdatedAt: record.analysesUpdatedAt ?? 0,
-    reportUpdatedAt: record.reportUpdatedAt ?? 0,
-    conclusionUpdatedAt: record.conclusionUpdatedAt ?? 0,
-    publishing: record.publishing === true,
+    findings: record.findings,
+    dismissed: record.dismissed ?? [],
+    report: record.report,
+    conclusion: record.conclusion,
+    verdict: verdictOf(record.findings),
+    fileVerdicts: fileVerdictsOf(record.findings, record.files),
+    coverage: coverageOf(record.analyses, record.files),
+    conclusionView: conclusionViewOf(record.conclusion, record.findings, record.report?.order ?? []),
+    delta: deltaOf({
+      baselineRound: round?.baseline?.round ?? 0,
+      baselineFindings: round?.baseline?.findings ?? [],
+      resolutions: snapshot?.resolutions ?? [],
+      currentFindings: record.findings,
+    }),
+    stale: staleOf(record),
+    rounds: record.rounds,
     published: allPublished(record),
     feedback: currentFeedback(record),
-    delta: conclusionDeltaOf(record),
-    conclusion: record.conclusion,
-    comment: record.comment ?? null,
+    pullChat: record.pullChat ?? [],
+    publishing: record.publishing === true,
     revision: record.revision ?? 0,
     audit: Array.isArray(record.audit) ? record.audit : [],
   };
-}
-
-/** Current-round delta: the baseline findings resolved by the latest snapshot. */
-function conclusionDeltaOf(record) {
-  const round = currentRoundEntry(record);
-  const snapshot = latestSnapshotOf(record);
-  return deltaOf({
-    baselineRound: round.baseline?.round ?? 0,
-    baselineFindings: Array.isArray(round.baseline?.findings) ? round.baseline.findings : [],
-    resolutions: Array.isArray(snapshot?.resolutions) ? snapshot.resolutions : [],
-    currentFindings: Array.isArray(record.findings) ? record.findings : [],
-  });
 }
 /** A quick status row for the pull list; the final conclusion wins over the initial report. */
 function reviewSummary(record) {
@@ -1975,109 +1972,17 @@ export function apply(ctx, config) {
     return lines.filter((line) => typeof line === 'string' && line.trim() !== '').join('\n');
   }
 
-  /** One conclusion as markdown text (used by the round/report tools). */
-  function conclusionText(conclusion) {
-    if (conclusion === null || conclusion === undefined) return '（该轮还没有结论）';
-    const lines = [
-      `结论：${conclusion.verdict ?? ''}`,
-      `摘要：${conclusion.summary ?? ''}`,
-      (conclusion.blockers ?? []).length === 0 ? '阻塞项：无' : '阻塞项：',
-    ];
-    for (const item of conclusion.blockers ?? []) {
-      const where = [item.file, item.line].filter((value) => value !== undefined && value !== null && value !== '').join(':');
-      const id = typeof item.id === 'string' && item.id !== '' ? `[${item.id}] ` : '';
-      lines.push(`- ${id}${item.title ?? item.point ?? ''}${where === '' ? '' : `（${where}）`}`);
-    }
-    if ((conclusion.suggestions ?? []).length > 0) lines.push('修改建议：');
-    for (const item of conclusion.suggestions ?? []) {
-      const where = [item.file, item.line].filter((value) => value !== undefined && value !== null && value !== '').join(':');
-      const id = typeof item.id === 'string' && item.id !== '' ? `[${item.id}] ` : '';
-      lines.push(`- ${id}${item.title ?? item.point ?? ''}${where === '' ? '' : `（${where}）`}`);
-    }
-    if ((conclusion.nextSteps ?? []).length > 0) {
-      lines.push('下一步：');
-      for (const step of conclusion.nextSteps) lines.push(`- ${step}`);
-    }
-    return toolText(lines);
-  }
-
-  /** One report as markdown text. */
-  function reportText(report) {
-    if (report === null || report === undefined) return '（还没有总体报告）';
-    const lines = [
-      `总体评价：${report.verdict ?? ''}`,
-      `摘要：${report.summary ?? ''}`,
-    ];
-    if (Array.isArray(report.risks) && report.risks.length > 0) {
-      lines.push('总体初筛风险：');
-      for (const risk of report.risks) {
-        const where = typeof risk.file === 'string' && risk.file !== '' ? `（${risk.file}）` : '';
-        lines.push(`- [${risk.severity ?? '?'}] ${risk.point ?? ''}${where}`);
-      }
-    }
-    if (Array.isArray(report.order) && report.order.length > 0) {
-      lines.push('审查顺序：');
-      for (const item of report.order) lines.push(`- ${item.file}${item.reason ? `：${item.reason}` : ''}`);
-    }
-    if (report.focus && typeof report.focus === 'object' && Object.keys(report.focus).length > 0) {
-      lines.push(`审查重点：${JSON.stringify(report.focus)}`);
-    }
-    return toolText(lines);
-  }
-
-  /** Per-file analysis as markdown text. */
-  function analysisText(filePath, entry) {
-    if (entry === undefined) return `${filePath}：还没有分析（尚未请求过逐文件分析）。`;
-    if (entry.status === 'error') return `${filePath}：分析失败（${entry.error ?? '未知错误'}）。`;
-    if (entry.status !== 'done' || entry === null || entry === undefined) {
-      return `${filePath}：分析尚未完成（状态 ${entry.status ?? 'pending'}）。`;
-    }
-    const explanation = entry;
-    const lines = [
-      `文件：${filePath}`,
-      `结论：${explanation.verdict ?? ''} · ${explanation.summary ?? ''}`,
-    ];
-    if (typeof explanation.logic === 'string' && explanation.logic !== '') {
-      lines.push(`代码逻辑：${explanation.logic}`);
-    }
-    const walkthrough = Array.isArray(explanation.walkthrough) ? explanation.walkthrough : [];
-    if (walkthrough.length > 0) {
-      lines.push('逐段分析：');
-      for (const step of walkthrough) {
-        const hunk = Number.isInteger(step?.hunk) && step.hunk > 0 ? `（hunk ${step.hunk}）` : '';
-        const title = typeof step?.title === 'string' && step.title !== '' ? step.title : '段落';
-        const detail = typeof step?.detail === 'string' ? step.detail : '';
-        lines.push(`- ${title}${hunk}：${detail}`);
-      }
-    }
-    const findings = findingsOf(explanation);
-    if (findings.length > 0) {
-      lines.push('审查意见：');
-      for (const item of findings) {
-        const where = item.line > 0 ? `（行 ${item.line}）` : '';
-        const advice = item.suggestion !== '' ? `—— 建议：${item.suggestion}` : '';
-        lines.push(`- [${item.severity}] ${item.point}${where}${advice === '' ? '' : ` ${advice}`}`);
-      }
-    }
-    return toolText(lines);
-  }
-
-  /** One round entry as markdown text. */
-  function roundText(entry) {
-    if (entry === null || entry === undefined) return '（没有这一轮）';
-    const snapshots = Array.isArray(entry.snapshots) ? entry.snapshots : [];
-    const lines = [`第 ${entry.round} 轮 · head ${String(entry.headSha ?? '').slice(0, 8)} · 结论版本 ${snapshots.length} 个`];
-    const latest = snapshots[snapshots.length - 1];
-    if (latest !== undefined) lines.push(conclusionText(latest.conclusion));
-    const states = entry.feedback?.states ?? {};
-    const entries = Object.entries(states);
-    if (entries.length > 0) {
-      lines.push('实现者反馈：');
-      for (const [id, state] of entries) {
-        lines.push(`- ${id}：${state?.status ?? '?'}${state?.reason ? `（${state.reason}）` : ''}`);
-      }
-    }
-    return toolText(lines);
+  /** One report as markdown text: overview plus the whole-PR findings. */
+  function reportText(record) {
+    const report = record.report ?? {};
+    const whole = record.findings.filter((item) => item.file === '');
+    return [
+      `改动概述：${report.summary ?? ''}`,
+      '阅读顺序：',
+      ...(report.order ?? []).map((item) => `- ${item.file}${item.reason ? ` — ${item.reason}` : ''}`),
+      `整体性 findings：${whole.length} 条`,
+      ...whole.map((item) => `- ${item.id} [${item.severity}] ${item.problem}`),
+    ].join('\n');
   }
 
   /** One file's diff text, capped so a tool result cannot flood the conversation. */
@@ -2319,20 +2224,17 @@ export function apply(ctx, config) {
         output: textOutput,
         async execute(args, exec) {
           const record = requireToolReview(exec.agent, args.number);
-          const latest = latestSnapshotOf(record);
-          const coverage = toolCoverage(record);
+          const snapshot = latestSnapshotOf(record);
+          const coverage = coverageOf(record.analyses, record.files);
           return toolText([
             `PR #${record.number} · ${record.pull?.title ?? ''}`,
             `状态：${record.status === 'incomplete' ? '审查未完成' : (record.status ?? '?')}${record.error ? `（${record.error}）` : ''} · 第 ${record.round ?? 1} 轮 · head ${String(record.headSha ?? record.pull?.headSha ?? '').slice(0, 8)}`,
-            `结论：${latestSnapshotOf(record) === null ? '尚未生成' : `${latestSnapshotOf(record)?.verdict ?? verdictOf(record.findings) ?? ''}（v${latest?.version ?? '?'}，${latest?.published === true ? '已发布' : '未发布'}）`}`,
-            `覆盖率：已分析 ${coverage.analyzed ?? 0}/${coverage.total ?? (record.files ?? []).length} 个文件`,
-            `过期：${staleOf(record) ? '结论之后有新的报告/分析改动，需要重审请开新一轮' : '无'}`,
-            `变更文件：${(record.files ?? []).length} 个 · 已发布评论：${allPublished(record).length} 条`,
-            `总览：初筛风险 ${overviewCounts(record).risks} · 逐文件审查意见 ${overviewCounts(record).issues} 条（review_update_overview 可一次改总览）`,
+            `结论：${snapshot === null ? '尚未生成' : `${snapshot.verdict}（v${snapshot.version}，${snapshot.source}）`}`,
+            `当前 verdict：${verdictOf(record.findings)}（由 findings 派生）`,
+            `覆盖率：已分析 ${coverage.analyzed}/${coverage.total} 个文件${coverage.unanalyzed.length > 0 ? `（未分析：${coverage.unanalyzed.join('、')}）` : ''}`,
+            `过期：${staleOf(record) ? '结论之后有新的改动，发布前需要重新冻结' : '无'}`,
+            `findings：${record.findings.length} 条（review_get_findings 可按 file/severity 过滤）`,
             `revision：${record.revision ?? 0}（写入工具必须带回这个值）`,
-            ...(record.run === null || record.run === undefined
-              ? []
-              : [`Agent 审查：${record.run.status}${record.run.error ? `（${record.run.error}）` : ''}${Array.isArray(record.run.reusedFiles) && record.run.reusedFiles.length > 0 ? ` · 沿用 ${record.run.reusedFiles.length} 个文件` : ''}${Array.isArray(record.run.missingFiles) && record.run.missingFiles.length > 0 ? ` · 缺 ${record.run.missingFiles.length} 个文件` : ''}${Array.isArray(record.run.missingSections) && record.run.missingSections.length > 0 ? ` · 缺 ${record.run.missingSections.length} 个收口项` : ''}${record.run.headIsolated === false ? ' · 未隔离 PR head 工作区（可能读到旧代码）' : ''}`]),
           ]);
         },
       },
@@ -2342,7 +2244,7 @@ export function apply(ctx, config) {
         parameters: { type: 'object', additionalProperties: false, properties: { number: numberProperty } },
         output: textOutput,
         async execute(args, exec) {
-          return reportText(requireToolReview(exec.agent, args.number).report);
+          return reportText(requireToolReview(exec.agent, args.number));
         },
       },
       {
@@ -2360,16 +2262,18 @@ export function apply(ctx, config) {
           };
           const sorted = [...files].sort((left, right) => rank(left.path) - rank(right.path));
           const lines = [`变更文件 ${files.length} 个（按审查顺序）：`];
+          const verdicts = fileVerdictsOf(record.findings, files);
           for (const file of sorted) {
             const entry = record.analyses.get(file.path);
+            const count = record.findings.filter((item) => item.file === file.path).length;
             const progress = entry === undefined
               ? '未分析'
               : entry.status === 'done'
-                ? `已分析（${(entry?.issues ?? []).length} 条意见）`
+                ? `已分析（${count} 条 finding）`
                 : entry.status === 'error'
                   ? '分析失败'
                   : '分析中';
-            lines.push(`- ${file.path}（${file.status ?? ''} +${file.additions ?? 0}/-${file.deletions ?? 0}；${progress}）`);
+            lines.push(`- ${file.path}（${verdicts[file.path] ?? ''} · ${file.status ?? ''} +${file.additions ?? 0}/-${file.deletions ?? 0}；${progress}）`);
           }
           return toolText(lines);
         },
@@ -2390,7 +2294,16 @@ export function apply(ctx, config) {
         async execute(args, exec) {
           const record = requireToolReview(exec.agent, args.number);
           if (typeof args.path !== 'string' || args.path === '') throw toolError(TOOL_ERROR.invalidArgs, 'path 不能为空');
-          return analysisText(args.path, record.analyses.get(args.path));
+          const analysis = record.analyses.get(args.path);
+          const findings = record.findings.filter((item) => item.file === args.path);
+          return toolText([
+            `${args.path}：${analysis?.status ?? '未分析'}`,
+            `摘要：${analysis?.summary ?? ''}`,
+            `逻辑：${analysis?.logic ?? ''}`,
+            `walkthrough：${analysis?.walkthrough?.length ?? 0} 段`,
+            `findings：${findings.length} 条`,
+            ...findings.map((item) => `- ${item.id} [${item.severity}] ${item.line > 0 ? `行 ${item.line}：` : ''}${item.problem}${item.fix === '' ? '' : ` —— 修法：${item.fix}`}`),
+          ]);
         },
       },
       {
@@ -2506,37 +2419,89 @@ export function apply(ctx, config) {
       },
       {
         name: 'review_get_round',
-        description: '读取指定轮次的结论与实现者反馈状态。',
+        description: '读取指定轮次的结论与实现者反馈状态；不传 round 时读当前轮。',
         parameters: {
           type: 'object',
           additionalProperties: false,
           properties: { round: { type: 'integer', description: '轮次编号（从 1 开始）。' }, number: numberProperty },
-          required: ['round'],
         },
         output: textOutput,
         async execute(args, exec) {
           const record = requireToolReview(exec.agent, args.number);
-          if (!Number.isInteger(args.round) || args.round <= 0) throw toolError(TOOL_ERROR.invalidArgs, 'round 必须是正整数');
-          const entry = (Array.isArray(record.rounds) ? record.rounds : []).find((item) => item.round === args.round);
-          return roundText(entry);
+          const round = record.rounds.find((entry) => entry.round === (args.round ?? record.round)) ?? currentRoundEntry(record);
+          const snapshot = round.snapshots[round.snapshots.length - 1] ?? null;
+          return toolText([
+            `第 ${round.round} 轮 · head ${round.headSha}`,
+            `baseline：第 ${round.baseline?.round ?? 0} 轮，${round.baseline?.findings?.length ?? 0} 条 finding`,
+            `结论：${snapshot === null ? '无' : `${snapshot.verdict}（v${snapshot.version}，${snapshot.source}）`}`,
+            `resolutions：${snapshot?.resolutions?.length ?? 0} 条`,
+            ...(snapshot?.resolutions ?? []).map((item) => `- ${item.previousFindingId} ${item.status}${item.currentFindingId ? ` -> ${item.currentFindingId}` : ''}${item.evidence ? `（${item.evidence}）` : ''}`),
+            `反馈：${round.feedback?.comments?.length ?? 0} 条`,
+            ...(round.feedback?.comments ?? []).slice(-5).map((item) => `- ${item.author}：${item.body.slice(0, 300)}`),
+          ]);
         },
       },
       {
         name: 'review_get_comments',
-        description: '读取代码平台上该 PR 的评论（含实现者反馈原文，markdown）。',
+        description: '读取代码平台上该 PR 的实现者回复（markdown），优先使用当前轮已缓存的反馈。',
         parameters: { type: 'object', additionalProperties: false, properties: { number: numberProperty } },
         output: textOutput,
         async execute(args, exec) {
           const record = requireToolReview(exec.agent, args.number);
-          const client = await ensureClient();
-          const comments = await client.listIssueComments(record.number);
-          if (!Array.isArray(comments) || comments.length === 0) return '（该 PR 还没有评论）';
+          const round = currentRoundEntry(record);
+          let comments = Array.isArray(round.feedback?.comments) ? round.feedback.comments : null;
+          if (comments === null) {
+            const client = await ensureClient();
+            const fetched = await client.listIssueComments(record.number);
+            const ours = new Set(allPublished(record).map((entry) => entry.id));
+            comments = (Array.isArray(fetched) ? fetched : [])
+              .filter((comment) => typeof comment?.body === 'string' && comment.body.trim() !== '' && !ours.has(comment.id))
+              .slice(-20)
+              .map((comment) => ({
+                id: comment.id,
+                author: comment.author,
+                createdAt: comment.createdAt,
+                body: comment.body.slice(0, 6000),
+              }));
+            setCurrentRoundFeedback(record, {
+              ...(currentFeedback(record) ?? {}),
+              fetchedAt: Date.now(),
+              comments,
+            });
+            scheduleSave();
+          }
+          if (comments.length === 0) return '（暂无作者回复）';
           const lines = [`PR #${record.number} 评论 ${comments.length} 条（从旧到新）：`];
           for (const comment of comments) {
             lines.push(`\n--- ${comment.author ?? '?'} · ${new Date(comment.createdAt ?? 0).toISOString().slice(0, 16)}`);
             lines.push(String(comment.body ?? '').slice(0, 6000));
           }
           return toolText(lines);
+        },
+      },
+      {
+        name: 'review_get_findings',
+        description: '读取当前轮的 finding 清单（带稳定 id），可按 file / severity 过滤；结论 entries 与 resolutions 都引用这里的 id。',
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            file: { type: 'string', description: '只看这个变更文件；整体性问题用空串。' },
+            severity: { type: 'string', enum: ['block', 'suggest'] },
+            number: numberProperty,
+          },
+        },
+        output: textOutput,
+        async execute(args, exec) {
+          const record = requireToolReview(exec.agent, args.number);
+          const list = record.findings.filter((item) => (
+            (args.file === undefined || item.file === args.file)
+            && (args.severity === undefined || item.severity === args.severity)
+          ));
+          return toolText([
+            `findings ${list.length} 条（revision ${record.revision}）：`,
+            ...list.map((item) => `- ${item.id} [${item.severity}] ${item.file === '' ? '' : `${item.file}${item.line > 0 ? `:${item.line}` : ''} — `}${item.problem}`),
+          ]);
         },
       },
     ];

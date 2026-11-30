@@ -735,6 +735,7 @@ test('registers the read-only review tools on the host registry', async () => {
       'review_get_report',
       'review_list_files',
       'review_get_analysis',
+      'review_get_findings',
       'review_get_diff',
       'review_get_file',
       'review_list_rounds',
@@ -762,26 +763,28 @@ test('registers the read-only review tools on the host registry', async () => {
 });
 
 test('review_get and review_list_files read the loaded review', async () => {
-  const plugin = await setup();
+  const plugin = await setup({
+    reviews: {
+      1: newShapeRecord({
+        findings: [{ id: 'f-11112222', file: 'src/a.js', line: 3, severity: 'block', problem: '会崩', fix: '判空' }],
+        report: { summary: '初步报告', order: [{ file: 'src/a.js', reason: '' }] },
+      }),
+    },
+  });
   try {
     const summary = await plugin.runTool('review_get');
     assert.match(summary, /PR #1/);
     assert.match(summary, /第 1 轮/);
     assert.match(summary, /已分析 1\/1/);
-    assert.match(summary, /逐文件审查意见 1 条/);
+    assert.match(summary, /findings：1 条/);
 
     const files = await plugin.runTool('review_list_files');
     assert.match(files, /src\/a\.js/);
-    assert.match(files, /已分析（1 条意见）/);
-    assert.doesNotMatch(files, / \/ 建议/);
+    assert.match(files, /已分析（1 条 finding）/);
 
     const report = await plugin.runTool('review_get_report');
-    assert.match(report, /初步报告/);
-    assert.match(report, /风险一/);
-
-    const analysis = await plugin.runTool('review_get_analysis', { path: 'src/a.js' });
-    assert.match(analysis, /文件分析/);
-    assert.match(analysis, /审查意见/);
+    assert.match(report, /改动概述：初步报告/);
+    assert.match(report, /阅读顺序：/);
   } finally {
     await plugin.dispose();
   }
@@ -790,31 +793,19 @@ test('review_get and review_list_files read the loaded review', async () => {
 test('review_get_analysis renders one findings section with inline suggestions', async () => {
   const plugin = await setup({
     reviews: {
-      1: legacyReview({
-        explanations: [{
-          file: 'src/a.js',
-          status: 'done',
-          error: null,
-          explanation: {
-            verdict: 'suggest',
-            summary: 's',
-            issues: [
-              { severity: 'block', point: '会崩', suggestion: '加判空', line: 3 },
-              { severity: 'suggest', point: '补测试', suggestion: '', line: 0 },
-            ],
-          },
-          chat: [],
-          updatedAt: 150,
-        }],
+      1: newShapeRecord({
+        findings: [
+          { id: 'f-11112222', file: 'src/a.js', line: 3, severity: 'block', problem: '会崩', fix: '加判空' },
+          { id: 'f-33334444', file: 'src/a.js', line: 0, severity: 'suggest', problem: '补测试', fix: '' },
+        ],
       }),
     },
   });
   try {
     const analysis = await plugin.runTool('review_get_analysis', { path: 'src/a.js' });
-    assert.match(analysis, /审查意见：/);
-    assert.match(analysis, /- \[block\] 会崩（行 3） —— 建议：加判空/);
-    assert.match(analysis, /^- \[suggest\] 补测试$/m);
-    assert.doesNotMatch(analysis, /改进建议：/);
+    assert.match(analysis, /findings：2 条/);
+    assert.match(analysis, /- f-11112222 \[block\] 行 3：会崩 —— 修法：加判空/);
+    assert.match(analysis, /^- f-33334444 \[suggest\] 补测试$/m);
   } finally {
     await plugin.dispose();
   }
@@ -1247,17 +1238,27 @@ test('review_update_analysis writes the per-segment walkthrough and keeps it acr
   }
 });
 
-test('review_get_analysis surfaces the walkthrough to the conversation', async () => {
-  const plugin = await setup();
+test('review_get_analysis reports the walkthrough count', async () => {
+  const plugin = await setup({
+    reviews: {
+      1: newShapeRecord({
+        analyses: [{
+          file: 'src/a.js',
+          status: 'done',
+          error: null,
+          summary: '文件分析',
+          logic: '读取配置',
+          walkthrough: [{ title: 'loadConfig：读取配置', detail: '读取环境变量并合并默认值。', hunk: 1 }],
+          chat: [],
+          updatedAt: 1,
+        }],
+      }),
+    },
+  });
   try {
-    await plugin.runTool('review_update_analysis', {
-      path: 'src/a.js',
-      revision: 0,
-      walkthrough: [{ title: 'loadConfig：读取配置', detail: '读取环境变量并合并默认值。', hunk: 1 }],
-    });
     const text = await plugin.runTool('review_get_analysis', { path: 'src/a.js' });
-    assert.match(text, /逐段分析：/);
-    assert.match(text, /loadConfig：读取配置（hunk 1）：读取环境变量并合并默认值。/);
+    assert.match(text, /walkthrough：1 段/);
+    assert.match(text, /逻辑：读取配置/);
   } finally {
     await plugin.dispose();
   }
@@ -2558,7 +2559,7 @@ test('review_update_conclusion persists previous-round verdicts for the conclusi
   }
 });
 
-function newShapeRecord() {
+function newShapeRecord(overrides = {}) {
   return {
     number: 1,
     round: 1,
@@ -2592,6 +2593,7 @@ function newShapeRecord() {
     conclusionUpdatedAt: 0,
     pullChat: [],
     audit: [],
+    ...overrides,
   };
 }
 
@@ -2606,6 +2608,144 @@ test('round entry carries baseline, snapshots, published and feedback', async ()
     assert.equal(view.rounds[0].feedback, null);
     assert.deepEqual(view.analyses.map((entry) => entry.file), ['src/a.js']);
     assert.deepEqual(view.findings, []);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test('serializeReview sends derived verdict, fileVerdicts, coverage and conclusionView', async () => {
+  const record = {
+    number: 1,
+    status: 'done',
+    headSha: 'abc',
+    startedAt: 1,
+    finishedAt: 2,
+    error: null,
+    pull: { number: 1, title: 't', body: 'b', headSha: 'abc' },
+    files: [{ path: 'src/a.js' }, { path: 'src/b.js' }],
+    filesTruncated: false,
+    analyses: [
+      { file: 'src/a.js', status: 'done', error: null, summary: 's', logic: 'l', walkthrough: [], chat: [], updatedAt: 1 },
+    ],
+    findings: [
+      { id: 'f-1', file: 'src/a.js', line: 3, severity: 'block', problem: '会崩', fix: '判空' },
+      { id: 'f-2', file: 'src/b.js', line: 9, severity: 'suggest', problem: '补测试', fix: '' },
+    ],
+    report: { summary: 'digest', order: [{ file: 'src/a.js', reason: 'entry' }, { file: 'src/b.js', reason: '' }] },
+    conclusion: { summary: 'final', nextSteps: ['next'], entries: null },
+    dismissed: [],
+    rounds: [{
+      round: 1,
+      headSha: 'abc',
+      startedAt: 1,
+      finishedAt: 2,
+      baseline: { round: 0, headSha: '', findings: [], dismissed: [] },
+      snapshots: [],
+      published: [],
+      feedback: null,
+    }],
+    findingsUpdatedAt: 2,
+    analysesUpdatedAt: 1,
+    reportUpdatedAt: 1,
+    conclusionUpdatedAt: 2,
+    revision: 4,
+    audit: [],
+    pullChat: [],
+    publishing: false,
+  };
+  const harness = await setup({ reviews: { 1: record } });
+  try {
+    const view = await harness.review(1);
+    assert.equal(view.verdict, 'block');
+    assert.deepEqual(view.fileVerdicts, { 'src/a.js': 'block', 'src/b.js': 'suggest' });
+    assert.deepEqual(view.coverage, { analyzed: 1, total: 2, unanalyzed: ['src/b.js'] });
+    assert.equal(view.conclusionView.verdict, 'block');
+    assert.deepEqual(view.conclusionView.blockers.map((item) => item.finding.id), ['f-1']);
+    assert.deepEqual(view.conclusionView.suggestions.map((item) => item.finding.id), ['f-2']);
+    assert.equal(view.stale, false);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test('review_get reports derived verdict, coverage and stale', async () => {
+  const harness = await setup({
+    reviews: {
+      1: newShapeRecord({
+        files: [{ path: 'src/a.js' }, { path: 'src/b.js' }],
+        analyses: [{ file: 'src/a.js', status: 'done', error: null, summary: 's', logic: 'l', walkthrough: [], chat: [], updatedAt: 1 }],
+        findings: [{ id: 'f-11112222', file: 'src/a.js', line: 3, severity: 'block', problem: '会崩', fix: '判空' }],
+      }),
+    },
+  });
+  try {
+    const text = await harness.runTool('review_get', { number: 1 });
+    assert.match(text, /block/);
+    assert.match(text, /1\/2/);
+    assert.match(text, /src\/b\.js/);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test('review_get_findings returns stable ids and filters by severity', async () => {
+  const harness = await setup({
+    reviews: {
+      1: newShapeRecord({
+        files: [{ path: 'src/a.js' }],
+        findings: [
+          { id: 'f-11112222', file: 'src/a.js', line: 3, severity: 'block', problem: '会崩', fix: '判空' },
+          { id: 'f-33334444', file: 'src/a.js', line: 9, severity: 'suggest', problem: '补测试', fix: '' },
+        ],
+      }),
+    },
+  });
+  try {
+    const text = await harness.runTool('review_get_findings', { number: 1, severity: 'block' });
+    assert.match(text, /f-[0-9a-f]{8}/);
+    assert.match(text, /会崩/);
+    assert.doesNotMatch(text, /补测试/);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test('review_get_round returns snapshot, resolutions and feedback', async () => {
+  const harness = await setup({
+    reviews: {
+      1: newShapeRecord({
+        files: [{ path: 'src/a.js' }],
+        findings: [{ id: 'f-11112222', file: 'src/a.js', line: 3, severity: 'block', problem: '会崩', fix: '判空' }],
+        rounds: [{
+          round: 1,
+          headSha: 'abc12345',
+          startedAt: 1,
+          finishedAt: 2,
+          baseline: { round: 0, headSha: '', findings: [], dismissed: [] },
+          snapshots: [{
+            version: 1,
+            createdAt: 5,
+            source: 'model',
+            findings: [],
+            report: { summary: '', order: [] },
+            conclusion: { summary: '', nextSteps: [], entries: null },
+            verdict: 'block',
+            coverage: { analyzed: 1, total: 1, unanalyzed: [] },
+            resolutions: [{ previousFindingId: 'f-11112222', status: 'fixed', evidence: '已判空' }],
+          }],
+          published: [],
+          feedback: { comments: [{ id: 7, author: 'dev', createdAt: 6, body: '已修复' }] },
+        }],
+      }),
+    },
+  });
+  try {
+    const text = await harness.runTool('review_get_round', { number: 1, round: 1 });
+    assert.match(text, /第 1 轮/);
+    assert.match(text, /v1/);
+    assert.match(text, /resolutions：1 条/);
+    assert.match(text, /f-11112222 fixed（已判空）/);
+    assert.match(text, /反馈：1 条/);
   } finally {
     await harness.dispose();
   }
