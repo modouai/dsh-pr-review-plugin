@@ -6,6 +6,7 @@
 import { randomUUID } from 'node:crypto';
 
 import { renderPrompt } from './prompts.js';
+import { latestSnapshotOf } from './review-model.js';
 
 export function userMessage(text) {
   return {
@@ -20,12 +21,28 @@ function allFiles(record) {
   return (Array.isArray(record.files) ? record.files : []).map((file) => file.path);
 }
 
-/** The previous round's conclusion items: this round's re-review comparison baseline. */
+/** The current round is the last entry of the ascending round list. */
+function currentRound(record) {
+  return Array.isArray(record.rounds) && record.rounds.length > 0
+    ? record.rounds[record.rounds.length - 1]
+    : null;
+}
+
+/** The previous round's baseline findings: this round's re-review comparison baseline. */
 function baselineOf(record) {
-  const previous = record.previousRound;
-  const items = previous !== null && previous !== undefined && Array.isArray(previous.items) ? previous.items : [];
-  if (previous === null || previous === undefined || items.length === 0) return null;
-  return { round: previous.round, items };
+  const baseline = currentRound(record)?.baseline;
+  const findings = Array.isArray(baseline?.findings) ? baseline.findings : [];
+  if (baseline === undefined || baseline === null || findings.length === 0) return null;
+  return {
+    round: baseline.round,
+    items: findings.map((finding, index) => ({
+      index: index + 1,
+      kind: finding.severity === 'block' ? 'blocker' : 'suggestion',
+      file: finding.file,
+      point: finding.problem,
+      line: finding.line,
+    })),
+  };
 }
 
 function baselinePrompt(record) {
@@ -51,9 +68,12 @@ function taskPrompt(record, cwd, analyzeFiles, cwdNote, retryNote = '') {
     pullNumber: record.pull?.number ?? record.number,
     repo: record.pull?.repo ?? '',
     headSha: record.headSha ?? record.pull?.headSha ?? '',
-    previousSection: record.previousRound === null || record.previousRound === undefined
-      ? '这是首轮审查，没有上一轮结论。'
-      : `上一轮：第 ${record.previousRound.round} 轮，head ${record.previousRound.headSha || '（未知）'}。复审时先调用 \`review_get_incremental_diff\` 查看上一轮 head 到本轮 head 的增量改动，再逐项核对上一轮结论。`,
+    previousSection: (() => {
+      const baseline = currentRound(record)?.baseline;
+      return baseline === undefined || baseline === null || !(Number.isInteger(baseline.round) && baseline.round > 0)
+        ? '这是首轮审查，没有上一轮结论。'
+        : `上一轮：第 ${baseline.round} 轮，head ${baseline.headSha || '（未知）'}。复审时先调用 \`review_get_incremental_diff\` 查看上一轮 head 到本轮 head 的增量改动，再逐项核对上一轮结论。`;
+    })(),
     cwd,
     cwdNote: typeof cwdNote === 'string' && cwdNote !== '' ? cwdNote : '本轮工作区已检出 PR head。',
     scope,
@@ -87,7 +107,7 @@ function missingSectionsOf(record, beforeReportAt, beforeConclusionAt) {
   if (record.report === null || record.report === undefined || (record.reportUpdatedAt ?? 0) <= beforeReportAt) {
     missing.push('总体报告（review_update_report）');
   }
-  if (record.conclusion === null || record.conclusion === undefined || (record.conclusionAt ?? 0) <= beforeConclusionAt) {
+  if (latestSnapshotOf(record) === null || (record.conclusionUpdatedAt ?? 0) <= beforeConclusionAt) {
     missing.push('最终结论（review_update_conclusion）');
   }
   return missing;
@@ -96,7 +116,7 @@ function missingSectionsOf(record, beforeReportAt, beforeConclusionAt) {
 function failedFilesOf(record) {
   const failed = [];
   for (const path of allFiles(record)) {
-    const entry = record.explanations?.get(path);
+    const entry = record.analyses?.get(path);
     if (entry?.status === 'error') {
       failed.push({ path, error: typeof entry.error === 'string' && entry.error !== '' ? entry.error : '写回失败' });
     }
@@ -126,17 +146,17 @@ function gapPrompt(files, sections, failed = []) {
 /** Files with a completed analysis from the previous attempt in this same round. */
 function reusedFilesOf(record) {
   return allFiles(record).filter((path) => {
-    const entry = record.explanations?.get(path);
-    return entry?.status === 'done' && entry.explanation !== null && entry.explanation !== undefined;
+    const entry = record.analyses?.get(path);
+    return entry?.status === 'done';
   });
 }
 
 function missingFilesOf(record, before, reused = new Set()) {
   return allFiles(record).filter((path) => {
     if (reused.has(path)) return false;
-    const entry = record.explanations?.get(path);
+    const entry = record.analyses?.get(path);
     // Missing and write-failed entries are both gaps; reuse only applies to status 'done'.
-    if (entry === undefined || entry.status !== 'done' || entry.explanation === null || entry.explanation === undefined) return true;
+    if (entry === undefined || entry.status !== 'done') return true;
     // A file analyzed in an earlier round is not evidence for this run. Only a write that
     // lands after the run starts (updatedAt increased) satisfies coverage.
     const updated = typeof entry.updatedAt === 'number' ? entry.updatedAt : 0;
@@ -307,9 +327,9 @@ export function createReviewRunner({ ctx, settings, record, selection, cwd, anal
       activeRun.reusedFiles = reusedFiles;
       const before = sameRoundRetry
         ? new Map()
-        : new Map(allFiles(record).map((path) => [path, record.explanations?.get(path)?.updatedAt ?? 0]));
+        : new Map(allFiles(record).map((path) => [path, record.analyses?.get(path)?.updatedAt ?? 0]));
       const beforeReportAt = record.reportUpdatedAt ?? 0;
-      const beforeConclusionAt = record.conclusionAt ?? 0;
+      const beforeConclusionAt = record.conclusionUpdatedAt ?? 0;
       let retryNote = '';
       if (sameRoundRetry) {
         const previousMissing = Array.isArray(previousRun.missingFiles) ? previousRun.missingFiles : [];

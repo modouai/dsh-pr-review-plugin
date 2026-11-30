@@ -31,8 +31,6 @@ import {
   buildCommentMarkdown,
   buildFeedbackPrompt,
   commentItems,
-  compareComments,
-  conclusionCoverage,
   ensureConclusionIds,
   parseChatReply,
   parseFeedbackReply,
@@ -47,6 +45,16 @@ import {
 } from './llm.js';
 import { loadPrompt } from './prompts.js';
 import { createReviewRunner } from './review-runner.js';
+import {
+  allPublished,
+  coverageOf,
+  currentFeedback,
+  deltaOf,
+  freezeSnapshot,
+  latestSnapshotOf,
+  staleOf,
+  verdictOf,
+} from './review-model.js';
 
 /** Cordis function-plugin name. */
 export const name = 'pr-review';
@@ -222,27 +230,19 @@ function serializeReview(record) {
     files: record.files,
     filesTruncated: record.filesTruncated === true,
     report: record.report,
-    explanations: [...record.explanations.entries()].map(([filePath, entry]) => ({
-      file: filePath,
-      status: entry.status,
-      error: entry.error,
-      explanation: entry.explanation,
-      chat: entry.chat,
-      updatedAt: entry.updatedAt ?? 0,
-    })),
+    analyses: [...record.analyses.entries()].map(([file, entry]) => ({ file, ...entry })),
+    findings: Array.isArray(record.findings) ? record.findings : [],
+    dismissed: Array.isArray(record.dismissed) ? record.dismissed : [],
+    rounds: Array.isArray(record.rounds) ? record.rounds : [],
     pullChat: record.pullChat,
+    findingsUpdatedAt: record.findingsUpdatedAt ?? 0,
+    analysesUpdatedAt: record.analysesUpdatedAt ?? 0,
     reportUpdatedAt: record.reportUpdatedAt ?? 0,
-    conclusionEditedAt: record.conclusionEditedAt ?? 0,
-    round: record.round ?? 1,
-    roundHistory: Array.isArray(record.roundHistory) ? record.roundHistory : [],
-    humanItemIds: Array.isArray(record.humanItemIds) ? record.humanItemIds : [],
-    coverage: record.coverage ?? null,
+    conclusionUpdatedAt: record.conclusionUpdatedAt ?? 0,
     publishing: record.publishing === true,
-    published: record.published ?? [],
-    publishedItems: record.publishedItems ?? [],
-    feedback: record.feedback ?? null,
+    published: allPublished(record),
+    feedback: currentFeedback(record),
     delta: conclusionDeltaOf(record),
-    conclusionAt: record.conclusionAt ?? 0,
     conclusion: record.conclusion,
     comment: record.comment ?? null,
     revision: record.revision ?? 0,
@@ -250,57 +250,16 @@ function serializeReview(record) {
   };
 }
 
-/**
- * Conclusion-level re-review comparison: the previous round's conclusion items
- * (blockers + suggestions) versus this round's conclusion. This is the count users see in
- * the panel; per-file findings stay as detail. An item still present (by id or similar text)
- * is still open; only an explicit `fixed` verdict resolves it.
- */
+/** Current-round delta: the baseline findings resolved by the latest snapshot. */
 function conclusionDeltaOf(record) {
-  const previous = record.previousRound;
-  const previousItems = previous !== null && previous !== undefined && Array.isArray(previous.items) ? previous.items : [];
-  if (previous === null || previous === undefined || previousItems.length === 0) return null;
-  const currentItems = commentItems(record.conclusion ?? null);
-  if (currentItems.length === 0) {
-    return {
-      baselineRound: previous.round,
-      resolved: [],
-      stillOpen: [],
-      undetermined: [],
-      pending: previousItems.map((item) => ({ file: item.file, point: item.point, kind: item.kind, line: item.line })),
-    };
-  }
-  const compared = compareComments(previousItems, currentItems);
-  const matched = new Set(compared.stillOpen.map((item) => item.index));
-  const version = latestConclusionVersionOf(record);
-  const verdicts = new Map(
-    (Array.isArray(version?.previousVerdicts) ? version.previousVerdicts : [])
-      .map((item) => [item.index, item.status]),
-  );
-  const currentById = new Map(currentItems.map((item) => [item.id, item]));
-  const resolved = [];
-  const stillOpen = [];
-  const undetermined = [];
-  for (const item of previousItems) {
-    const verdict = verdicts.get(item.index);
-    const previousItem = { file: item.file, point: item.point, kind: item.kind, line: item.line };
-    if (verdict === 'fixed') {
-      resolved.push(previousItem);
-      continue;
-    }
-    if (verdict === 'still-open' || matched.has(item.index)) {
-      const current = item.id !== undefined ? currentById.get(item.id) : undefined;
-      stillOpen.push({
-        previous: previousItem,
-        current: current === undefined
-          ? undefined
-          : { file: current.file, point: current.point, kind: item.kind, line: current.line },
-      });
-      continue;
-    }
-    undetermined.push(previousItem);
-  }
-  return { baselineRound: previous.round, resolved, stillOpen, undetermined, pending: [] };
+  const round = currentRoundEntry(record);
+  const snapshot = latestSnapshotOf(record);
+  return deltaOf({
+    baselineRound: round.baseline?.round ?? 0,
+    baselineFindings: Array.isArray(round.baseline?.findings) ? round.baseline.findings : [],
+    resolutions: Array.isArray(snapshot?.resolutions) ? snapshot.resolutions : [],
+    currentFindings: Array.isArray(record.findings) ? record.findings : [],
+  });
 }
 /** A quick status row for the pull list; the final conclusion wins over the initial report. */
 function reviewSummary(record) {
@@ -308,7 +267,7 @@ function reviewSummary(record) {
   return {
     status: record.status,
     headSha: record.headSha,
-    verdict: record.conclusion?.verdict ?? record.report?.verdict ?? null,
+    verdict: latestSnapshotOf(record)?.verdict ?? verdictOf(record.findings),
     updatedAt: record.finishedAt ?? record.startedAt ?? 0,
   };
 }
@@ -325,7 +284,7 @@ function applyOverviewOps(record, ops, onReportTouched) {
   const report = record.report;
   if (report === null || report === undefined) return [];
   // Work on a copy so earlier history versions stay immutable.
-  const working = record.conclusion === null || record.conclusion === undefined
+  const working = latestSnapshotOf(record) === null
     ? null
     : ensureConclusionIds(cloneJson(record.conclusion));
   const listFor = (target) => {
@@ -404,11 +363,7 @@ function applyOverviewOps(record, ops, onReportTouched) {
     if (touchedRisk) record.reportUpdatedAt = Date.now();
     if (touchedConclusion && working !== null) {
       record.conclusion = working;
-      pushConclusionVersion(record, 'human', working, record.coverage ?? null);
-      record.conclusionEditedAt = Date.now();
-      const ids = new Set(Array.isArray(record.humanItemIds) ? record.humanItemIds : []);
-      for (const id of touchedIds) if (typeof id === 'string' && id !== '') ids.add(id);
-      record.humanItemIds = [...ids];
+      pushConclusionVersion(record, 'human', working);
     }
     if (touchedRisk && typeof onReportTouched === 'function') onReportTouched(record);
   }
@@ -475,128 +430,100 @@ function cloneJson(value) {
   return value === undefined ? null : JSON.parse(JSON.stringify(value));
 }
 
-/** Build one round entry of the permanent conclusion history. */
+/** Build one round entry: baseline, snapshots, published comments and author feedback. */
 function makeRoundEntry(round, headSha, startedAt) {
   return {
     round,
     headSha: typeof headSha === 'string' ? headSha : '',
     startedAt: startedAt ?? Date.now(),
     finishedAt: 0,
-    conclusions: [],
+    baseline: { round: 0, headSha: '', findings: [], dismissed: [] },
+    snapshots: [],
+    published: [],
     feedback: null,
-    publishedIds: [],
   };
-}
-
-/** The permanent round history; a legacy record without one gets a synthesized single round. */
-function roundHistoryOf(record) {
-  if (!Array.isArray(record.roundHistory) || record.roundHistory.length === 0) {
-    const round = Number.isFinite(record.round) && record.round > 0 ? record.round : 1;
-    const conclusion = record.conclusion ?? null;
-    record.roundHistory = [{
-      round,
-      headSha: typeof record.headSha === 'string' ? record.headSha : '',
-      startedAt: record.startedAt ?? 0,
-      finishedAt: record.finishedAt ?? 0,
-      conclusions: conclusion === null ? [] : [{
-        version: 1,
-        createdAt: record.conclusionAt || record.finishedAt || record.startedAt || Date.now(),
-        source: 'model',
-        conclusion,
-        coverage: record.coverage ?? null,
-      }],
-      feedback: record.feedback ?? null,
-      publishedIds: (Array.isArray(record.published) ? record.published : [])
-        .filter((entry) => (entry.round ?? round) === round && typeof entry.id === 'number')
-        .map((entry) => entry.id),
-    }];
-  }
-  return record.roundHistory;
 }
 
 /** The current round is always the last entry (ascending history). */
 function currentRoundEntry(record) {
-  const history = roundHistoryOf(record);
-  return history[history.length - 1];
+  if (!Array.isArray(record.rounds) || record.rounds.length === 0) {
+    record.rounds = [makeRoundEntry(Number(record.round) || 1, record.headSha ?? '', record.startedAt ?? 0)];
+  }
+  return record.rounds[record.rounds.length - 1];
 }
 
-/** Newest conclusion version of the current round (null before the first generation). */
-function latestConclusionVersionOf(record) {
-  const round = currentRoundEntry(record);
-  return round.conclusions.length === 0 ? null : round.conclusions[round.conclusions.length - 1];
+/** Copy the newest snapshot's live conclusion back onto the record's working fields. */
+function syncTopLevelFromSnapshot(record) {
+  const snapshot = latestSnapshotOf(record);
+  record.conclusion = snapshot === null ? { summary: '', nextSteps: [], entries: null } : cloneJson(snapshot.conclusion);
+  record.conclusionUpdatedAt = snapshot === null ? 0 : snapshot.createdAt;
+  record.round = currentRoundEntry(record).round;
+  return currentRoundEntry(record);
 }
 
-/** Copy the current round's newest conclusion back onto the legacy top-level fields. */
-function syncTopLevelFromHistory(record) {
-  const round = currentRoundEntry(record);
-  record.round = round.round;
-  record.feedback = round.feedback ?? null;
-  const version = round.conclusions.length === 0 ? null : round.conclusions[round.conclusions.length - 1];
-  record.conclusion = version === null ? null : version.conclusion;
-  record.conclusionAt = version === null ? 0 : (version.createdAt ?? 0);
-  record.coverage = version === null ? null : (version.coverage ?? null);
-  return round;
-}
-
-/** Append one conclusion version to the current round (model generation or human edit). */
-function pushConclusionVersion(record, source, conclusion, coverage, previousVerdicts) {
+/** Freeze the live state as a new snapshot of the current round (model generation or human edit). */
+function pushConclusionVersion(record, source, conclusion, coverage) {
   if (conclusion === null || conclusion === undefined) return null;
   const round = currentRoundEntry(record);
-  const previous = round.conclusions.length === 0 ? null : round.conclusions[round.conclusions.length - 1];
-  const version = {
-    version: previous === null ? 1 : (Number(previous.version) || round.conclusions.length) + 1,
-    createdAt: Date.now(),
-    source: source === 'human' ? 'human' : 'model',
-    conclusion: cloneJson(conclusion),
-    coverage: coverage === undefined ? (previous?.coverage ?? null) : cloneJson(coverage),
-    // Human edits that do not touch the re-review verdicts inherit the last judgement.
-    previousVerdicts: (() => {
-      const inherited = previousVerdicts === undefined ? previous?.previousVerdicts : previousVerdicts;
-      return Array.isArray(inherited) && inherited.length > 0 ? cloneJson(inherited) : null;
-    })(),
-  };
-  round.conclusions.push(version);
-  record.conclusion = version.conclusion;
-  record.conclusionAt = version.createdAt;
-  record.coverage = version.coverage;
+  const previous = latestSnapshotOf(record);
+  const snapshot = freezeSnapshot({
+    findings: record.findings,
+    report: record.report,
+    conclusion,
+    coverage: coverage === undefined ? (previous?.coverage ?? null) : coverage,
+    resolutions: previous?.resolutions ?? [],
+    source,
+    previousVersion: previous,
+  });
+  round.snapshots.push(snapshot);
+  record.conclusion = cloneJson(snapshot.conclusion);
+  record.conclusionUpdatedAt = snapshot.createdAt;
   record.round = round.round;
-  return version;
+  return snapshot;
 }
 
 /** One persisted round entry, tolerating missing or older fields. */
 function sanitizeRoundEntry(entry, index) {
   const round = Number.isFinite(entry?.round) && entry.round > 0 ? entry.round : index + 1;
-  const conclusions = (Array.isArray(entry?.conclusions) ? entry.conclusions : [])
-    .filter((version) => version !== null && typeof version === 'object' && version.conclusion !== null && typeof version.conclusion === 'object')
-    .map((version, versionIndex) => ({
-      version: Number.isFinite(version.version) && version.version > 0 ? version.version : versionIndex + 1,
-      createdAt: Number.isFinite(version.createdAt) ? version.createdAt : 0,
-      source: version.source === 'human' ? 'human' : 'model',
-      conclusion: ensureConclusionIds(version.conclusion),
-      coverage: version.coverage ?? null,
-      previousVerdicts: Array.isArray(version.previousVerdicts)
-        ? version.previousVerdicts
-          .filter((item) => item !== null && typeof item === 'object'
-            && Number.isInteger(item.index) && item.index >= 1
-            && (item.status === 'fixed' || item.status === 'still-open' || item.status === 'undetermined'))
-          .map((item) => ({ index: item.index, status: item.status }))
-        : null,
+  const snapshots = (Array.isArray(entry?.snapshots) ? entry.snapshots : [])
+    .filter((item) => item !== null && typeof item === 'object' && Array.isArray(item.findings))
+    .map((item, itemIndex) => ({
+      version: Number.isFinite(item.version) && item.version > 0 ? item.version : itemIndex + 1,
+      createdAt: Number.isFinite(item.createdAt) ? item.createdAt : 0,
+      source: item.source === 'human' ? 'human' : 'model',
+      findings: item.findings,
+      report: item.report ?? { summary: '', order: [] },
+      conclusion: item.conclusion ?? { summary: '', nextSteps: [], entries: null },
+      verdict: ['block', 'suggest', 'pass'].includes(item.verdict) ? item.verdict : 'pass',
+      coverage: item.coverage ?? { analyzed: 0, total: 0, unanalyzed: [] },
+      resolutions: Array.isArray(item.resolutions) ? item.resolutions : [],
+    }));
+  const published = (Array.isArray(entry?.published) ? entry.published : [])
+    .filter((item) => item !== null && typeof item === 'object' && Number.isFinite(item.id))
+    .map((item) => ({
+      id: item.id,
+      url: typeof item.url === 'string' ? item.url : '',
+      round: item.round ?? round,
+      snapshotVersion: Number.isFinite(item.snapshotVersion) ? item.snapshotVersion : 1,
+      includeIds: Array.isArray(item.includeIds) ? item.includeIds : null,
+      publishedAt: item.publishedAt ?? 0,
+      itemCount: item.itemCount ?? 0,
     }));
   return {
     round,
     headSha: typeof entry?.headSha === 'string' ? entry.headSha : '',
     startedAt: Number.isFinite(entry?.startedAt) ? entry.startedAt : 0,
     finishedAt: Number.isFinite(entry?.finishedAt) ? entry.finishedAt : 0,
-    conclusions,
+    baseline: entry?.baseline ?? { round: 0, headSha: '', findings: [], dismissed: [] },
+    snapshots,
+    published,
     feedback: entry?.feedback ?? null,
-    publishedIds: Array.isArray(entry?.publishedIds) ? entry.publishedIds.filter((id) => typeof id === 'number') : [],
   };
 }
 
-/** Write feedback on both the top-level field and the current round entry. */
+/** Write feedback on the current round entry. */
 function setCurrentRoundFeedback(record, feedback) {
   currentRoundEntry(record).feedback = feedback ?? null;
-  record.feedback = feedback ?? null;
 }
 
 /**
@@ -701,22 +628,6 @@ export function apply(ctx, config) {
     return settings.commentLanguage === 'en' ? 'en' : 'zh';
   }
 
-  /** Newest report/explanation time the current conclusion has not caught up with. */
-  function latestContextAt(record) {
-    let latest = record.reportUpdatedAt ?? 0;
-    for (const entry of record.explanations.values()) {
-      if (entry.status === 'done') latest = Math.max(latest, entry.updatedAt ?? 0);
-    }
-    return latest;
-  }
-
-  /** A conclusion older than the newest report/explanation edit is stale. */
-  function isStale(record) {
-    const version = latestConclusionVersionOf(record);
-    const createdAt = version === null ? 0 : (version.createdAt ?? 0);
-    return createdAt < latestContextAt(record);
-  }
-
   /** Map an origin host to the platform whose API it speaks. */
   function platformForHost(host) {
     const value = String(host ?? '').toLowerCase();
@@ -818,50 +729,22 @@ export function apply(ctx, config) {
     }, 800);
   }
 
+  /** Persist the Map-shaped analysis table as an array; everything else is JSON-ready. */
+  function persistedRecord(record) {
+    return {
+      ...record,
+      analyses: [...record.analyses.entries()].map(([file, entry]) => ({ file, ...entry })),
+    };
+  }
+
   /** Serialize the lightweight review state (no diff text). */
   function buildCachePayload() {
-    const payload = { savedAt: Date.now(), reviews: {} };
+    const payload = { version: 2, savedAt: Date.now(), reviews: {} };
     for (const [number, record] of state.reviews) {
       // Persist reviewing records too: the partial round is marked stale on restore, but
       // dropping the whole record would lose its history and conclusion if the app restarts
       // mid-review.
-      payload.reviews[number] = {
-        number: record.number,
-        status: record.status,
-        headSha: record.headSha,
-        startedAt: record.startedAt,
-        finishedAt: record.finishedAt,
-        error: record.error,
-        run: sanitizeRun(record.run),
-        pull: record.pull,
-        files: record.files,
-        filesTruncated: record.filesTruncated === true,
-        report: record.report,
-        explanations: [...record.explanations.entries()].map(([filePath, entry]) => ({
-          file: filePath,
-          status: entry.status,
-          error: entry.error,
-          explanation: entry.explanation,
-          chat: entry.chat,
-          updatedAt: entry.updatedAt,
-        })),
-        pullChat: record.pullChat,
-        reportUpdatedAt: record.reportUpdatedAt ?? 0,
-        conclusionEditedAt: record.conclusionEditedAt ?? 0,
-        round: record.round ?? 1,
-        roundHistory: record.roundHistory ?? [],
-        humanItemIds: record.humanItemIds ?? [],
-        coverage: record.coverage ?? null,
-        published: record.published ?? [],
-        publishedItems: record.publishedItems ?? [],
-        feedback: record.feedback ?? null,
-        previousRound: record.previousRound ?? null,
-        conclusionAt: record.conclusionAt ?? 0,
-        conclusion: record.conclusion,
-        comment: record.comment ?? null,
-        revision: record.revision ?? 0,
-        audit: Array.isArray(record.audit) ? record.audit : [],
-      };
+      payload.reviews[number] = persistedRecord(record);
     }
     return payload;
   }
@@ -928,103 +811,50 @@ export function apply(ctx, config) {
     }
   }
 
-  /**
-   * Rebuild one persisted review record, tolerating missing or older fields.
-   * Returns null when the entry has no usable number.
-   */
+  /** Rebuild one persisted record; old-shape caches are ignored. */
   function restoreReviewRecord(saved, key) {
-    const explanations = new Map();
-    for (const entry of Array.isArray(saved.explanations) ? saved.explanations : []) {
-      if (typeof entry?.file !== 'string') continue;
-      explanations.set(entry.file, {
-        status: entry.status ?? 'done',
-        error: entry.error ?? null,
-        // Normalize on restore: legacy caches carry a separate `suggestions` list, which
-        // normalizeExplanation folds into `issues` (severity 'suggest') in place.
-        explanation: entry.explanation === null || entry.explanation === undefined
-          ? null
-          : normalizeExplanation(entry.explanation),
-        chat: Array.isArray(entry.chat) ? entry.chat : [],
-        updatedAt: entry.updatedAt ?? 0,
-      });
-    }
+    if (saved === null || typeof saved !== 'object') return null;
+    if (!Array.isArray(saved.findings) || !Array.isArray(saved.analyses) || !Array.isArray(saved.rounds)) return null;
     const number = Number(saved.number ?? key);
-    if (!Number.isFinite(number)) return null;
-    const interrupted = saved.status === 'reviewing';
-    const record = {
+    if (!Number.isInteger(number) || number <= 0) return null;
+    const analyses = new Map();
+    for (const entry of saved.analyses) {
+      if (typeof entry?.file !== 'string') continue;
+      const { file, ...rest } = entry;
+      analyses.set(file, rest);
+    }
+    return {
       number,
-      // A review in flight at shutdown is an interrupted error, not a stale-success state:
-      // the poll's error retry can pick it up again without a manual new round.
-      status: interrupted ? 'error' : (saved.status ?? 'done'),
-      // A failed review keeps no head marker, so the next poll retries it.
-      headSha: saved.status === 'error' ? '' : (saved.headSha ?? ''),
+      round: saved.round ?? 1,
+      status: saved.status === 'reviewing' ? 'error' : (saved.status ?? 'done'),
       startedAt: saved.startedAt ?? 0,
       finishedAt: saved.finishedAt ?? 0,
-      error: interrupted ? '应用重启，上一轮审查中断。' : (saved.error ?? null),
+      headSha: saved.status === 'error' ? '' : (saved.headSha ?? ''),
+      error: saved.status === 'reviewing' ? '应用重启，上一轮审查中断。' : (saved.error ?? null),
       pull: saved.pull ?? null,
       files: Array.isArray(saved.files) ? saved.files : [],
       filesTruncated: saved.filesTruncated === true,
-      report: saved.report ?? null,
-      explanations,
-      pullChat: Array.isArray(saved.pullChat) ? saved.pullChat : [],
+      analyses,
+      findings: Array.isArray(saved.findings) ? saved.findings : [],
+      report: saved.report ?? { summary: '', order: [] },
+      conclusion: saved.conclusion ?? { summary: '', nextSteps: [], entries: null },
+      dismissed: Array.isArray(saved.dismissed) ? saved.dismissed : [],
+      rounds: Array.isArray(saved.rounds) && saved.rounds.length > 0
+        ? saved.rounds.map((entry, index) => sanitizeRoundEntry(entry, index))
+        : [makeRoundEntry(Number(saved.round) || 1, saved.headSha ?? '', saved.startedAt ?? 0)],
+      revision: Number.isInteger(saved.revision) && saved.revision >= 0 ? saved.revision : 0,
+      findingsUpdatedAt: saved.findingsUpdatedAt ?? 0,
+      analysesUpdatedAt: saved.analysesUpdatedAt ?? 0,
       reportUpdatedAt: saved.reportUpdatedAt ?? 0,
-      conclusionEditedAt: saved.conclusionEditedAt ?? 0,
-      round: saved.round ?? 1,
-      published: (Array.isArray(saved.published) ? saved.published : []).map((entry) => ({
-        ...entry,
-        version: Number.isFinite(entry?.version) ? entry.version : 0,
-      })),
-      publishedItems: Array.isArray(saved.publishedItems) ? saved.publishedItems : [],
-      feedback: saved.feedback ?? null,
-      previousRound: saved.previousRound ?? null,
-      conclusionAt: saved.conclusionAt ?? 0,
-      conclusion: saved.conclusion ?? null,
+      conclusionUpdatedAt: saved.conclusionUpdatedAt ?? 0,
+      pullChat: Array.isArray(saved.pullChat) ? saved.pullChat : [],
       comment: saved.comment ?? null,
-      humanItemIds: Array.isArray(saved.humanItemIds)
-        ? saved.humanItemIds.filter((id) => typeof id === 'string' && id !== '')
-        : [],
-      coverage: saved.coverage ?? null,
-      roundHistory: [],
       publishing: false,
       diffFiles: undefined,
-      revision: Number.isInteger(saved.revision) && saved.revision >= 0 ? saved.revision : 0,
-      audit: Array.isArray(saved.audit) ? saved.audit.filter((item) => item !== null && typeof item === 'object') : [],
+      fileContents: undefined,
       run: restoreRun(saved.run),
+      audit: Array.isArray(saved.audit) ? saved.audit.filter((item) => item !== null && typeof item === 'object') : [],
     };
-    if (Array.isArray(saved.roundHistory) && saved.roundHistory.length > 0) {
-      record.roundHistory = saved.roundHistory.map((entry, index) => sanitizeRoundEntry(entry, index));
-    } else {
-      // Legacy cache: synthesize the single round it had so the history starts non-empty.
-      const legacyRound = Number.isFinite(record.round) && record.round > 0 ? record.round : 1;
-      record.roundHistory = [sanitizeRoundEntry({
-        round: legacyRound,
-        headSha: record.headSha,
-        startedAt: record.startedAt,
-        finishedAt: record.finishedAt,
-        conclusions: record.conclusion === null || record.conclusion === undefined
-          ? []
-          : [{
-              version: 1,
-              createdAt: record.conclusionAt || record.finishedAt || record.startedAt || Date.now(),
-              source: 'model',
-              conclusion: record.conclusion,
-              coverage: record.coverage ?? null,
-            }],
-        feedback: record.feedback ?? null,
-        publishedIds: record.published
-          .filter((entry) => (entry.round ?? legacyRound) === legacyRound && typeof entry.id === 'number')
-          .map((entry) => entry.id),
-      }, 0)];
-    }
-    // Legacy published items get the same stable ids the current commentItems() would use.
-    record.publishedItems = record.publishedItems.map((item) => (
-      item !== null && typeof item === 'object' && (typeof item.id !== 'string' || item.id === '')
-        ? { ...item, id: itemId(item.kind, item.file, item.point) }
-        : item
-    ));
-    const current = syncTopLevelFromHistory(record);
-    record.round = current.round;
-    return record;
   }
 
   async function loadCache() {
@@ -1147,7 +977,7 @@ export function apply(ctx, config) {
       .filter(([number, record]) => record.status !== 'reviewing'
         && record.run?.status !== 'running'
         && !agentRuns.has(number)
-        && (record.published ?? []).length === 0)
+        && allPublished(record).length === 0)
       .sort((left, right) => (left[1].finishedAt ?? 0) - (right[1].finishedAt ?? 0));
     let pruned = 0;
     for (const [number, record] of candidates) {
@@ -1207,7 +1037,7 @@ export function apply(ctx, config) {
 
   // ---------- review pipeline ----------
 
-  /** A brand-new record shell for round 1; runReview fills it in. */
+  /** A brand-new record shell for round 1; the agent run fills it in. */
   function newReviewRecord(number, now) {
     const record = {
       number,
@@ -1220,63 +1050,55 @@ export function apply(ctx, config) {
       pull: null,
       files: [],
       filesTruncated: false,
-      report: null,
-      explanations: new Map(),
-      pullChat: [],
+      analyses: new Map(),
+      findings: [],
+      report: { summary: '', order: [] },
+      conclusion: { summary: '', nextSteps: [], entries: null },
+      dismissed: [],
+      rounds: [],
+      findingsUpdatedAt: 0,
+      analysesUpdatedAt: 0,
       reportUpdatedAt: 0,
-      conclusionEditedAt: 0,
-      conclusionAt: 0,
-      conclusion: null,
+      conclusionUpdatedAt: 0,
+      pullChat: [],
       comment: null,
-      published: [],
-      publishedItems: [],
-      feedback: null,
-      humanItemIds: [],
-      coverage: null,
-      roundHistory: [],
       publishing: false,
       diffFiles: undefined,
+      fileContents: undefined,
       run: null,
+      audit: [],
+      revision: 0,
     };
-    const round = roundHistoryOf(record)[0];
-    round.startedAt = now;
-    round.headSha = '';
+    record.rounds = [makeRoundEntry(1, '', now)];
     return record;
   }
 
-  /**
-   * Start a new round on an existing record: keep the previous conclusion (and its items)
-   * available for the implementer-feedback flow, then clear every per-round field.
-   */
+  /** Start a new round: freeze the previous live findings as the baseline, clear the working fields. */
   function rollNewRound(record, now) {
-    const history = roundHistoryOf(record);
-    const previousRoundEntry = history[history.length - 1];
-    const previousVersion = latestConclusionVersionOf(record);
-    const previousItems = previousVersion === null ? [] : commentItems(previousVersion.conclusion);
-    record.previousRound = previousVersion === null ? null : {
-      round: previousRoundEntry.round,
-      headSha: previousRoundEntry.headSha || record.headSha || '',
-      conclusion: cloneJson(previousVersion.conclusion),
-      items: previousItems.length > 0
-        ? previousItems
-        : (Array.isArray(record.publishedItems) ? record.publishedItems : []),
+    const previous = currentRoundEntry(record);
+    const baseline = {
+      round: previous.round,
+      headSha: previous.headSha || record.headSha || '',
+      findings: cloneJson(record.findings),
+      dismissed: cloneJson(record.dismissed),
     };
-    history.push(makeRoundEntry(previousRoundEntry.round + 1, '', now));
-    record.round = previousRoundEntry.round + 1;
-    record.report = null;
-    record.explanations = new Map();
+    record.rounds.push(makeRoundEntry(previous.round + 1, '', now));
+    const next = currentRoundEntry(record);
+    next.baseline = baseline;
+    record.round = next.round;
+    record.analyses = new Map();
+    record.findings = [];
+    record.report = { summary: '', order: [] };
+    record.conclusion = { summary: '', nextSteps: [], entries: null };
+    record.findingsUpdatedAt = 0;
+    record.analysesUpdatedAt = 0;
+    record.reportUpdatedAt = 0;
+    record.conclusionUpdatedAt = 0;
     record.filesTruncated = false;
     record.pullChat = [];
-    record.reportUpdatedAt = 0;
-    record.conclusionEditedAt = 0;
-    record.conclusionAt = 0;
-    record.conclusion = null;
     record.comment = null;
-    record.publishedItems = [];
-    record.feedback = null;
-    record.humanItemIds = [];
-    record.coverage = null;
     record.run = null;
+    // `dismissed` is PR-level memory and survives the round.
   }
 
   /** Create the record shell and kick off the report; safe to call repeatedly. */
@@ -1566,12 +1388,12 @@ export function apply(ctx, config) {
     const record = state.reviews.get(number);
     if (record === undefined) throw new Error('该 PR 还没有审查记录，请先审查。');
     const file = filePath === '' ? null : (record.files ?? []).find((item) => item.path === filePath) ?? { path: filePath, status: 'changed', additions: 0, deletions: 0 };
-    const entry = filePath === '' ? null : (record.explanations.get(filePath) ?? null);
+    const entry = filePath === '' ? null : (record.analyses.get(filePath) ?? null);
     const history = entry === null ? record.pullChat : entry.chat;
     const prompt = buildChatPrompt(
       record.pull ?? { number, title: '', repo: provider.repo, platform: provider.platform },
       file,
-      entry?.explanation ?? null,
+      entry ?? null,
       record.report,
       history,
       question,
@@ -1586,14 +1408,14 @@ export function apply(ctx, config) {
     } else {
       entry.chat.push({ role: 'user', text: question }, { role: 'assistant', text: answer });
       entry.updatedAt = Date.now();
-      if (entry.explanation !== null && entry.explanation !== undefined && ops.length > 0) {
-        const result = applyFindingOps(entry.explanation, ops);
+      if (entry !== null && entry !== undefined && ops.length > 0) {
+        const result = applyFindingOps(entry, ops);
         if (result.applied.length > 0) {
           // No in-tree write path produces the legacy `suggestions` key any more, but the
           // write-back still drops it: a stale out-of-tree cache must not fold straight back
           // on the next read and double every number the chat prompt shows.
-          const { suggestions: _legacy, ...explanation } = entry.explanation;
-          entry.explanation = { ...explanation, issues: result.list };
+          const { suggestions: _legacy, ...explanation } = entry;
+          entry = { ...explanation, issues: result.list };
           applied = result.applied;
         }
       }
@@ -1836,9 +1658,9 @@ export function apply(ctx, config) {
       .filter((item) => item.point !== '');
     const files = [];
     for (const file of Array.isArray(record.files) ? record.files : []) {
-      const entry = record.explanations.get(file.path);
-      if (entry === undefined || entry.status !== 'done' || entry.explanation === null || entry.explanation === undefined) continue;
-      const findings = findingsOf(entry.explanation);
+      const entry = record.analyses.get(file.path);
+      if (entry === undefined || entry.status !== 'done' || entry === null || entry === undefined) continue;
+      const findings = findingsOf(entry);
       if (findings.length === 0) continue;
       files.push({ file: file.path, findings });
     }
@@ -1848,7 +1670,7 @@ export function apply(ctx, config) {
         reason: typeof item?.reason === 'string' ? item.reason : '',
       }))
       .filter((item) => item.file !== '');
-    const coverage = record.coverage ?? null;
+    const coverage = toolCoverage(record);
     const unanalyzed = Array.isArray(coverage?.unanalyzed)
       ? coverage.unanalyzed.filter((file) => typeof file === 'string' && file !== '')
       : [];
@@ -1866,17 +1688,17 @@ export function apply(ctx, config) {
    * route turns into an HTTP status and the tool surfaces to the model. Returns what it posted.
    */
   async function publishReviewComment(record, options) {
-    if (record.conclusion === null || record.conclusion === undefined) {
+    if (latestSnapshotOf(record) === null) {
       throw new HarnessError('请先生成最终结论，再发布审查评论', 'no-conclusion');
     }
     if (record.publishing === true) {
       throw new HarnessError('正在发布评论，请稍候。', 'publishing');
     }
     const round = record.round ?? 1;
-    const version = latestConclusionVersionOf(record);
+    const version = latestSnapshotOf(record);
     const versionNumber = version === null ? 0 : (Number(version.version) || 0);
-    const alreadyPublished = (Array.isArray(record.published) ? record.published : [])
-      .some((entry) => (entry.round ?? 1) === round && (Number(entry.version) || 0) === versionNumber);
+    const alreadyPublished = allPublished(record)
+      .some((entry) => (entry.round ?? 1) === round && (Number(entry.snapshotVersion) || 0) === versionNumber);
     if (alreadyPublished && options.force !== true) {
       throw new HarnessError('这一轮的这个结论版本已经发布过；如需再追加一条评论请显式 force。', 'already-published');
     }
@@ -1896,20 +1718,17 @@ export function apply(ctx, config) {
         id: result.id,
         url: typeof result.url === 'string' ? result.url : '',
         round,
-        version: versionNumber,
+        snapshotVersion: versionNumber,
+        includeIds,
         publishedAt: Date.now(),
         itemCount: items.length,
       };
       record.comment = { id: result.id, url: entry.url, publishedAt: entry.publishedAt };
-      record.published = Array.isArray(record.published) ? record.published : [];
-      record.published.push(entry);
       const current = currentRoundEntry(record);
-      if (!Array.isArray(current.publishedIds)) current.publishedIds = [];
-      current.publishedIds.push(entry.id);
-      record.publishedItems = items;
+      current.published.push(entry);
       setCurrentRoundFeedback(record, null);
       scheduleSave();
-      return { comment: record.comment, published: record.published };
+      return { comment: record.comment, published: allPublished(record) };
     } finally {
       record.publishing = false;
     }
@@ -1918,20 +1737,20 @@ export function apply(ctx, config) {
   /** PR page and published-comment links for the "open on the platform" actions. */
   function reviewLinksOf(record) {
     const pullUrl = typeof record.pull?.url === 'string' ? record.pull.url : '';
-    const published = [...(Array.isArray(record.published) ? record.published : [])]
+    const published = [...allPublished(record)]
       .filter((entry) => typeof entry.url === 'string' && entry.url !== '')
       .sort((left, right) => (right.publishedAt ?? 0) - (left.publishedAt ?? 0));
     return { pullUrl, latestCommentUrl: published[0]?.url ?? (record.comment?.url ?? '') };
   }
 
   function commentMarkdown(record, conclusion = record.conclusion, options = {}) {
-    const version = latestConclusionVersionOf(record);
+    const version = latestSnapshotOf(record);
     const headSha = typeof record.headSha === 'string' && record.headSha !== ''
       ? record.headSha
       : (typeof record.pull?.headSha === 'string' ? record.pull.headSha : '');
     return buildCommentMarkdown(conclusion, record.pull, record.round ?? 1, {
       language: commentLanguage(),
-      coverage: record.coverage ?? null,
+      coverage: toolCoverage(record),
       headSha,
       version: version === null ? 0 : (Number(version.version) || 0),
       selection: options.selection === true ? selectionInfo(record, conclusion) : null,
@@ -1954,7 +1773,7 @@ export function apply(ctx, config) {
         sendError(res, 404, 'not-found', 'review not found');
         return;
       }
-      if (record.conclusion === null || record.conclusion === undefined) {
+      if (latestSnapshotOf(record) === null) {
         sendError(res, 400, 'bad-request', '请先生成最终结论，再预览 PR 评论');
         return;
       }
@@ -2025,16 +1844,22 @@ export function apply(ctx, config) {
       // Feedback answers the review comment of the round before this one: the implementer
       // replies to what we published for the previous round. The current round therefore does
       // NOT need to be published first — only an earlier published comment must exist.
-      const published = Array.isArray(record.published) ? record.published : [];
+      const published = allPublished(record);
       const latest = published.length === 0 ? null : published[published.length - 1];
-      const roundPublished = latest !== null && (latest.round ?? 1) === (record.round ?? 1);
-      const previousItems = Array.isArray(record.previousRound?.items) ? record.previousRound.items : [];
-      const storedItems = Array.isArray(record.publishedItems) ? record.publishedItems : [];
-      // Match the items to the anchored comment: this round's own items when it has been
-      // published, otherwise the previous round's conclusion items.
-      const items = roundPublished ? storedItems : (previousItems.length > 0 ? previousItems : storedItems);
+      // Re-review feedback is keyed by the current round's baseline findings.
+      const baseline = currentRoundEntry(record).baseline;
+      const previousFindings = Array.isArray(baseline?.findings) ? baseline.findings : [];
+      const items = previousFindings.map((finding, index) => ({
+        index: index + 1,
+        key: finding.id,
+        id: finding.id,
+        kind: finding.severity === 'block' ? 'blocker' : 'suggestion',
+        file: finding.file,
+        point: finding.problem,
+        line: finding.line,
+      }));
       if (latest === null || items.length === 0) {
-        sendJson(res, 200, { ok: true, feedback: record.feedback ?? null, parsed: false, reason: 'no-previous-review' });
+        sendJson(res, 200, { ok: true, feedback: currentFeedback(record), parsed: false, reason: 'no-previous-review' });
         return;
       }
       const client = await ensureClient();
@@ -2044,10 +1869,10 @@ export function apply(ctx, config) {
       const ourIds = new Set(published.map((entry) => entry.id));
       const candidates = (lastIndex >= 0 ? comments.slice(lastIndex + 1) : [])
         .filter((comment) => comment.body.trim() !== '' && !ourIds.has(comment.id));
-      const knownCommentId = record.feedback?.lastCommentId ?? 0;
+      const knownCommentId = currentFeedback(record)?.lastCommentId ?? 0;
       const fresh = candidates.filter((comment) => comment.id > knownCommentId);
       if (fresh.length === 0) {
-        sendJson(res, 200, { ok: true, feedback: record.feedback ?? null, parsed: false });
+        sendJson(res, 200, { ok: true, feedback: currentFeedback(record), parsed: false });
         return;
       }
       const prompt = buildFeedbackPrompt(
@@ -2057,8 +1882,8 @@ export function apply(ctx, config) {
         { language: commentLanguage() },
       );
       const parsed = parseFeedbackReply(await callModel(ctx, settings, prompt));
-      const states = { ...(record.feedback?.states ?? {}) };
-      const previousStates = { ...(record.feedback?.states ?? {}) };
+      const states = { ...(currentFeedback(record)?.states ?? {}) };
+      const previousStates = { ...(currentFeedback(record)?.states ?? {}) };
       for (const item of parsed.states) {
         const target = items.find((entry) => entry.index === item.index);
         if (target === undefined) continue;
@@ -2081,7 +1906,7 @@ export function apply(ctx, config) {
       };
       setCurrentRoundFeedback(record, feedback);
       scheduleSave();
-      sendJson(res, 200, { ok: true, feedback: record.feedback, parsed: true });
+      sendJson(res, 200, { ok: true, feedback: currentFeedback(record), parsed: true });
     },
   });
 
@@ -2145,11 +1970,10 @@ export function apply(ctx, config) {
     return typeof sessionId === 'string' && sessionId !== '' && agentSessionId(agent) === sessionId;
   }
 
-  /** Coverage of the current round; recomputed when the persisted record has none. */
+  /** Coverage of the current round, derived from the analysis table. */
   function toolCoverage(record) {
-    if (record.coverage !== null && record.coverage !== undefined) return record.coverage;
     const files = Array.isArray(record.files) ? record.files.map((file) => file.path) : [];
-    return conclusionCoverage(record.explanations ?? new Map(), files);
+    return coverageOf(record.analyses ?? new Map(), files);
   }
 
   /** Model-facing text from lines, dropping the empty ones. */
@@ -2211,10 +2035,10 @@ export function apply(ctx, config) {
   function analysisText(filePath, entry) {
     if (entry === undefined) return `${filePath}：还没有分析（尚未请求过逐文件分析）。`;
     if (entry.status === 'error') return `${filePath}：分析失败（${entry.error ?? '未知错误'}）。`;
-    if (entry.status !== 'done' || entry.explanation === null || entry.explanation === undefined) {
+    if (entry.status !== 'done' || entry === null || entry === undefined) {
       return `${filePath}：分析尚未完成（状态 ${entry.status ?? 'pending'}）。`;
     }
-    const explanation = entry.explanation;
+    const explanation = entry;
     const lines = [
       `文件：${filePath}`,
       `结论：${explanation.verdict ?? ''} · ${explanation.summary ?? ''}`,
@@ -2247,8 +2071,9 @@ export function apply(ctx, config) {
   /** One round entry as markdown text. */
   function roundText(entry) {
     if (entry === null || entry === undefined) return '（没有这一轮）';
-    const lines = [`第 ${entry.round} 轮 · head ${String(entry.headSha ?? '').slice(0, 8)} · 结论版本 ${(entry.conclusions ?? []).length} 个`];
-    const latest = (entry.conclusions ?? [])[entry.conclusions.length - 1];
+    const snapshots = Array.isArray(entry.snapshots) ? entry.snapshots : [];
+    const lines = [`第 ${entry.round} 轮 · head ${String(entry.headSha ?? '').slice(0, 8)} · 结论版本 ${snapshots.length} 个`];
+    const latest = snapshots[snapshots.length - 1];
     if (latest !== undefined) lines.push(conclusionText(latest.conclusion));
     const states = entry.feedback?.states ?? {};
     const entries = Object.entries(states);
@@ -2332,21 +2157,21 @@ export function apply(ctx, config) {
   /** Build the compact review snapshot the model reads as runtime context (§5). */
   function reviewSnapshotText(record, focus) {
     const round = focus && Number.isInteger(focus.round) ? focus.round : (record.round ?? 1);
-    const latest = latestConclusionVersionOf(record);
+    const latest = latestSnapshotOf(record);
     const coverage = toolCoverage(record);
     const lines = [
       '<review-context>',
       `${provider.repo} · PR #${record.number} · ${record.pull?.title ?? ''}`,
-      `head ${String(record.headSha ?? record.pull?.headSha ?? '').slice(0, 8)} · 第 ${round} 轮 · 结论：${record.conclusion === null || record.conclusion === undefined ? '尚未生成' : `${record.conclusion.verdict ?? ''}（v${latest?.version ?? '?'}，${latest?.published === true ? '已发布' : '未发布'}）`}`,
-      `覆盖率：已分析 ${coverage.analyzed ?? 0}/${coverage.total ?? (record.files ?? []).length} 个文件${isStale(record) ? ' · 结论之后有新的改动' : ''}`,
+      `head ${String(record.headSha ?? record.pull?.headSha ?? '').slice(0, 8)} · 第 ${round} 轮 · 结论：${latestSnapshotOf(record) === null ? '尚未生成' : `${latestSnapshotOf(record)?.verdict ?? verdictOf(record.findings) ?? ''}（v${latest?.version ?? '?'}，${latest?.published === true ? '已发布' : '未发布'}）`}`,
+      `覆盖率：已分析 ${coverage.analyzed ?? 0}/${coverage.total ?? (record.files ?? []).length} 个文件${staleOf(record) ? ' · 结论之后有新的改动' : ''}`,
     ];
     const view = focus && typeof focus.view === 'string' ? focus.view : 'overview';
     if (view === 'file' && typeof focus.path === 'string' && focus.path !== '') {
-      const entry = record.explanations.get(focus.path);
+      const entry = record.analyses.get(focus.path);
       const analysis = entry === undefined
         ? '未分析'
         : entry.status === 'done'
-          ? `已分析（${(entry.explanation?.issues ?? []).length} 条意见）`
+          ? `已分析（${(entry?.issues ?? []).length} 条意见）`
           : entry.status === 'error' ? '分析失败' : '分析中';
       lines.push(`当前查看：文件 ${focus.path}（${analysis}${focus.pane === 'analysis' ? '，分析面板' : '，代码变更面板'}）`);
     } else {
@@ -2421,9 +2246,9 @@ export function apply(ctx, config) {
   function overviewCounts(record) {
     const risks = Array.isArray(record.report?.risks) ? record.report.risks.length : 0;
     let issues = 0;
-    for (const entry of record.explanations.values()) {
-      if (entry.status !== 'done' || entry.explanation === null || entry.explanation === undefined) continue;
-      issues += findingsOf(entry.explanation).length;
+    for (const entry of record.analyses.values()) {
+      if (entry.status !== 'done' || entry === null || entry === undefined) continue;
+      issues += findingsOf(entry).length;
     }
     return { risks, issues };
   }
@@ -2441,17 +2266,17 @@ export function apply(ctx, config) {
     const cleared = { issues: 0, risks: 0 };
     const effective = scope === 'suggestions' ? 'suggest' : scope;
     if (effective !== 'suggest' && effective !== 'all') return cleared;
-    for (const entry of record.explanations.values()) {
-      if (entry.status !== 'done' || entry.explanation === null || entry.explanation === undefined) continue;
-      const findings = findingsOf(entry.explanation);
+    for (const entry of record.analyses.values()) {
+      if (entry.status !== 'done' || entry === null || entry === undefined) continue;
+      const findings = findingsOf(entry);
       const nextFindings = effective === 'all' ? [] : findings.filter((item) => item.severity === 'block');
       cleared.issues += findings.length - nextFindings.length;
       if (nextFindings.length === findings.length) continue;
       // No in-tree write path produces the legacy `suggestions` key any more, but clearing
       // still drops it when rewriting: a stale out-of-tree cache must not fold straight back
       // on every later read while the count claimed the findings cleared.
-      const { suggestions: _legacy, ...explanation } = entry.explanation;
-      entry.explanation = { ...explanation, issues: nextFindings };
+      const { suggestions: _legacy, ...explanation } = entry;
+      entry = { ...explanation, issues: nextFindings };
       entry.updatedAt = at;
     }
     const risks = Array.isArray(record.report?.risks) ? record.report.risks : [];
@@ -2484,7 +2309,7 @@ export function apply(ctx, config) {
                   ? `审查未完成${Array.isArray(record.run?.missingFiles) && record.run.missingFiles.length > 0 ? `（缺 ${record.run.missingFiles.length} 个文件）` : ''}`
                   : record.status === 'error'
                     ? `审查失败：${record.error ?? ''}`
-                    : record.conclusion === null
+                    : latestSnapshotOf(record) === null
                       ? '已报告，未生成结论'
                       : `结论 ${verdict ?? ''}`;
             lines.push(`- #${pr.number} ${pr.title ?? ''}（${progress}；第 ${record?.round ?? 1} 轮；head ${String(pr.headSha ?? '').slice(0, 8)}）`);
@@ -2500,15 +2325,15 @@ export function apply(ctx, config) {
         output: textOutput,
         async execute(args, exec) {
           const record = requireToolReview(exec.agent, args.number);
-          const latest = latestConclusionVersionOf(record);
+          const latest = latestSnapshotOf(record);
           const coverage = toolCoverage(record);
           return toolText([
             `PR #${record.number} · ${record.pull?.title ?? ''}`,
             `状态：${record.status === 'incomplete' ? '审查未完成' : (record.status ?? '?')}${record.error ? `（${record.error}）` : ''} · 第 ${record.round ?? 1} 轮 · head ${String(record.headSha ?? record.pull?.headSha ?? '').slice(0, 8)}`,
-            `结论：${record.conclusion === null || record.conclusion === undefined ? '尚未生成' : `${record.conclusion.verdict ?? ''}（v${latest?.version ?? '?'}，${latest?.published === true ? '已发布' : '未发布'}）`}`,
+            `结论：${latestSnapshotOf(record) === null ? '尚未生成' : `${latestSnapshotOf(record)?.verdict ?? verdictOf(record.findings) ?? ''}（v${latest?.version ?? '?'}，${latest?.published === true ? '已发布' : '未发布'}）`}`,
             `覆盖率：已分析 ${coverage.analyzed ?? 0}/${coverage.total ?? (record.files ?? []).length} 个文件`,
-            `过期：${isStale(record) ? '结论之后有新的报告/分析改动，需要重审请开新一轮' : '无'}`,
-            `变更文件：${(record.files ?? []).length} 个 · 已发布评论：${(record.published ?? []).length} 条`,
+            `过期：${staleOf(record) ? '结论之后有新的报告/分析改动，需要重审请开新一轮' : '无'}`,
+            `变更文件：${(record.files ?? []).length} 个 · 已发布评论：${allPublished(record).length} 条`,
             `总览：初筛风险 ${overviewCounts(record).risks} · 逐文件审查意见 ${overviewCounts(record).issues} 条（review_update_overview 可一次改总览）`,
             `revision：${record.revision ?? 0}（写入工具必须带回这个值）`,
             ...(record.run === null || record.run === undefined
@@ -2542,11 +2367,11 @@ export function apply(ctx, config) {
           const sorted = [...files].sort((left, right) => rank(left.path) - rank(right.path));
           const lines = [`变更文件 ${files.length} 个（按审查顺序）：`];
           for (const file of sorted) {
-            const entry = record.explanations.get(file.path);
+            const entry = record.analyses.get(file.path);
             const progress = entry === undefined
               ? '未分析'
               : entry.status === 'done'
-                ? `已分析（${(entry.explanation?.issues ?? []).length} 条意见）`
+                ? `已分析（${(entry?.issues ?? []).length} 条意见）`
                 : entry.status === 'error'
                   ? '分析失败'
                   : '分析中';
@@ -2571,7 +2396,7 @@ export function apply(ctx, config) {
         async execute(args, exec) {
           const record = requireToolReview(exec.agent, args.number);
           if (typeof args.path !== 'string' || args.path === '') throw toolError(TOOL_ERROR.invalidArgs, 'path 不能为空');
-          return analysisText(args.path, record.explanations.get(args.path));
+          return analysisText(args.path, record.analyses.get(args.path));
         },
       },
       {
@@ -2604,7 +2429,7 @@ export function apply(ctx, config) {
         output: textOutput,
         async execute(args, exec) {
           const record = requireToolReview(exec.agent, args.number);
-          const previous = record.previousRound?.headSha;
+          const previous = currentRoundEntry(record).baseline?.headSha;
           const current = record.headSha ?? record.pull?.headSha;
           if (typeof previous !== 'string' || previous === '') {
             return toolText(['没有上一轮 head（这是首轮审查），没有增量 diff。']);
@@ -2670,13 +2495,16 @@ export function apply(ctx, config) {
         output: textOutput,
         async execute(args, exec) {
           const record = requireToolReview(exec.agent, args.number);
-          const rounds = roundHistoryOf(record);
+          const rounds = Array.isArray(record.rounds) ? record.rounds : [];
           if (rounds.length === 0) return '（还没有轮次记录）';
           const lines = [`PR #${record.number} 共 ${rounds.length} 轮：`];
           for (const entry of rounds) {
-            const latest = (entry.conclusions ?? [])[entry.conclusions.length - 1];
+            const snapshots = Array.isArray(entry.snapshots) ? entry.snapshots : [];
+            const latest = snapshots[snapshots.length - 1];
+            const published = (Array.isArray(entry.published) ? entry.published : [])
+              .some((item) => latest !== undefined && item.snapshotVersion === latest.version);
             lines.push(
-              `- 第 ${entry.round} 轮 · head ${String(entry.headSha ?? '').slice(0, 8)} · 结论 ${latest === undefined ? '无' : `v${latest.version ?? '?'}（${latest.published === true ? '已发布' : '未发布'}）`} · 反馈状态 ${Object.keys(entry.feedback?.states ?? {}).length} 条`,
+              `- 第 ${entry.round} 轮 · head ${String(entry.headSha ?? '').slice(0, 8)} · 结论 ${latest === undefined ? '无' : `v${latest.version ?? '?'}（${published ? '已发布' : '未发布'}）`} · 反馈状态 ${Object.keys(entry.feedback?.states ?? {}).length} 条`,
             );
           }
           return toolText(lines);
@@ -2695,7 +2523,7 @@ export function apply(ctx, config) {
         async execute(args, exec) {
           const record = requireToolReview(exec.agent, args.number);
           if (!Number.isInteger(args.round) || args.round <= 0) throw toolError(TOOL_ERROR.invalidArgs, 'round 必须是正整数');
-          const entry = roundHistoryOf(record).find((item) => item.round === args.round);
+          const entry = (Array.isArray(record.rounds) ? record.rounds : []).find((item) => item.round === args.round);
           return roundText(entry);
         },
       },
@@ -2814,7 +2642,7 @@ export function apply(ctx, config) {
           const issues = args.issues === undefined
             ? undefined
             : args.issues.map((item) => sanitizeToolItem(item, 'issue'));
-          const entry = record.explanations.get(args.path) ?? {
+          const entry = record.analyses.get(args.path) ?? {
             file: args.path,
             status: 'done',
             error: null,
@@ -2822,7 +2650,7 @@ export function apply(ctx, config) {
             chat: [],
             updatedAt: 0,
           };
-          const before = entry.explanation ?? null;
+          const before = entry ?? null;
           // Normalize the merged explanation through the single shape point: issues become
           // four-key findings (suggestion inlined), any legacy `suggestions` key is dropped,
           // and fields the call omits (walkthrough/changes) survive the edit.
@@ -2839,11 +2667,11 @@ export function apply(ctx, config) {
           if (JSON.stringify(next).length > 12_000) {
             throw toolError(TOOL_ERROR.limitExceeded, '该文件分析超过 12000 字符，请精简 issues 后重试。');
           }
-          entry.explanation = next;
+          entry = next;
           entry.status = 'done';
           entry.error = null;
           entry.updatedAt = Date.now();
-          record.explanations.set(args.path, entry);
+          record.analyses.set(args.path, entry);
           recordToolAudit(record, exec, 'review_update_analysis', `${args.path}: ${writeSummary(before, next)}`);
           scheduleSave();
           return toolText([
@@ -2969,7 +2797,7 @@ export function apply(ctx, config) {
           const record = requireToolReview(exec.agent, args.number);
           assertActiveRunnerWrite(record, exec.agent);
           assertToolRevision(record, args.revision);
-          const creating = record.conclusion === null || record.conclusion === undefined;
+          const creating = latestSnapshotOf(record) === null;
           if (creating && args.summary === undefined) {
             throw toolError(TOOL_ERROR.invalidArgs, '首次写结论需要 summary。');
           }
@@ -2994,16 +2822,13 @@ export function apply(ctx, config) {
             files: (record.files ?? []).map((file) => file.path),
           });
           const runnerAgent = isReviewRunnerAgent(record, exec.agent);
-          const previousItems = Array.isArray(record.previousRound?.items) ? record.previousRound.items : [];
+          const previousItems = Array.isArray(currentRoundEntry(record).baseline?.findings)
+            ? currentRoundEntry(record).baseline.findings
+            : [];
           const previousVerdicts = args.previousVerdicts === undefined
-            ? (latestConclusionVersionOf(record)?.previousVerdicts ?? null)
+            ? (latestSnapshotOf(record)?.previousVerdicts ?? null)
             : normalizePreviousVerdicts(args.previousVerdicts, previousItems.length);
-          pushConclusionVersion(record, runnerAgent ? 'model' : 'human', normalized, record.coverage, previousVerdicts);
-          if (!runnerAgent) {
-            record.conclusionEditedAt = Date.now();
-            const touched = [...normalized.blockers, ...normalized.suggestions].map((item) => item.id);
-            record.humanItemIds = [...new Set([...(record.humanItemIds ?? []), ...touched])];
-          }
+          pushConclusionVersion(record, runnerAgent ? 'model' : 'human', normalized, toolCoverage(record));
           recordToolAudit(record, exec, 'review_update_conclusion', `结论: ${writeSummary(before, normalized)}`);
           scheduleSave();
           return toolText([
@@ -3050,7 +2875,7 @@ export function apply(ctx, config) {
           });
           const url = typeof result.comment?.url === 'string' ? result.comment.url : '';
           return toolText([
-            `已发布审查评论：PR #${record.number} 第 ${record.round ?? 1} 轮（版本 v${latestConclusionVersionOf(record)?.version ?? '?'}）`,
+            `已发布审查评论：PR #${record.number} 第 ${record.round ?? 1} 轮（版本 v${latestSnapshotOf(record)?.version ?? '?'}）`,
             url === '' ? '' : `评论链接：${url}`,
             `已发布评论总数：${Array.isArray(result.published) ? result.published.length : 0}`,
             includeIds === null ? '' : `本次仅纳入 ${includeIds.length} 条勾选条目（其余未发布）。`,
@@ -3069,7 +2894,7 @@ export function apply(ctx, config) {
             `PR #${record.number} · ${record.pull?.title ?? ''}`,
             links.pullUrl === '' ? 'PR 链接：无' : `代码平台：${links.pullUrl}`,
             links.latestCommentUrl === '' ? '最新审查评论：还没有发布过评论' : `最新审查评论：${links.latestCommentUrl}`,
-            `已发布评论：${Array.isArray(record.published) ? record.published.length : 0} 条`,
+            `已发布评论：${allPublished(record).length} 条`,
           ]);
         },
       },
@@ -3182,10 +3007,7 @@ export function apply(ctx, config) {
           // explanation edits below can never read as newer than it (which would mark the
           // fresh conclusion stale again — a millisecond tick used to do exactly that).
           const writeAt = Date.now();
-          pushConclusionVersion(record, 'human', normalized, record.coverage);
-          record.conclusionEditedAt = writeAt;
-          const touched = [...normalized.blockers, ...normalized.suggestions].map((item) => item.id);
-          record.humanItemIds = [...new Set([...(record.humanItemIds ?? []), ...touched])];
+          pushConclusionVersion(record, 'human', normalized, toolCoverage(record));
 
           // 3) optional findings cleanup (evidence layer the overview renders)
           const cleared = clearOverviewFindings(record, args.clearFindings ?? 'none', writeAt);

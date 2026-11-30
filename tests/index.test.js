@@ -102,6 +102,7 @@ function llmSlow(ms, text = '{}') {
 function legacyReview(overrides = {}) {
   return {
     number: 1,
+    round: 1,
     status: 'done',
     headSha: 'abc123',
     startedAt: 100,
@@ -126,39 +127,64 @@ function legacyReview(overrides = {}) {
       repo: 'acme/demo',
     },
     files: [{ path: 'src/a.js', previousPath: '', status: 'modified', additions: 1, deletions: 0, changes: 1 }],
-    report: {
-      verdict: 'suggest',
-      summary: '初步报告',
-      risks: [{ severity: 'suggest', file: 'src/a.js', point: '风险一' }],
-      order: [{ file: 'src/a.js', reason: '' }],
-      focus: {},
-    },
-    explanations: [{
+    filesTruncated: false,
+    analyses: [{
       file: 'src/a.js',
       status: 'done',
       error: null,
-      explanation: { verdict: 'suggest', summary: '文件分析', issues: [{ severity: 'suggest', point: '注意', line: 1 }], suggestions: [] },
+      summary: '文件分析',
+      logic: '',
+      walkthrough: [],
       chat: [],
       updatedAt: 150,
     }],
-    pullChat: [],
-    reportUpdatedAt: 0,
-    conclusionEditedAt: 0,
-    round: 1,
-    published: [{ id: 555, url: 'https://git.example/comment/555', round: 1, publishedAt: 300, itemCount: 1 }],
-    publishedItems: [{ kind: 'blocker', file: 'src/a.js', point: '旧问题' }],
-    feedback: null,
-    delta: null,
-    previousRound: null,
-    conclusionAt: 500,
-    conclusion: {
-      verdict: 'block',
-      summary: '旧结论',
-      blockers: [{ file: 'src/a.js', point: '旧问题' }],
-      suggestions: [],
-      nextSteps: ['旧下一步'],
+    findings: [],
+    report: {
+      summary: '初步报告',
+      order: [{ file: 'src/a.js', reason: '' }],
     },
+    conclusion: {
+      summary: '旧结论',
+      nextSteps: ['旧下一步'],
+      entries: null,
+    },
+    dismissed: [],
+    rounds: [{
+      round: 1,
+      headSha: 'abc123',
+      startedAt: 100,
+      finishedAt: 200,
+      baseline: { round: 0, headSha: '', findings: [], dismissed: [] },
+      snapshots: [{
+        version: 1,
+        createdAt: 500,
+        source: 'model',
+        findings: [],
+        report: { summary: '初步报告', order: [] },
+        conclusion: { summary: '旧结论', nextSteps: ['旧下一步'], entries: null },
+        verdict: 'pass',
+        coverage: { analyzed: 1, total: 1, unanalyzed: [] },
+        resolutions: [],
+      }],
+      published: [{
+        id: 555,
+        url: 'https://git.example/comment/555',
+        round: 1,
+        snapshotVersion: 1,
+        includeIds: null,
+        publishedAt: 300,
+        itemCount: 1,
+      }],
+      feedback: null,
+    }],
+    findingsUpdatedAt: 0,
+    analysesUpdatedAt: 150,
+    reportUpdatedAt: 0,
+    conclusionUpdatedAt: 500,
+    pullChat: [],
     comment: { id: 555, url: 'https://git.example/comment/555', publishedAt: 300 },
+    revision: 1,
+    audit: [],
     ...overrides,
   };
 }
@@ -2529,5 +2555,58 @@ test('review_update_conclusion persists previous-round verdicts for the conclusi
     assert.equal(after.roundHistory[1].conclusions[0].previousVerdicts.length, 2);
   } finally {
     await plugin.dispose();
+  }
+});
+
+function newShapeRecord() {
+  return {
+    number: 1,
+    round: 1,
+    status: 'done',
+    headSha: 'abc',
+    startedAt: 1,
+    finishedAt: 2,
+    error: null,
+    pull: { number: 1, title: 't', body: 'b', headSha: 'abc' },
+    files: [{ path: 'src/a.js' }],
+    filesTruncated: false,
+    analyses: [{ file: 'src/a.js', status: 'done', error: null, summary: 's', logic: 'l', walkthrough: [], chat: [], updatedAt: 1 }],
+    findings: [],
+    report: { summary: '', order: [] },
+    conclusion: { summary: '', nextSteps: [], entries: null },
+    dismissed: [],
+    rounds: [{
+      round: 1,
+      headSha: 'abc',
+      startedAt: 1,
+      finishedAt: 2,
+      baseline: { round: 0, headSha: '', findings: [], dismissed: [] },
+      snapshots: [],
+      published: [],
+      feedback: null,
+    }],
+    revision: 1,
+    findingsUpdatedAt: 0,
+    analysesUpdatedAt: 0,
+    reportUpdatedAt: 0,
+    conclusionUpdatedAt: 0,
+    pullChat: [],
+    audit: [],
+  };
+}
+
+test('round entry carries baseline, snapshots, published and feedback', async () => {
+  const harness = await setup({ reviews: { 1: newShapeRecord() } });
+  try {
+    const view = await harness.review(1);
+    assert.equal(view.rounds.length, 1);
+    assert.deepEqual(view.rounds[0].baseline, { round: 0, headSha: '', findings: [], dismissed: [] });
+    assert.deepEqual(view.rounds[0].snapshots, []);
+    assert.deepEqual(view.rounds[0].published, []);
+    assert.equal(view.rounds[0].feedback, null);
+    assert.deepEqual(view.analyses.map((entry) => entry.file), ['src/a.js']);
+    assert.deepEqual(view.findings, []);
+  } finally {
+    await harness.dispose();
   }
 });
