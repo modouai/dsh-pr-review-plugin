@@ -163,6 +163,46 @@ test('migrateRecord does not count severity defaults for skipped empty issues', 
   assert.equal(record.migration.defaultedSeverity, 0);
 });
 
+test('migrateRecord marks error analyses as unanalyzed in snapshot coverage', () => {
+  const record = migrateRecord({
+    number: 12,
+    status: 'done',
+    files: [{ path: 'src/c.js' }],
+    report: {},
+    explanations: [{ file: 'src/c.js', status: 'error', error: 'boom', explanation: null }],
+    conclusion: null,
+    roundHistory: [],
+  }, 12);
+  assert.deepEqual(record.rounds[0].snapshots[0].coverage, { analyzed: 0, total: 1, unanalyzed: ['src/c.js'] });
+});
+
+test('migrateRecord does not let analyses outside files inflate coverage', () => {
+  const record = migrateRecord({
+    number: 13,
+    status: 'done',
+    files: [{ path: 'src/d.js' }],
+    report: {},
+    explanations: [
+      { file: 'src/d.js', status: 'done', explanation: { summary: 'd' } },
+      { file: 'src/other.js', status: 'done', explanation: { summary: 'o' } },
+    ],
+    conclusion: null,
+    roundHistory: [],
+  }, 13);
+  assert.deepEqual(record.rounds[0].snapshots[0].coverage, { analyzed: 1, total: 1, unanalyzed: [] });
+});
+
+test('migrateRecord rejects wrong-typed legacy sections and entries', () => {
+  assert.throws(() => migrateRecord({ ...legacy, explanations: 'x' }, 7), /needs-re-review/);
+  assert.throws(() => migrateRecord({ ...legacy, report: [] }, 7), /needs-re-review/);
+  assert.throws(() => migrateRecord({ ...legacy, conclusion: 'x' }, 7), /needs-re-review/);
+  assert.throws(() => migrateRecord({ ...legacy, report: { risks: 'x' } }, 7), /needs-re-review/);
+  assert.throws(() => migrateRecord({ ...legacy, conclusion: { blockers: 'x' } }, 7), /needs-re-review/);
+  assert.throws(() => migrateRecord({ ...legacy, feedback: { comments: 'x' } }, 7), /needs-re-review/);
+  assert.throws(() => migrateRecord({ ...legacy, files: [null] }, 7), /needs-re-review/);
+  assert.throws(() => migrateRecord({ ...legacy, published: [null] }, 7), /needs-re-review/);
+});
+
 test('migrateRecord returns a needs-re-review marker for structurally broken records', () => {
   const broken = { number: 8, status: 'done', files: 'not-an-array' };
   assert.throws(() => migrateRecord(broken, 8), /needs-re-review|无法构造/);

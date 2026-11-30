@@ -5,6 +5,7 @@
  */
 import {
   ModelError,
+  coverageOf,
   findingId,
   normalizeProblem,
   verdictOf,
@@ -88,6 +89,32 @@ export function migrateRecord(saved, key) {
     throw new ModelError('needs-re-review: 无法构造审查记录');
   }
   const files = Array.isArray(saved.files) ? saved.files : [];
+  for (const file of files) {
+    if (!isRecord(file) || typeof file.path !== 'string') {
+      throw new ModelError('needs-re-review: 无法构造审查记录');
+    }
+  }
+  if (Array.isArray(saved.published)) {
+    for (const entry of saved.published) {
+      if (!isRecord(entry) || !Number.isFinite(entry.id)) {
+        throw new ModelError('needs-re-review: 无法构造审查记录');
+      }
+    }
+  }
+  if (isRecord(saved.report) && saved.report.risks !== undefined && !Array.isArray(saved.report.risks)) {
+    throw new ModelError('needs-re-review: 无法构造审查记录');
+  }
+  if (isRecord(saved.conclusion)) {
+    if (saved.conclusion.blockers !== undefined && !Array.isArray(saved.conclusion.blockers)) {
+      throw new ModelError('needs-re-review: 无法构造审查记录');
+    }
+    if (saved.conclusion.suggestions !== undefined && !Array.isArray(saved.conclusion.suggestions)) {
+      throw new ModelError('needs-re-review: 无法构造审查记录');
+    }
+  }
+  if (isRecord(saved.feedback) && saved.feedback.comments !== undefined && !Array.isArray(saved.feedback.comments)) {
+    throw new ModelError('needs-re-review: 无法构造审查记录');
+  }
   const counters = { defaultedSeverity: 0 };
   const findings = [];
   const seen = new Set();
@@ -159,7 +186,7 @@ export function migrateRecord(saved, key) {
     nextSteps: Array.isArray(oldConclusion?.nextSteps) ? oldConclusion.nextSteps : [],
     entries: entries.length === 0 ? null : entries,
   };
-  const coverage = { analyzed: analyses.size, total: files.length, unanalyzed: files.filter((file) => analyses.get(file.path)?.status !== 'done').map((file) => file.path) };
+  const coverage = coverageOf(analyses, files);
   const snapshot = {
     version: 1,
     createdAt: saved.conclusionAt || saved.finishedAt || saved.startedAt || Date.now(),
