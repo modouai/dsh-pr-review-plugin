@@ -80,6 +80,10 @@ test('migrateRecord maps conclusion items to entries and creates findings for un
   for (const entry of snapshot.conclusion.entries) assert.ok(ids.has(entry.findingId));
   assert.equal(snapshot.conclusion.summary, 'final');
   assert.deepEqual(snapshot.conclusion.nextSteps, ['next']);
+  const blocker = snapshot.findings.find((item) => item.file === 'src/a.js' && item.problem === '空指针');
+  assert.equal(snapshot.conclusion.entries[0].findingId, blocker.id);
+  assert.deepEqual(snapshot.coverage, { analyzed: 1, total: 1, unanalyzed: [] });
+  assert.deepEqual(snapshot.resolutions, []);
 });
 
 test('migrateRecord reuses one finding for duplicate unmatched conclusion items', () => {
@@ -103,8 +107,60 @@ test('migrateRecord reuses one finding for duplicate unmatched conclusion items'
   const record = migrateRecord(duplicate, 9);
   const matches = record.findings.filter((item) => item.file === 'src/b.js' && item.problem === '重复问题');
   assert.equal(matches.length, 1);
-  assert.equal(record.conclusion.entries.length, 2);
+  assert.equal(record.conclusion.entries.length, 1);
   for (const entry of record.conclusion.entries) assert.equal(entry.findingId, matches[0].id);
+});
+
+test('migrateRecord marks an interrupted reviewing record as error', () => {
+  const record = migrateRecord({ ...legacy, status: 'reviewing' }, 7);
+  assert.equal(record.status, 'error');
+  assert.equal(record.error, '应用重启，上一轮审查中断。');
+});
+
+test('migrateRecord rejects non-positive or non-integer numbers', () => {
+  for (const number of [0, -1, 1.5, '']) {
+    assert.throws(() => migrateRecord({ ...legacy, number }, number), /needs-re-review/);
+  }
+});
+
+test('migrateRecord dedupes duplicate issue and risk content into one finding', () => {
+  const duplicate = {
+    number: 10,
+    status: 'done',
+    files: [{ path: 'src/a.js' }],
+    report: { risks: [{ severity: 'block', file: 'src/a.js', point: '同问题' }] },
+    explanations: [
+      {
+        file: 'src/a.js',
+        explanation: {
+          issues: [
+            { severity: 'suggest', point: '同问题', suggestion: '', line: 1 },
+            { severity: 'block', point: '同问题', suggestion: '', line: 2 },
+          ],
+        },
+      },
+    ],
+    conclusion: null,
+    roundHistory: [],
+  };
+  const record = migrateRecord(duplicate, 10);
+  assert.equal(record.findings.filter((item) => item.problem === '同问题').length, 1);
+});
+
+test('migrateRecord does not count severity defaults for skipped empty issues', () => {
+  const record = migrateRecord({
+    number: 11,
+    status: 'done',
+    files: [],
+    report: {},
+    explanations: [
+      { file: 'src/a.js', explanation: { issues: [{ severity: 'unknown', point: '   ', suggestion: '' }] } },
+    ],
+    conclusion: null,
+    roundHistory: [],
+  }, 11);
+  assert.equal(record.findings.length, 0);
+  assert.equal(record.migration.defaultedSeverity, 0);
 });
 
 test('migrateRecord returns a needs-re-review marker for structurally broken records', () => {

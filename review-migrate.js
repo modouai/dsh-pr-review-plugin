@@ -14,6 +14,10 @@ function clone(value) {
   return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
 }
 
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 function pushFinding(list, seen, candidate) {
   const key = `${candidate.file}\u0000${normalizeProblem(candidate.problem)}`;
   if (seen.has(key)) return;
@@ -41,11 +45,13 @@ function analysisOf(entry) {
 }
 
 function findingFromIssue(file, issue, counters) {
+  const problem = typeof issue?.point === 'string' ? issue.point.trim() : '';
+  if (problem === '') return null;
   return {
     file,
     line: Number.isInteger(issue?.line) && issue.line > 0 ? issue.line : 0,
     severity: oldSeverity(issue?.severity, counters),
-    problem: typeof issue?.point === 'string' ? issue.point.trim() : '',
+    problem,
     fix: typeof issue?.suggestion === 'string' ? issue.suggestion.trim() : '',
   };
 }
@@ -63,6 +69,24 @@ export function migrateRecord(saved, key) {
   if (saved.files !== undefined && !Array.isArray(saved.files)) {
     throw new ModelError('needs-re-review: 无法构造审查记录');
   }
+  if (saved.explanations !== undefined && !Array.isArray(saved.explanations)) {
+    throw new ModelError('needs-re-review: 无法构造审查记录');
+  }
+  if (saved.report !== undefined && saved.report !== null && !isRecord(saved.report)) {
+    throw new ModelError('needs-re-review: 无法构造审查记录');
+  }
+  if (saved.conclusion !== undefined && saved.conclusion !== null && !isRecord(saved.conclusion)) {
+    throw new ModelError('needs-re-review: 无法构造审查记录');
+  }
+  if (saved.roundHistory !== undefined && !Array.isArray(saved.roundHistory)) {
+    throw new ModelError('needs-re-review: 无法构造审查记录');
+  }
+  if (saved.published !== undefined && !Array.isArray(saved.published)) {
+    throw new ModelError('needs-re-review: 无法构造审查记录');
+  }
+  if (saved.feedback !== undefined && saved.feedback !== null && !isRecord(saved.feedback)) {
+    throw new ModelError('needs-re-review: 无法构造审查记录');
+  }
   const files = Array.isArray(saved.files) ? saved.files : [];
   const counters = { defaultedSeverity: 0 };
   const findings = [];
@@ -74,7 +98,7 @@ export function migrateRecord(saved, key) {
     for (const issue of Array.isArray(entry.explanation?.issues) ? entry.explanation.issues : []) {
       if (issue === null || typeof issue !== 'object') continue;
       const candidate = findingFromIssue(entry.file, issue, counters);
-      if (candidate.problem === '') continue;
+      if (candidate === null) continue;
       pushFinding(findings, seen, candidate);
     }
   }
@@ -95,6 +119,7 @@ export function migrateRecord(saved, key) {
 
   const oldConclusion = saved.conclusion ?? null;
   const entries = [];
+  const seenEntryIds = new Set();
   const byProblem = new Map();
   for (const finding of findings) {
     const key2 = `${finding.file}\u0000${normalizeProblem(finding.problem)}`;
@@ -121,6 +146,8 @@ export function migrateRecord(saved, key) {
       seen.add(key2);
     }
     const entry = { findingId: finding.id };
+    if (seenEntryIds.has(entry.findingId)) return;
+    seenEntryIds.add(entry.findingId);
     if (item.point.trim() !== finding.problem) entry.text = item.point.trim();
     entries.push(entry);
   };
