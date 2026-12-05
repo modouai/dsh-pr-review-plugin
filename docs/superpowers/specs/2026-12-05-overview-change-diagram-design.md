@@ -212,7 +212,7 @@ interface DiagramSpec {
 3. `assertToolRevision`。
 4. `applicable === false`：写 `status: 'not-applicable'` 与 `reason`，审计，返回。后面的步骤不再执行。
 5. `await ensureDiffFiles(record)`，证据核对要用 diff。
-6. `validateDiagram`（`diagram-model.js`，纯函数），失败返回 `INVALID_ARGS`。消息定位到元素，例如 `views/flow/nodes[3]（ledger）：evidence.line 120 不在该文件 diff 的 hunk 范围内（12–48、200–260）`。
+6. `validateDiagramInput`（`diagram-model.js`，纯函数）校验标题和每一张视图，失败返回 `INVALID_ARGS`。每张视图都校验，所有出错的视图一次报出，每条一行，让一轮修复能同时改掉几张。消息定位到元素，例如 `views/flow/nodes[3]（ledger）：evidence.line 120 不在该文件 diff 的新侧 hunk 范围内（12–48、200–260）`。
 7. 写 `roundEntry.diagram`（§10），`recordToolAudit`，`scheduleSave`，返回视图清单。
 
 校验内容：

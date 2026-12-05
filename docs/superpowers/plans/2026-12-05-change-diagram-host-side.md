@@ -1184,7 +1184,7 @@ test('empty optional fields count as absent', () => {
 - [ ] **Step 2: 跑测试，确认失败**
 
 Run: `node --test tests/diagram-model.test.js`
-Expected: FAIL。「names the word that tripped」「says which side to use」「empty optional fields」三个失败，「malformed shapes」里的字符串 `evidence` 一条失败。
+Expected: FAIL。「names the word that tripped」「says which side to use」「empty optional fields」三个新测试失败；「malformed shapes」在旧实现下也会通过（字符串 `evidence` 原本就抛 `DiagramError`），它是回归保护。其余原有测试不应受夹具改动影响。
 
 - [ ] **Step 3: 改实现**
 
@@ -1415,6 +1415,27 @@ test('validateDiagramInput checks the submission around the views', () => {
   assert.deepEqual(CHANGE_STATUSES, ['added', 'modified', 'removed']);
 });
 
+test('validateDiagramInput reports every broken view in one message', () => {
+  const broken = (id, line) => ({
+    id,
+    type: 'architecture',
+    title: '结算链路',
+    diagram: {
+      ...architectureSpec(),
+      nodes: [{ id: 'checkout', label: 'Checkout API', change: 'modified', evidence: { path: 'src/checkout.ts', line } }],
+    },
+  });
+  assert.throws(
+    () => validateDiagramInput({ title: 't', views: [broken('a', 99), broken('b', 98)] }, CONTEXT),
+    (error) => error instanceof DiagramError
+      && error.where === ''
+      && error.message === [
+        'views/a/nodes[0]（checkout）：evidence.line 99 不在该文件 diff 的新侧 hunk 范围内（10–14）',
+        'views/b/nodes[0]（checkout）：evidence.line 98 不在该文件 diff 的新侧 hunk 范围内（10–14）',
+      ].join('\n'),
+  );
+});
+
 test('diagramReasonOf requires a real reason', () => {
   assert.equal(diagramReasonOf(' 没有结构性变化 '), '没有结构性变化');
   assert.throws(() => diagramReasonOf(''), /reason 不能为空/);
@@ -1456,7 +1477,10 @@ Expected: FAIL，import 报缺少 `CHANGE_STATUSES`、`diagramChanges` 等导出
 `diagram-model.js` 末尾追加：
 
 ```js
-/** Validate one review_update_diagram submission into what the round stores. */
+/**
+ * Validate one review_update_diagram submission into what the round stores. Every view is
+ * checked, so one round of repair can fix several broken views at once.
+ */
 export function validateDiagramInput(input, context) {
   const title = textField(input?.title, 'title', 160, 'title', { required: true });
   const summary = textField(input?.summary, 'summary', 1200, 'summary');
@@ -1465,18 +1489,26 @@ export function validateDiagramInput(input, context) {
     fail(`views 须有 1–${DIAGRAM_LIMITS.maxViews} 张`, 'views');
   }
   const seen = new Set();
-  const validated = views.map((view, index) => {
-    const id = idOf(view?.id, `views[${index}]/id`);
-    if (seen.has(id)) fail(`视图 id 重复：${id}`, `views[${index}]/id`);
-    seen.add(id);
-    if (!DIAGRAM_TYPES.includes(view.type)) fail(`type 必须是 ${DIAGRAM_TYPES.join(' / ')}`, `views[${index}]/type`);
-    const at = `views/${id}`;
-    const viewTitle = textField(view.title, 'title', 80, `${at}/title`, { required: true });
-    const caption = textField(view.caption, 'caption', 300, `${at}/caption`);
-    const spec = validateDiagram(view.diagram, context, at);
-    if (spec.type !== view.type) fail(`diagram.type（${spec.type}）与视图 type（${view.type}）不一致`, `${at}/diagram`);
-    return { id, type: view.type, title: viewTitle, caption, spec };
+  const problems = [];
+  const validated = views.flatMap((view, index) => {
+    try {
+      const id = idOf(view?.id, `views[${index}]/id`);
+      if (seen.has(id)) fail(`视图 id 重复：${id}`, `views[${index}]/id`);
+      seen.add(id);
+      if (!DIAGRAM_TYPES.includes(view.type)) fail(`type 必须是 ${DIAGRAM_TYPES.join(' / ')}`, `views[${index}]/type`);
+      const at = `views/${id}`;
+      const viewTitle = textField(view.title, 'title', 80, `${at}/title`, { required: true });
+      const caption = textField(view.caption, 'caption', 300, `${at}/caption`);
+      const spec = validateDiagram(view.diagram, context, at);
+      if (spec.type !== view.type) fail(`diagram.type（${spec.type}）与视图 type（${view.type}）不一致`, `${at}/diagram`);
+      return [{ id, type: view.type, title: viewTitle, caption, spec }];
+    } catch (error) {
+      if (!(error instanceof DiagramError)) throw error;
+      problems.push(error.where === '' ? error.message : `${error.where}：${error.message}`);
+      return [];
+    }
   });
+  if (problems.length > 0) fail(problems.join('\n'), '');
   return { title, summary, views: validated };
 }
 
@@ -1526,7 +1558,7 @@ export function diagramSatisfied(diagram, headSha) {
 - [ ] **Step 4: 跑测试，确认通过**
 
 Run: `node --test tests/diagram-model.test.js`
-Expected: PASS，30 个测试。
+Expected: PASS，31 个测试。
 
 - [ ] **Step 5: Commit**
 
@@ -1651,7 +1683,7 @@ export function sanitizeDiagram(raw) {
 - [ ] **Step 4: 跑测试，确认通过**
 
 Run: `node --test tests/diagram-model.test.js`
-Expected: PASS，31 个测试。
+Expected: PASS，32 个测试。
 
 - [ ] **Step 5: Commit**
 
@@ -2975,12 +3007,13 @@ git commit -m "feat(review): persist and serve the round's change diagram" -m "C
 **Files:**
 - Modify: `README.md`、`README.zh-CN.md`（只在「对话工具」清单里加一行）
 - Modify: `docs/superpowers/specs/2026-12-05-overview-change-diagram-design.md`（措辞、已知局限、状态行）
-- Modify: `tests/diagram-model.test.js`（补五个归类用例，改一条断言）
+- Modify: `diagram-model.js`（一处报错文案）
+- Modify: `tests/diagram-model.test.js`（补归类和证据的用例，改两条断言）
 
 - [ ] **Step 1: 全量测试**
 
 Run: `node scripts/stamp.js --check && node --test tests/*.test.js`
-Expected: 全部 PASS，`fail 0`。测试数应是基线的 248 加上新增的 32 + 8 + 11 个，共 299 个。
+Expected: 全部 PASS，`fail 0`。测试数应是基线的 248 加上新增的 33 + 8 + 11 个，共 300 个。
 
 - [ ] **Step 2: README 的工具清单**
 
@@ -3020,7 +3053,7 @@ Expected: 全部 PASS，`fail 0`。测试数应是基线的 248 加上新增的 
 The change diagram (`review_update_diagram`) is written only when the review agent's task asks for one: only material changes get a diagram, and every changed element must point at a line the PR diff actually shows. The overview's diagram section arrives in phase 2; this phase only serves the data.
 ```
 
-- [ ] **Step 3: 门槛的小尾巴**
+- [ ] **Step 3: 收尾的小尾巴**
 
 Task 1 复核留下的几条小的，顺手收掉。
 
@@ -3076,6 +3109,45 @@ Expected: PASS，仍是 10 个测试（用例加在已有测试里）。
 - Alembic、Rails 迁移这类用代码写的迁移不会被识别为 schema 改动。
 - GitHub 把复制文件报成 `copied`，没有行数时按纯重命名处理。
 ```
+
+Task 3 复核留下的三条，也顺手收掉。
+
+`diagram-model.js` 的 `evidenceOf` 里，文件只有一侧的行时的提示去掉限定语（元素标的是 `modified` 时，「被删除的元素」会对不上）。把：
+
+```js
+      fail(`${filePath} 的 diff 只有${hasLine ? '旧' : '新'}侧的行；${hasLine ? '被删除的元素请改用 baseLine' : '新增或修改的元素请改用 line'}`, where);
+```
+
+改成：
+
+```js
+      fail(`${filePath} 的 diff 只有${hasLine ? '旧' : '新'}侧的行；请改用 ${hasLine ? 'baseLine（旧侧行号）' : 'line（新侧行号）'}`, where);
+```
+
+`tests/diagram-model.test.js` 里对应的两条断言改成 `/src\/audit\.ts 的 diff 只有旧侧的行；请改用 baseLine/` 和 `/src\/ledger\.ts 的 diff 只有新侧的行；请改用 line/`。
+
+「evidence on the wrong side of a new or deleted file says which side to use」这个测试末尾补一条：文件在变更清单和 diff 里，但没有任何 hunk（纯重命名）：
+
+```js
+  // A file with no hunk at all (a pure rename) has nothing to cite on either side.
+  const renameOnly = {
+    ...CONTEXT,
+    changedFiles: new Set([...CONTEXT.changedFiles, 'src/renamed.ts']),
+    diffFiles: new Map([...CONTEXT.diffFiles, ['src/renamed.ts', {
+      binary: false,
+      text: 'diff --git a/src/old.ts b/src/renamed.ts\nsimilarity index 100%\nrename from src/old.ts\nrename to src/renamed.ts\n',
+    }]]),
+  };
+  assert.throws(
+    () => validateDiagram({ ...architectureSpec(), nodes: [{ id: 'old', label: 'Old name', change: 'removed', evidence: { path: 'src/renamed.ts', baseLine: 1 } }] }, renameOnly, ''),
+    /src\/renamed\.ts 没有可核对的 diff/,
+  );
+```
+
+「empty optional fields count as absent」里的节点把 `group: ''` 改成 `group: '   '`（全空白同样当没写）。
+
+Run: `node --test tests/diagram-model.test.js`
+Expected: PASS，仍是 33 个测试（用例加在已有测试里）。
 
 - [ ] **Step 4: spec 的几处措辞**
 
@@ -3140,8 +3212,8 @@ Task 0 的质量审查指出的几处，顺手改掉。都在 `docs/superpowers/
 - [ ] **Step 6: Commit**
 
 ```sh
-git add README.md README.zh-CN.md docs/superpowers/specs/2026-12-05-overview-change-diagram-design.md tests/diagram-model.test.js
-git commit -m "docs: note the diagram write tool while the panel section is pending" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+git add README.md README.zh-CN.md docs/superpowers/specs/2026-12-05-overview-change-diagram-design.md diagram-model.js tests/diagram-model.test.js
+git commit -m "chore: close out phase 1 of the change diagram" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
 ```
 
 ---
