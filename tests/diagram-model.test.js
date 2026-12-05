@@ -572,9 +572,10 @@ test('sanitizeDiagram keeps a sound diagram and turns the rest into explicit sta
   assert.equal(sanitizeDiagram({ ...stored, views: 'nope' }).status, 'error');
 });
 
-test('the diagram rules fragment ships three examples that pass validation', () => {
+test('the diagram rules fragment ships three examples in canonical form', () => {
   const rules = readFileSync(new URL('../prompts/fragments/diagram-rules.md', import.meta.url), 'utf8');
   const examples = [...rules.matchAll(/```json\n([\s\S]*?)\n```/g)].map((match) => JSON.parse(match[1]));
   assert.deepEqual(examples.map((example) => example.type), ['architecture', 'sequence', 'erd']);
-  for (const example of examples) validateDiagram(example, CONTEXT, `views/${example.type}`);
+  // An example must survive validation untouched: a misspelled field would be dropped silently.
+  for (const example of examples) assert.deepEqual(validateDiagram(example, CONTEXT, `views/${example.type}`), example);
 });
