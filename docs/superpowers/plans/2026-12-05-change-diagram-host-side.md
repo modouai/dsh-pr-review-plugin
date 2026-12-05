@@ -3738,6 +3738,44 @@ Task 3 复核留下的三条，也顺手收掉。
   assert.deepEqual(shadowed.views.map((view) => view.id), ['flow']);
 ```
 
+`prompts/fragments/diagram-rules.md` 里三处措辞收紧（Task 6 复核留下的）：
+
+把：
+
+```
+`from` 和 `to` 都填节点的 `id`。表里写「不写」的图种不要带 `groups` 或节点的 `group`，带了会被拒绝。
+```
+
+改成：
+
+```
+`from` 和 `to` 都填节点的 `id`。表里写「不写」的图种不要带 `groups` 或节点的 `group`，带了非空的值会被拒绝。
+```
+
+把：
+
+```
+节点 1–24 个，边最多 48 条，分组最多 6 个。`id` 以字母开头，只含字母、数字、`_`、`-`，一张图内唯一。
+```
+
+改成：
+
+```
+节点 1–24 个，边最多 48 条，分组最多 6 个。`id` 以字母开头，只含字母、数字、`_`、`-`，不超过 40 字符，一张图内唯一。
+```
+
+把：
+
+```
+用 `review_update_diagram` 一次整体替换：`{ number, revision, applicable: true, title, summary, views: [{ id, type, title, caption?, diagram }] }`，`diagram` 就是上面示例那样的结构
+```
+
+改成：
+
+```
+用 `review_update_diagram` 一次整体替换：`{ number, revision, applicable: true, title, summary, views: [{ id, type, title, caption?, diagram }] }`，`title` 必填，视图的 `id` 在一次提交内唯一；`diagram` 就是上面示例那样的结构
+```
+
 Run: `node --test tests/diagram-model.test.js`
 Expected: PASS，仍是 37 个测试（用例加在已有测试里）。
 
@@ -3804,7 +3842,7 @@ Task 0 的质量审查指出的几处，顺手改掉。都在 `docs/superpowers/
 - [ ] **Step 6: Commit**
 
 ```sh
-git add README.md README.zh-CN.md docs/superpowers/specs/2026-12-05-overview-change-diagram-design.md diagram-model.js tests/diagram-model.test.js
+git add README.md README.zh-CN.md docs/superpowers/specs/2026-12-05-overview-change-diagram-design.md diagram-model.js tests/diagram-model.test.js prompts/fragments/diagram-rules.md
 git commit -m "chore: close out phase 1 of the change diagram" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
 ```
 
