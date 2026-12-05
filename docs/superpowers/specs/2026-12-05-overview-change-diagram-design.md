@@ -69,8 +69,8 @@ runAgentReview(record)
 | `lockfile` | `package-lock.json`、`npm-shrinkwrap.json`、`pnpm-lock.yaml`、`bun.lock` / `bun.lockb`、`go.sum`，以及任何 `*.lock` |
 | `test` | `test` / `tests` / `__tests__` / `spec` / `specs` 目录下的文件；文件名里 `.test` / `.spec` / `_test` / `_spec` / `-test` / `-spec` 后接扩展名、`_` 或行尾（如 `a.test.ts`、`a_test.go`、`a-test.js`）；任意目录下的 `test_*` |
 | `schema` | `schema` / `schemas` 目录、`schema.sql` / `schema.rb` / `schema.prisma`、`*.schema.json` / `*.schema.sql`、`migrations/` 或 `migration/` 下的 `*.sql`、`*.proto`、`*.graphql`、`*.gql`、`*.prisma` |
-| `docs` | 仓库根的 `docs/` / `doc/` / `documentation/` 目录、`*.md` / `mdx` / `rst` / `txt` / `adoc`、`LICENSE*` / `NOTICE*` / `COPYING*` |
-| `config` | 仓库根的 `.github/` / `.gitlab/` / `config/` 目录、`*.json` / `yaml` / `yml` / `toml` / `ini` / `conf` / `config` / `properties`、常见点文件（`.gitignore`、`.editorconfig`、`.npmrc`、`.env*`、`.dockerignore`，以及 `.eslintrc.js` 这类 `.*rc` 文件）、`Dockerfile*`、`Makefile*` |
+| `docs` | 仓库根的 `docs/` / `doc/` / `documentation/` 目录、`*.md` / `mdx` / `rst` / `txt` / `adoc`、以大写 `LICENSE` / `NOTICE` / `COPYING` 开头的文件名（如 `LICENSE-MIT`、`LICENSEfoo`），或整名就是小写的 `license` / `notice` / `copying` |
+| `config` | 仓库根的 `.github/` / `.gitlab/` / `config/` 目录、`*.json` / `yaml` / `yml` / `toml` / `ini` / `conf` / `config` / `properties`、常见点文件（`.gitignore`、`.editorconfig`、`.npmrc`、`.env*`、`.dockerignore`，以及 `.eslintrc.js` 这类 `.*rc` 文件）、`Dockerfile*` / `Makefile*`（按原始大小写，`Dockerfile.prod`、`Dockerfile-alpine` 都算），或整名就是小写的 `dockerfile` / `makefile` |
 | `code` | 其余。`src/config/`、`internal/docs/` 这类非根目录下的源码仍是 `code` |
 
 再按顺序判定，命中即停：

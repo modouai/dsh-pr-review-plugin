@@ -4353,6 +4353,7 @@ git commit -m "fix(diagram): tighten the final review's loose ends" -m "Co-Autho
 3. 工具 schema 里 `views[].id` 的描述补「不超过 40 字符」（spec §7.3 已同步）。
 4. `diagram-rules.md` 补一句「`kind` 只用于 `sequence` 的边；其他图种带非空 `kind` 也会被拒绝」。
 5. 测试：`autoDiagram` 关闭的用例断言 `status === 'done'`，并加一条关闭时写图被拒（`本轮未计划变更图`）的插件级用例。
+6. 复核后追加：`LICENSE*` / `Dockerfile*` / `Makefile*` 改用原始大小写匹配并只接受整名小写形式，避免 `licenseService.ts`、`dockerfile-parser.ts` 被误分类；测试名正则补行尾（`run_test`、`deploy_test` 算 test）；`diagram-rules.md` 的「原样匹配」改「整词匹配」。spec §5 措辞同步。
 
 Run: `node scripts/stamp.js --check && node --test tests/*.test.js`
 
