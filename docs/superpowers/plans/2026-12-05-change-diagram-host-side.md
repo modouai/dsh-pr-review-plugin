@@ -3738,6 +3738,56 @@ Task 3 复核留下的三条，也顺手收掉。
   assert.deepEqual(shadowed.views.map((view) => view.id), ['flow']);
 ```
 
+Task 7 复核留下的，也顺手收掉。
+
+`index.js` 的 `evaluateDiagramGate` 里，线上写入的 `gate` 补上 `forced`，和 `sanitizeDiagram` 恢复出来的形状一致。把：
+
+```js
+      gate: assessMateriality(record.files),
+```
+
+改成：
+
+```js
+      gate: { ...assessMateriality(record.files), forced: false },
+```
+
+同一个文件顶部那段 `diagram-model.js` 的 import，在它上面加一行注释：
+
+```js
+// The gate needs only assessMateriality; the diagram write tool and the restore path use the rest.
+```
+
+`tests/index.test.js` 末尾补一个测试，钉住「同 head 重试沿用已有的 `diagram`」：
+
+```js
+test('a same-head retry keeps the diagram the earlier attempt planned', async () => {
+  const workspace = await makeGitWorkspace();
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    fetch: diagramFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+    },
+  });
+  try {
+    await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
+    await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
+    const first = await plugin.waitFor(1, (review) => review.status !== 'reviewing', 8000);
+    await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: false });
+    const second = await plugin.waitFor(1, (review) => review.status !== 'reviewing' && review.startedAt !== first.startedAt, 8000);
+    assert.equal(second.diagram.updatedAt, first.diagram.updatedAt, 'the planned diagram is reused, not re-evaluated');
+    assert.equal(second.diagram.gate.forced, false);
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+```
+
+Run: `node --test tests/index.test.js`
+Expected: PASS，多一个测试。
+
 `prompts/fragments/diagram-rules.md` 里三处措辞收紧（Task 6 复核留下的）：
 
 把：
@@ -3842,7 +3892,7 @@ Task 0 的质量审查指出的几处，顺手改掉。都在 `docs/superpowers/
 - [ ] **Step 6: Commit**
 
 ```sh
-git add README.md README.zh-CN.md docs/superpowers/specs/2026-12-05-overview-change-diagram-design.md diagram-model.js tests/diagram-model.test.js prompts/fragments/diagram-rules.md
+git add README.md README.zh-CN.md docs/superpowers/specs/2026-12-05-overview-change-diagram-design.md diagram-model.js tests/diagram-model.test.js prompts/fragments/diagram-rules.md index.js tests/index.test.js
 git commit -m "chore: close out phase 1 of the change diagram" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
 ```
 

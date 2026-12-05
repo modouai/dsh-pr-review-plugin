@@ -86,7 +86,7 @@ runAgentReview(record)
 
 重命名：`status === 'renamed'`，或 `previousPath` 非空且不等于 `path`（Codeup 这类平台会把重命名报成 modified）。纯重命名：重命名且增删行都是 0。无行数：增删行都是 0 且不是重命名，可能是二进制、空文件或只改了权限；这类文件不让改动显得小。
 
-同一 head 的同轮重试沿用已有门槛结果。
+同一 head 的同轮重试沿用已有门槛结果。留给阶段 3 的一个角落：`autoDiagram` 在两次同 head 运行之间被关掉时，已有的一张 `pending` 图会被沿用，runner 仍会要求出图；阶段 3 引入 `gate.forced` 后，关闭时应清掉未完成且非手动的图，保留已完成和手动的。
 
 ## 6. 变更图结构
 
