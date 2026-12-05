@@ -66,10 +66,10 @@ runAgentReview(record)
 
 | 类别 | 判定 |
 |---|---|
-| `lockfile` | `package-lock.json`、`npm-shrinkwrap.json`、`pnpm-lock.yaml`、`bun.lockb`、`go.sum`，以及任何 `*.lock` |
-| `test` | `test` / `tests` / `__tests__` / `spec` / `specs` 目录下的文件；`*.test.*`、`*.spec.*`、`*_test.*`、`*_spec.*`、`*_test_*`、`*_spec_*`；任意目录下的 `test_*` |
-| `schema` | `schema` / `schemas` 目录、`schema.sql` / `schema.rb` / `schema.prisma`、`*.schema.json` / `*.schema.sql`、`migrations/` 下的 `*.sql`、`*.proto`、`*.graphql`、`*.gql`、`*.prisma` |
-| `docs` | 仓库根的 `docs/` / `documentation/` 目录、`*.md` / `mdx` / `rst` / `txt` / `adoc`、`LICENSE*` / `NOTICE*` / `COPYING*` |
+| `lockfile` | `package-lock.json`、`npm-shrinkwrap.json`、`pnpm-lock.yaml`、`bun.lock` / `bun.lockb`、`go.sum`，以及任何 `*.lock` |
+| `test` | `test` / `tests` / `__tests__` / `spec` / `specs` 目录下的文件；文件名里 `.test` / `.spec` / `_test` / `_spec` / `-test` / `-spec` 后接扩展名、`_` 或行尾（如 `a.test.ts`、`a_test.go`、`a-test.js`）；任意目录下的 `test_*` |
+| `schema` | `schema` / `schemas` 目录、`schema.sql` / `schema.rb` / `schema.prisma`、`*.schema.json` / `*.schema.sql`、`migrations/` 或 `migration/` 下的 `*.sql`、`*.proto`、`*.graphql`、`*.gql`、`*.prisma` |
+| `docs` | 仓库根的 `docs/` / `doc/` / `documentation/` 目录、`*.md` / `mdx` / `rst` / `txt` / `adoc`、`LICENSE*` / `NOTICE*` / `COPYING*` |
 | `config` | 仓库根的 `.github/` / `.gitlab/` / `config/` 目录、`*.json` / `yaml` / `yml` / `toml` / `ini` / `conf` / `config` / `properties`、常见点文件（`.gitignore`、`.editorconfig`、`.npmrc`、`.env*`、`.dockerignore`，以及 `.eslintrc.js` 这类 `.*rc` 文件）、`Dockerfile*`、`Makefile*` |
 | `code` | 其余。`src/config/`、`internal/docs/` 这类非根目录下的源码仍是 `code` |
 
@@ -198,7 +198,7 @@ interface DiagramSpec {
 | `title` | string | `applicable: true` 时必填，1–160 字 |
 | `summary` | string | 可选，≤ 1200 字 |
 | `views` | array | `applicable: true` 时必填，1–4 项 |
-| `views[].id` | string | `^[a-zA-Z][a-zA-Z0-9_-]*$`，本次提交内唯一 |
+| `views[].id` | string | `^[a-zA-Z][a-zA-Z0-9_-]*$`，不超过 40 字符，本次提交内唯一 |
 | `views[].type` | enum | `architecture` / `sequence` / `erd` |
 | `views[].title` | string | 1–80 字 |
 | `views[].caption` | string | 可选，≤ 300 字 |
@@ -221,7 +221,7 @@ interface DiagramSpec {
 - 结构：类型与长度、数量上限、`id` 的格式与唯一、`from` / `to` / `group` 引用的 id 存在、`groups` 只用于 architecture、`kind` 只用于 sequence、sequence 之外不允许自环。
 - 至少一个元素带 `change`。只有上下文的图没有意义。
 - 证据：`path` 必须是变更文件，且该文件有可核对的 diff；`line` 必须落在该文件 diff 某个 hunk 的新侧行号范围内，`baseLine` 落在旧侧范围内。hunk 范围由 `diffHunkRanges` 从 `@@ -a,b +c,d @@` 解析。
-- 判定字样：任何文本字段命中即拒绝。英文按大写原样匹配，中文按子串匹配。
+- 判定字样：任何文本字段命中即拒绝。英文按大写整词匹配（避免误伤 `UNSAFE` 这类标识符），中文按子串匹配。
 
 ## 8. 完成判定、重试与生命周期
 
@@ -289,7 +289,7 @@ interface Diagram {
 
 - 整份变更图是几 KB 的 JSON，随轮次条目持久化。没有文件产物，`pruneReviews` 不需要额外清理。
 - `makeRoundEntry` 与 `rollNewRound` 的新条目 `diagram` 为 `null`。
-- `sanitizeRoundEntry` 调 `sanitizeDiagram`：丢弃结构不合法的视图（字段缺失、类型不符，或 `id` 与前一张重复）；状态不在枚举内时给「变更图状态未知」，一个视图都不剩时给「变更图数据损坏」，两种都保留 `gate` 并把 `status` 置为 `error`。缺 `gate` 时按 `material` 读：未启用的数据是 `null`，一个对象缺 `gate` 只说明门槛结果丢了，不能让出图要求随之消失。恢复时不重跑证据核对，校验规则以后收紧也不会让已完成的图失效。
+- `sanitizeRoundEntry` 调 `sanitizeDiagram`：丢弃结构不合法的视图（字段缺失、类型不符，或 `id` 与前一张重复）；状态不在枚举内时置为 `error`，已有 `error` 文本就保留，否则给「变更图状态未知」；一个视图都不剩时给「变更图数据损坏」，两种都保留 `gate` 并把 `status` 置为 `error`。缺 `gate` 时按 `material` 读：未启用的数据是 `null`，一个对象缺 `gate` 只说明门槛结果丢了，不能让出图要求随之消失。恢复时不重跑证据核对，校验规则以后收紧也不会让已完成的图失效。
 - 恢复出来的视图里，元素的内容不检查：可能缺 `label`、`evidence` 可能不是对象。消费方必须兜底——变更清单跳过证据不完整的元素，渲染器在 `label` 缺失时回退到 `id`。
 
 下发：`serializeReview` 顶层增加 `diagram`（当前轮条目的那份），每个视图附带服务端派生的 `changes` 清单，由 `diagramChanges(spec)` 从带 `change` 的节点和边得出：

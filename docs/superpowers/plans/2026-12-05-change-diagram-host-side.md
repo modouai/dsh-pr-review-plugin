@@ -4341,6 +4341,30 @@ git commit -m "fix(diagram): tighten the final review's loose ends" -m "Co-Autho
 
 ---
 
+## 整体复核收尾
+
+独立整分支复核结论「可以合并」，以下 Minor 全修。
+
+**Files:**
+- Modify: `diagram-model.js`、`index.js`、`prompts/fragments/diagram-rules.md`、`tests/diagram-model.test.js`、`tests/index.test.js`（设计文档已由协调方同步）
+
+1. `classifyPath` 与 spec §5 对齐：`Dockerfile*` / `Makefile*`、`LICENSE*` / `NOTICE*` / `COPYING*` 改成前缀匹配；spec 表已补齐实现已有的 `doc/`、`migration/`、`-test`/`-spec`、`bun.lock` 形态。`classifyPath` 测试补 `Dockerfile-alpine`、`Makefile-am`、`LICENSEfoo`。
+2. 写工具在 `ensureDiffFiles` 之后、写回之前复查 `assertDiagramRunner` 与 `assertToolRevision`，关掉 await 窗口。
+3. 工具 schema 里 `views[].id` 的描述补「不超过 40 字符」（spec §7.3 已同步）。
+4. `diagram-rules.md` 补一句「`kind` 只用于 `sequence` 的边；其他图种带非空 `kind` 也会被拒绝」。
+5. 测试：`autoDiagram` 关闭的用例断言 `status === 'done'`，并加一条关闭时写图被拒（`本轮未计划变更图`）的插件级用例。
+
+Run: `node scripts/stamp.js --check && node --test tests/*.test.js`
+
+提交：
+
+```sh
+git add diagram-model.js index.js prompts/fragments/diagram-rules.md tests/diagram-model.test.js tests/index.test.js
+git commit -m "fix(diagram): close the whole-branch review's loose ends" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
 ## 实机探针（人工，需要 DSH）
 
 这一步决定要不要进阶段 2，由人在 DSH 实机上做。
