@@ -1095,6 +1095,279 @@ git commit -m "feat(diagram): validate the diagram structure and its evidence" -
 
 ---
 
+### Task 3 修订：质量审查后的修正
+
+质量审查用约 90 个探针实测：模型可控的畸形输入全部落在 `DiagramError`，规则与设计一致。要修的是两条报错文案，它们是模型最常撞上的拒绝，直接决定修复循环的次数；顺带采纳几条小的。
+
+**Files:**
+- Modify: `diagram-model.js`
+- Modify: `tests/diagram-model.test.js`
+
+改了什么：
+
+- 判定字样的报错带上命中的词：「对调用方没有影响」被拒时，模型要知道是哪个词触发的。
+- hunk 范围为空时分两种情况说：文件只有另一侧的行（删除的文件误用 `line`、新增的文件误用 `baseLine`），还是文件根本没有可引用的行。
+- `evidence` 不是对象、`group` 不是字符串时给出直接的提示；`groups: []`、`kind: ''` 这类空默认值当作没写。
+- 节点和边的 change / evidence 绑定提取成 `changeAndEvidenceOf`。
+- 长度报错带上当前长度；`line` / `baseLine` 都没给时提示各自该用在哪种元素上。
+- 测试夹具里的 `emphasis` 挪到未改动的节点上，和规范「不叠在带 change 的元素上」一致。
+
+- [ ] **Step 1: 改测试**
+
+`tests/diagram-model.test.js` 里 `architectureSpec()` 的 `ledger` 节点去掉 `emphasis: true,`，`orders` 节点加上：
+
+```js
+      { id: 'ledger', label: 'Ledger service', note: '新增的账本服务。', change: 'added', evidence: { path: 'src/ledger.ts', line: 2 } },
+      { id: 'audit', label: 'Audit service', change: 'removed', evidence: { path: 'src/audit.ts', baseLine: 1 } },
+      { id: 'orders', label: 'Orders', sublabel: 'PostgreSQL', emphasis: true },
+```
+
+「validateDiagram returns the normalized spec for a valid view」里的 `assert.equal(spec.nodes[1].emphasis, true);` 改成 `assert.equal(spec.nodes[3].emphasis, true);`。
+
+文件末尾追加四个测试：
+
+```js
+test('malformed shapes are reported as DiagramError, never as crashes', () => {
+  const malformed = [
+    [],
+    null,
+    { ...architectureSpec(), nodes: [null] },
+    { ...architectureSpec(), edges: [{}] },
+    { ...architectureSpec(), groups: {} },
+    { ...architectureSpec(), nodes: [{ id: 'checkout', label: 'Checkout API', change: 'modified', evidence: 'src/checkout.ts:11' }] },
+  ];
+  for (const raw of malformed) {
+    assert.throws(() => validate(raw), DiagramError, JSON.stringify(raw));
+  }
+});
+
+test('the verdict message names the word that tripped', () => {
+  const nodes = architectureSpec().nodes;
+  assert.throws(
+    () => validate({ ...architectureSpec(), nodes: [{ ...nodes[0], note: '对调用方没有影响' }] }),
+    /note 含有判定字样「没有影响」/,
+  );
+  assert.throws(() => validate({ ...architectureSpec(), title: 'SAFE MODE' }), /title 含有判定字样「SAFE」/);
+});
+
+test('evidence on the wrong side of a new or deleted file says which side to use', () => {
+  assert.throws(
+    () => validate({ ...architectureSpec(), nodes: [{ id: 'audit', label: 'Audit service', change: 'removed', evidence: { path: 'src/audit.ts', line: 2 } }] }),
+    /src\/audit\.ts 的 diff 只有旧侧的行；被删除的元素请改用 baseLine/,
+  );
+  assert.throws(
+    () => validate({ ...architectureSpec(), nodes: [{ id: 'ledger', label: 'Ledger service', change: 'added', evidence: { path: 'src/ledger.ts', baseLine: 1 } }] }),
+    /src\/ledger\.ts 的 diff 只有新侧的行；新增或修改的元素请改用 line/,
+  );
+});
+
+test('empty optional fields count as absent', () => {
+  const nodes = architectureSpec().nodes;
+  const spec = validate({
+    type: 'sequence',
+    title: '时序',
+    caption: '   ',
+    groups: [],
+    nodes: [{ id: 'checkout', label: 'Checkout API', change: '', group: '' }],
+    edges: [{ from: 'checkout', to: 'checkout', kind: '', change: 'modified', evidence: { path: 'src/checkout.ts', line: 11 } }],
+  });
+  assert.equal('caption' in spec, false);
+  assert.equal('groups' in spec, false);
+  assert.equal('change' in spec.nodes[0], false);
+  assert.equal('group' in spec.nodes[0], false);
+  assert.equal('kind' in spec.edges[0], false);
+  // An id is trimmed before it is compared with the others.
+  assert.throws(() => validate({ ...architectureSpec(), nodes: [nodes[0], { ...nodes[3], id: ' checkout ' }] }), /节点 id 重复：checkout/);
+});
+```
+
+- [ ] **Step 2: 跑测试，确认失败**
+
+Run: `node --test tests/diagram-model.test.js`
+Expected: FAIL。「names the word that tripped」「says which side to use」「empty optional fields」三个失败，「malformed shapes」里的字符串 `evidence` 一条失败。
+
+- [ ] **Step 3: 改实现**
+
+`diagram-model.js` 里把 `textField` 整个函数换成：
+
+```js
+/** One text field: trimmed, bounded and free of verdict words. Empty when optional and absent. */
+function textField(value, field, max, where, { required = false } = {}) {
+  if (value === undefined || value === null) {
+    if (required) fail(`${field} 不能为空`, where);
+    return '';
+  }
+  if (typeof value !== 'string') fail(`${field} 必须是字符串`, where);
+  const trimmed = value.trim();
+  if (required && trimmed === '') fail(`${field} 不能为空`, where);
+  if (trimmed.length > max) fail(`${field} 超过 ${max} 字（现在 ${trimmed.length} 字）`, where);
+  const hit = VERDICT.exec(trimmed);
+  if (hit !== null) fail(`${field} 含有判定字样「${hit[0]}」；变更图只做定向，不写可合并、无风险这类结论`, where);
+  return trimmed;
+}
+```
+
+把文件末尾的 `evidenceOf` 和 `validateDiagram` 两个函数整体换成下面的三个函数（`changeAndEvidenceOf` 是新提取的）：
+
+```js
+/** The evidence line must fall inside a hunk the PR diff shows for that file. */
+function evidenceOf(raw, where, context) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    fail('evidence 必须是对象 { path, line } 或 { path, baseLine }', where);
+  }
+  const filePath = typeof raw.path === 'string' ? raw.path.trim() : '';
+  if (filePath === '') fail('evidence.path 不能为空', where);
+  if (!context.changedFiles.has(filePath)) fail(`evidence.path 不是本次变更的文件：${filePath}`, where);
+  const diff = context.diffFiles.get(filePath);
+  if (diff === undefined || diff.binary === true || typeof diff.text !== 'string' || diff.text === '') {
+    fail(`${filePath} 没有可核对的 diff，换一个有 diff 的变更文件作证据`, where);
+  }
+  const hasLine = raw.line !== undefined && raw.line !== null;
+  const hasBaseLine = raw.baseLine !== undefined && raw.baseLine !== null;
+  if (hasLine === hasBaseLine) fail('evidence 的 line 与 baseLine 必须给且只给一个（新增或修改用 line，删除用 baseLine）', where);
+  const field = hasLine ? 'line' : 'baseLine';
+  const side = hasLine ? 'head' : 'base';
+  const value = raw[field];
+  if (!Number.isInteger(value) || value < 1) fail(`evidence.${field} 必须是 ≥ 1 的整数`, where);
+  const ranges = diffHunkRanges(diff.text);
+  const shown = ranges[side];
+  if (!shown.some(([start, end]) => value >= start && value <= end)) {
+    if (shown.length === 0 && ranges[hasLine ? 'base' : 'head'].length > 0) {
+      fail(`${filePath} 的 diff 只有${hasLine ? '旧' : '新'}侧的行；${hasLine ? '被删除的元素请改用 baseLine' : '新增或修改的元素请改用 line'}`, where);
+    }
+    const listed = shown.map(([start, end]) => `${start}–${end}`).join('、');
+    fail(listed === ''
+      ? `${filePath} 没有可核对的 diff，换一个有 diff 的变更文件作证据`
+      : `evidence.${field} ${value} 不在该文件 diff 的${hasLine ? '新侧' : '旧侧'} hunk 范围内（${listed}）`, where);
+  }
+  return hasLine ? { path: filePath, line: value } : { path: filePath, baseLine: value };
+}
+
+/** The change mark and its evidence come together or not at all. `kind` names the element in errors. */
+function changeAndEvidenceOf(element, at, context, kind) {
+  const change = changeOf(element.change, at);
+  const hasEvidence = element.evidence !== undefined && element.evidence !== null;
+  if (change === undefined) {
+    if (hasEvidence) fail(`没有 change 的${kind}不写 evidence`, at);
+    return {};
+  }
+  if (!hasEvidence) fail(`带 change 的${kind}必须给 evidence，指向 PR diff 里可见的一行`, at);
+  return { change, evidence: evidenceOf(element.evidence, at, context) };
+}
+
+/**
+ * Validate one view's diagram against the DiagramSpec contract and the PR diff.
+ * `context` is { diffFiles, changedFiles }. Returns the normalized spec: trimmed text,
+ * absent optional fields left out.
+ */
+export function validateDiagram(raw, context, where = '') {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) fail('图结构必须是对象', where);
+  if (!DIAGRAM_TYPES.includes(raw.type)) fail(`type 必须是 ${DIAGRAM_TYPES.join(' / ')}`, where);
+  const type = raw.type;
+  const title = textField(raw.title, 'title', 80, where, { required: true });
+  const caption = textField(raw.caption, 'caption', 300, where);
+  if (!Array.isArray(raw.nodes)) fail('nodes 必须是数组', where);
+  if (raw.nodes.length < 1 || raw.nodes.length > DIAGRAM_LIMITS.maxNodes) {
+    fail(`节点数量须在 1–${DIAGRAM_LIMITS.maxNodes} 之间`, where);
+  }
+  if (!Array.isArray(raw.edges)) fail('edges 必须是数组', where);
+  if (raw.edges.length > DIAGRAM_LIMITS.maxEdges) fail(`边不能超过 ${DIAGRAM_LIMITS.maxEdges} 条`, where);
+
+  const groups = [];
+  // An empty list is what a model emits for "no groups"; it counts as absent.
+  if (raw.groups !== undefined && raw.groups !== null && raw.groups !== '') {
+    if (!Array.isArray(raw.groups)) fail('groups 必须是数组', where);
+    if (raw.groups.length > 0 && type !== 'architecture') fail('只有 architecture 使用 groups', where);
+    if (raw.groups.length > DIAGRAM_LIMITS.maxGroups) fail(`groups 不能超过 ${DIAGRAM_LIMITS.maxGroups} 个`, where);
+    const seen = new Set();
+    raw.groups.forEach((group, index) => {
+      const at = `${where}/groups[${index}]`;
+      const id = idOf(group?.id, at);
+      if (seen.has(id)) fail(`group id 重复：${id}`, at);
+      seen.add(id);
+      groups.push({ id, label: textField(group.label, 'label', 40, at, { required: true }) });
+    });
+  }
+  const groupIds = new Set(groups.map((group) => group.id));
+
+  const nodeIds = new Set();
+  const nodes = raw.nodes.map((node, index) => {
+    const id = idOf(node?.id, `${where}/nodes[${index}]`);
+    const at = `${where}/nodes[${index}]（${id}）`;
+    if (nodeIds.has(id)) fail(`节点 id 重复：${id}`, at);
+    nodeIds.add(id);
+    const next = { id, label: textField(node.label, 'label', 60, at, { required: true }) };
+    const sublabel = textField(node.sublabel, 'sublabel', 80, at);
+    if (sublabel !== '') next.sublabel = sublabel;
+    const note = textField(node.note, 'note', 300, at);
+    if (note !== '') next.note = note;
+    Object.assign(next, changeAndEvidenceOf(node, at, context, '节点'));
+    if (optionalFlag(node.emphasis, 'emphasis', at)) next.emphasis = true;
+    if (node.group !== undefined && node.group !== null && typeof node.group !== 'string') fail('group 必须是字符串', at);
+    const group = typeof node.group === 'string' ? node.group.trim() : '';
+    if (group !== '') {
+      if (type !== 'architecture') fail('只有 architecture 的节点使用 group', at);
+      if (!groupIds.has(group)) fail(`group 引用了不存在的分组：${group}`, at);
+      next.group = group;
+    }
+    return next;
+  });
+
+  const edges = raw.edges.map((edge, index) => {
+    for (const end of ['from', 'to']) {
+      if (typeof edge?.[end] !== 'string' || !nodeIds.has(edge[end].trim())) {
+        fail(`${end} 引用了不存在的节点：${String(edge?.[end])}`, `${where}/edges[${index}]`);
+      }
+    }
+    const from = edge.from.trim();
+    const to = edge.to.trim();
+    const at = `${where}/edges[${index}]（${from}→${to}）`;
+    if (from === to && type !== 'sequence') fail('只有 sequence 允许自调用（from 与 to 相同）', at);
+    const next = { from, to };
+    const label = textField(edge.label, 'label', 40, at);
+    if (label !== '') next.label = label;
+    if (edge.kind !== undefined && edge.kind !== null && edge.kind !== '') {
+      if (type !== 'sequence') fail('只有 sequence 的边使用 kind', at);
+      if (!EDGE_KINDS.includes(edge.kind)) fail('kind 必须是 sync / async / return', at);
+      next.kind = edge.kind;
+    }
+    Object.assign(next, changeAndEvidenceOf(edge, at, context, '边'));
+    return next;
+  });
+
+  if (!nodes.some((node) => node.change !== undefined) && !edges.some((edge) => edge.change !== undefined)) {
+    fail('至少一个节点或边要标 change；只有上下文的图没有意义', where);
+  }
+
+  return {
+    type,
+    title,
+    ...(caption !== '' ? { caption } : {}),
+    nodes,
+    edges,
+    ...(groups.length > 0 ? { groups } : {}),
+  };
+}
+```
+
+文件其余部分（import、常量、`DiagramError`、`fail`、`changeOf`、`optionalFlag`、`idOf`、门槛的两个函数）不动。
+
+- [ ] **Step 4: 跑测试，确认通过**
+
+Run: `node --test tests/diagram-model.test.js`
+Expected: PASS，26 个测试。
+
+再跑全量：`node scripts/stamp.js --check && node --test tests/*.test.js`，Expected: 全部通过，274 个。
+
+- [ ] **Step 5: Commit**
+
+```sh
+git add diagram-model.js tests/diagram-model.test.js
+git commit -m "fix(diagram): make diagram validation errors name their cause" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
 ### Task 4: 提交级校验与派生
 
 **Files:**
@@ -1253,7 +1526,7 @@ export function diagramSatisfied(diagram, headSha) {
 - [ ] **Step 4: 跑测试，确认通过**
 
 Run: `node --test tests/diagram-model.test.js`
-Expected: PASS，26 个测试。
+Expected: PASS，30 个测试。
 
 - [ ] **Step 5: Commit**
 
@@ -1378,7 +1651,7 @@ export function sanitizeDiagram(raw) {
 - [ ] **Step 4: 跑测试，确认通过**
 
 Run: `node --test tests/diagram-model.test.js`
-Expected: PASS，27 个测试。
+Expected: PASS，31 个测试。
 
 - [ ] **Step 5: Commit**
 
@@ -1464,9 +1737,9 @@ Expected: FAIL，报找不到 `prompts/fragments/diagram-rules.md`。
   "caption": "结算从同步写审计改为追加账本",
   "nodes": [
     { "id": "checkout", "label": "Checkout API", "sublabel": "src/checkout.ts", "change": "modified", "evidence": { "path": "src/checkout.ts", "line": 11 } },
-    { "id": "ledger", "label": "Ledger service", "note": "新增的账本服务，结算成功后追加一条记录。", "change": "added", "emphasis": true, "evidence": { "path": "src/ledger.ts", "line": 2 } },
+    { "id": "ledger", "label": "Ledger service", "note": "新增的账本服务，结算成功后追加一条记录。", "change": "added", "evidence": { "path": "src/ledger.ts", "line": 2 } },
     { "id": "audit", "label": "Audit service", "change": "removed", "evidence": { "path": "src/audit.ts", "baseLine": 1 } },
-    { "id": "orders", "label": "Orders", "sublabel": "PostgreSQL" }
+    { "id": "orders", "label": "Orders", "sublabel": "PostgreSQL", "emphasis": true }
   ],
   "edges": [
     { "from": "checkout", "to": "orders", "label": "SQL tx" },
@@ -2168,7 +2441,7 @@ const DIAGRAM_VIEWS = [{
     title: '结算链路',
     nodes: [
       { id: 'checkout', label: 'Checkout API', change: 'modified', evidence: { path: 'src/checkout.ts', line: 11 } },
-      { id: 'ledger', label: 'Ledger service', change: 'added', emphasis: true, evidence: { path: 'src/ledger.ts', line: 2 } },
+      { id: 'ledger', label: 'Ledger service', change: 'added', evidence: { path: 'src/ledger.ts', line: 2 } },
       { id: 'audit', label: 'Audit service', change: 'removed', evidence: { path: 'src/audit.ts', baseLine: 1 } },
     ],
     edges: [
@@ -2707,7 +2980,7 @@ git commit -m "feat(review): persist and serve the round's change diagram" -m "C
 - [ ] **Step 1: 全量测试**
 
 Run: `node scripts/stamp.js --check && node --test tests/*.test.js`
-Expected: 全部 PASS，`fail 0`。测试数应是基线的 248 加上新增的 28 + 8 + 11 个，共 295 个。
+Expected: 全部 PASS，`fail 0`。测试数应是基线的 248 加上新增的 32 + 8 + 11 个，共 299 个。
 
 - [ ] **Step 2: README 的工具清单**
 
