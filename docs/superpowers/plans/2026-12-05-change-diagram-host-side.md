@@ -32,7 +32,8 @@ Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
 
 | 文件 | 职责 |
 |---|---|
-| `diagram-model.js`（新） | 变更图模型，纯函数：`classifyPath`、`assessMateriality`、`diffHunkRanges`、`validateDiagram`、`validateDiagramInput`、`diagramReasonOf`、`diagramChanges`、`diagramSatisfied`、`sanitizeDiagram` |
+| `diagram-model.js`（新） | 变更图模型，纯函数：`classifyPath`、`assessMateriality`、`validateDiagram`、`validateDiagramInput`、`diagramReasonOf`、`diagramChanges`、`diagramSatisfied`、`sanitizeDiagram` |
+| `diff.js` | 新增 `diffHunkRanges`：unified diff 每个 hunk 在新侧和旧侧显示的行范围 |
 | `tests/diagram-model.test.js`（新） | 上面每个函数的单元测试，外加出图规范示例的校验 |
 | `prompts/fragments/diagram-rules.md`（新） | 给 Agent 的出图规范：规则加三个示例 |
 | `prompts.js` | 把新片段登记进 `FRAGMENT_NAMES` |
@@ -113,6 +114,8 @@ git commit -m "docs: align the change diagram spec with the phase 1 contract" -m
 ---
 
 ### Task 1: 路径归类与门槛
+
+> 评审后修订：Task 1 的最终代码以本文件「Task 1 修订」一节为准，那一节替换了本任务里的实现和 `classifyPath` 的用例表。
 
 **Files:**
 - Create: `diagram-model.js`
@@ -304,12 +307,234 @@ git commit -m "feat(diagram): add the materiality gate" -m "Co-Authored-By: Clau
 
 ---
 
+### Task 1 修订：质量审查后的修正
+
+Task 1 的质量审查发现一条真实的 bug 和两处规则缺口。`classifyPath` 与 `assessMateriality` 按下面修订，设计文档 §5 已同步。
+
+**Files:**
+- Modify: `diagram-model.js`
+- Modify: `tests/diagram-model.test.js`
+
+改了什么：
+
+- rc 点文件规则写反了：原来匹配的是 `app.rc.ts`，匹配不到 `.eslintrc.js`。
+- `docs/`、`documentation/`、`config/`、`.github/`、`.gitlab/` 的目录规则锚定到仓库根，`src/config/gen.ts` 这类源码不再被归为配置。
+- 测试与配置同时出现的 PR 原来落不到任何一行：现在「全是 docs / lockfile / test / config」统一判为不出图，原因码按是否含 test、config 选。
+- 归类补了长尾：任意 `*.lock`、`*_test.*` / `*_spec.*`、仓库根的 `test_*`、`schema.{sql,rb,prisma}`、`*.prisma`、`.env*`、`.dockerignore`、`Dockerfile*`、`Makefile*`、`LICENSE-MIT` 这类。
+- `binary` 改名为 `noLineCounts`：它表示「没有行数」，不只是二进制。
+- 长条件拆成每个候选一行。
+
+- [ ] **Step 1: 改测试**
+
+把 `tests/diagram-model.test.js` 里的 `classifyPath` 测试整个函数替换成：
+
+```js
+test('classifyPath sorts a path into its gate category', () => {
+  const cases = [
+    ['pnpm-lock.yaml', 'lockfile'],
+    ['flake.lock', 'lockfile'],
+    ['go.sum', 'lockfile'],
+    ['src/__tests__/checkout.test.ts', 'test'],
+    ['src/api.spec.js', 'test'],
+    ['src/checkout_test.go', 'test'],
+    ['test_checkout.py', 'test'],
+    ['migrations/20261205_add_ledger.sql', 'schema'],
+    ['schemas/order.schema.json', 'schema'],
+    ['db/schema.rb', 'schema'],
+    ['prisma/schema.prisma', 'schema'],
+    ['api/order.proto', 'schema'],
+    ['docs/design/review.md', 'docs'],
+    ['README.md', 'docs'],
+    ['LICENSE', 'docs'],
+    ['LICENSE-MIT', 'docs'],
+    ['.github/workflows/ci.yml', 'config'],
+    ['config/app.yaml', 'config'],
+    ['tsconfig.json', 'config'],
+    ['.gitignore', 'config'],
+    ['.eslintrc.js', 'config'],
+    ['.prettierrc', 'config'],
+    ['.env.example', 'config'],
+    ['.dockerignore', 'config'],
+    ['Dockerfile', 'config'],
+    ['Dockerfile.prod', 'config'],
+    ['Makefile.inc', 'config'],
+    ['src/checkout.ts', 'code'],
+    ['src/latest.ts', 'code'],
+    ['app.rc.ts', 'code'],
+    ['src/config/gen.ts', 'code'],
+    ['internal/docs/gen.go', 'code'],
+  ];
+  for (const [filePath, category] of cases) assert.equal(classifyPath(filePath), category, filePath);
+});
+```
+
+在文件末尾追加四个测试：
+
+```js
+test('tests and configuration together stay immaterial', () => {
+  const file = (path, additions = 1, deletions = 0, extra = {}) => (
+    { path, previousPath: '', status: 'modified', additions, deletions, ...extra }
+  );
+  assert.deepEqual(
+    assessMateriality([file('src/a.test.ts', 30, 0), file('src/b.test.ts', 30, 0), file('.github/workflows/ci.yml', 10, 0)]),
+    { decision: 'immaterial', reasons: ['only-tests-and-supporting-files'] },
+  );
+  assert.deepEqual(
+    assessMateriality([file('tsconfig.json', 10, 0), file('.eslintrc.js', 5, 0), file('README.md')]),
+    { decision: 'immaterial', reasons: ['only-configuration-and-supporting-files'] },
+  );
+});
+
+test('the small-change thresholds are 40 lines and 2 files', () => {
+  const file = (path, additions) => ({ path, previousPath: '', status: 'modified', additions, deletions: 0 });
+  assert.deepEqual(assessMateriality([file('src/a.ts', 39)]), { decision: 'immaterial', reasons: ['small-change'] });
+  assert.deepEqual(assessMateriality([file('src/a.ts', 40)]), { decision: 'material', reasons: ['material-change'] });
+  assert.deepEqual(
+    assessMateriality([file('src/a.ts', 5), file('src/b.ts', 5)]),
+    { decision: 'immaterial', reasons: ['small-change'] },
+  );
+  assert.deepEqual(
+    assessMateriality([file('src/a.ts', 5), file('src/b.ts', 5), file('src/c.ts', 5)]),
+    { decision: 'material', reasons: ['material-change'] },
+  );
+});
+
+test('malformed entries never crash and never make a change look small', () => {
+  assert.deepEqual(assessMateriality(null), { decision: 'immaterial', reasons: ['no-changes'] });
+  assert.deepEqual(
+    assessMateriality([{ path: 'src/a.ts', previousPath: '', status: 'modified', additions: '12', deletions: '3' }, null]),
+    { decision: 'material', reasons: ['material-change'] },
+  );
+  assert.deepEqual(
+    assessMateriality([{ path: 'src/empty.ts', status: 'added', additions: 0, deletions: 0 }]),
+    { decision: 'material', reasons: ['material-change'] },
+  );
+});
+
+test('a file that only moved is a pure rename even when the platform says modified', () => {
+  const moved = { path: 'src/new.ts', previousPath: 'src/old.ts', status: 'modified', additions: 0, deletions: 0 };
+  assert.deepEqual(assessMateriality([moved]), { decision: 'immaterial', reasons: ['rename-only'] });
+});
+```
+
+- [ ] **Step 2: 跑测试，确认失败**
+
+Run: `node --test tests/diagram-model.test.js`
+Expected: FAIL。rc 点文件、目录锚定和「测试加配置」这几处断言失败。
+
+- [ ] **Step 3: 改实现**
+
+把 `diagram-model.js` 整个文件替换成：
+
+```js
+/**
+ * Change-diagram model: the materiality gate, the DiagramSpec contract and its
+ * validation, and the derived change list. Pure functions, no host imports.
+ *
+ * A diagram orients the reviewer — what changed and where it propagates — and is never a
+ * verdict. Every changed element cites a line the PR diff actually shows.
+ */
+
+/**
+ * One change category per path. Order matters: lockfiles and tests come first (a fixture
+ * under `tests/` is a test whatever its extension), then schema, docs and config. The
+ * directory rules for docs and config are anchored at the repository root, so source code
+ * under `src/config/` or `internal/docs/` stays code.
+ */
+export function classifyPath(filePath) {
+  const target = String(filePath ?? '').toLowerCase();
+  const name = target.slice(target.lastIndexOf('/') + 1);
+  const lockfile = /^(?:package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|bun\.lockb?|go\.sum)$/.test(name)
+    || /\.lock$/.test(name);
+  if (lockfile) return 'lockfile';
+  const test = /(?:^|\/)(?:test|tests|__tests__|spec|specs)(?:\/|$)/.test(target)
+    || /[._-](?:test|spec)(?:\.[^/]+|_[^/]*)$/.test(target)
+    || /(?:^|\/)test_[^/]*$/.test(target);
+  if (test) return 'test';
+  const schema = /(?:^|\/)schemas?(?:\/|$)/.test(target)
+    || /(?:^|\/)schema\.(?:sql|rb|prisma)$/.test(target)
+    || /\.schema\.(?:json|sql)$/.test(target)
+    || (/(?:^|\/)migrations?(?:\/|$)/.test(target) && name.endsWith('.sql'))
+    || /\.(?:proto|graphql|gql|prisma)$/.test(target);
+  if (schema) return 'schema';
+  const docs = /^(?:docs?|documentation)\//.test(target)
+    || /\.(?:md|mdx|rst|txt|adoc)$/.test(target)
+    || /^(?:license|notice|copying)(?:[.-]|$)/.test(name);
+  if (docs) return 'docs';
+  const config = /^(?:\.github|\.gitlab|config)\//.test(target)
+    || /\.(?:json|ya?ml|toml|ini|conf|config|properties)$/.test(target)
+    || /^\.(?:gitignore|gitattributes|editorconfig|npmrc|nvmrc|dockerignore)$/.test(name)
+    || /^\.env(?:\..*)?$/.test(name)
+    || /^\.[^/]*rc(?:\.[^/]+)?$/.test(name)
+    || /^(?:dockerfile|makefile)(?:\.[^/]+)?$/.test(name);
+  if (config) return 'config';
+  return 'code';
+}
+
+/** Categories that never make a change material on their own. */
+const SUPPORTING_CATEGORIES = ['docs', 'lockfile', 'test', 'config'];
+
+/**
+ * Whether a change is worth a diagram. The first matching row wins.
+ * `files` are the review record's file entries ({ path, previousPath, status, additions, deletions }).
+ */
+export function assessMateriality(files) {
+  const list = (Array.isArray(files) ? files : []).map((file) => {
+    const additions = Number(file?.additions) || 0;
+    const deletions = Number(file?.deletions) || 0;
+    const renamed = file?.status === 'renamed'
+      || (typeof file?.previousPath === 'string' && file.previousPath !== '' && file.previousPath !== file.path);
+    return {
+      category: classifyPath(file?.path),
+      additions,
+      deletions,
+      pureRename: renamed && additions === 0 && deletions === 0,
+      // No line counts at all: maybe binary, maybe empty or mode-only. Never let such a
+      // file make the change look small.
+      noLineCounts: additions === 0 && deletions === 0 && !renamed,
+    };
+  });
+  const immaterial = (reason) => ({ decision: 'immaterial', reasons: [reason] });
+  if (list.some((file) => file.category === 'schema' && !file.pureRename)) {
+    return { decision: 'material', reasons: ['schema-change'] };
+  }
+  if (list.length === 0) return immaterial('no-changes');
+  if (list.every((file) => SUPPORTING_CATEGORIES.includes(file.category))) {
+    const categories = new Set(list.map((file) => file.category));
+    if (categories.has('test')) return immaterial('only-tests-and-supporting-files');
+    if (categories.has('config')) return immaterial('only-configuration-and-supporting-files');
+    return immaterial('only-docs-and-lockfiles');
+  }
+  if (list.every((file) => file.pureRename)) return immaterial('rename-only');
+  const changedLines = list.reduce((sum, file) => sum + file.additions + file.deletions, 0);
+  if (list.length <= 2 && changedLines < 40 && !list.some((file) => file.noLineCounts)) return immaterial('small-change');
+  return { decision: 'material', reasons: ['material-change'] };
+}
+```
+
+- [ ] **Step 4: 跑测试，确认通过**
+
+Run: `node --test tests/diagram-model.test.js`
+Expected: PASS，10 个测试。
+
+再跑全量：`node scripts/stamp.js --check && node --test tests/*.test.js`
+Expected: 全部通过，258 个。
+
+- [ ] **Step 5: Commit**
+
+```sh
+git add diagram-model.js tests/diagram-model.test.js
+git commit -m "fix(diagram): tighten the materiality gate categories" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
 ### Task 2: hunk 范围
 
 证据核对要知道某个文件的 diff 在新侧和旧侧各显示了哪些行。
 
 **Files:**
-- Modify: `diagram-model.js`
+- Modify: `diff.js`
 - Modify: `tests/diagram-model.test.js`
 
 - [ ] **Step 1: 写失败的测试**
@@ -317,8 +542,8 @@ git commit -m "feat(diagram): add the materiality gate" -m "Co-Authored-By: Clau
 `tests/diagram-model.test.js` 的 import 改成：
 
 ```js
-import { assessMateriality, classifyPath, diffHunkRanges } from '../diagram-model.js';
-import { parseDiff } from '../diff.js';
+import { assessMateriality, classifyPath } from '../diagram-model.js';
+import { diffHunkRanges, parseDiff } from '../diff.js';
 ```
 
 在文件末尾追加。这段 `DIFF` 后面的任务还会用：
@@ -371,11 +596,11 @@ test('diffHunkRanges reads several hunks and a count of one', () => {
 - [ ] **Step 2: 跑测试，确认失败**
 
 Run: `node --test tests/diagram-model.test.js`
-Expected: FAIL，报 `'diffHunkRanges' is not a function`。
+Expected: FAIL，import 报 `does not provide an export named 'diffHunkRanges'`。
 
 - [ ] **Step 3: 实现**
 
-`diagram-model.js` 末尾追加：
+`diff.js` 末尾追加。它是通用的 hunk 头解析，和 `parseDiff` 放在一起：
 
 ```js
 /**
@@ -401,12 +626,12 @@ export function diffHunkRanges(diffText) {
 - [ ] **Step 4: 跑测试，确认通过**
 
 Run: `node --test tests/diagram-model.test.js`
-Expected: PASS，8 个测试。
+Expected: PASS，12 个测试。
 
 - [ ] **Step 5: Commit**
 
 ```sh
-git add diagram-model.js tests/diagram-model.test.js
+git add diff.js tests/diagram-model.test.js
 git commit -m "feat(diagram): parse diff hunk ranges" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
 ```
 
@@ -427,7 +652,6 @@ import {
   DiagramError,
   assessMateriality,
   classifyPath,
-  diffHunkRanges,
   validateDiagram,
 } from '../diagram-model.js';
 ```
@@ -582,9 +806,11 @@ Expected: FAIL，import 报错 `'DiagramError'` / `'validateDiagram'` 没有导�
 
 - [ ] **Step 3: 实现**
 
-`diagram-model.js` 的文件头注释之后、`classifyPath` 之前加入常量和错误类：
+`diagram-model.js` 的文件头注释之后先加一行 import，再加常量和错误类：
 
 ```js
+import { diffHunkRanges } from './diff.js';
+
 export const DIAGRAM_TYPES = Object.freeze(['architecture', 'sequence', 'erd']);
 export const CHANGE_STATUSES = Object.freeze(['added', 'modified', 'removed']);
 export const EDGE_KINDS = Object.freeze(['sync', 'async', 'return']);
@@ -788,7 +1014,7 @@ export function validateDiagram(raw, context, where = '') {
 - [ ] **Step 4: 跑测试，确认通过**
 
 Run: `node --test tests/diagram-model.test.js`
-Expected: PASS，15 个测试。
+Expected: PASS，19 个测试。
 
 - [ ] **Step 5: Commit**
 
@@ -818,7 +1044,6 @@ import {
   diagramChanges,
   diagramReasonOf,
   diagramSatisfied,
-  diffHunkRanges,
   validateDiagram,
   validateDiagramInput,
 } from '../diagram-model.js';
@@ -958,7 +1183,7 @@ export function diagramSatisfied(diagram, headSha) {
 - [ ] **Step 4: 跑测试，确认通过**
 
 Run: `node --test tests/diagram-model.test.js`
-Expected: PASS，19 个测试。
+Expected: PASS，23 个测试。
 
 - [ ] **Step 5: Commit**
 
@@ -1083,7 +1308,7 @@ export function sanitizeDiagram(raw) {
 - [ ] **Step 4: 跑测试，确认通过**
 
 Run: `node --test tests/diagram-model.test.js`
-Expected: PASS，20 个测试。
+Expected: PASS，24 个测试。
 
 - [ ] **Step 5: Commit**
 
@@ -2411,7 +2636,7 @@ git commit -m "feat(review): persist and serve the round's change diagram" -m "C
 - [ ] **Step 1: 全量测试**
 
 Run: `node scripts/stamp.js --check && node --test tests/*.test.js`
-Expected: 全部 PASS，`fail 0`。测试数应是基线的 248 加上新增的 21 + 8 + 11 个，共 288 个。
+Expected: 全部 PASS，`fail 0`。测试数应是基线的 248 加上新增的 25 + 8 + 11 个，共 292 个。
 
 - [ ] **Step 2: README 的工具清单**
 

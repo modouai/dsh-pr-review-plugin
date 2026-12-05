@@ -62,16 +62,16 @@ runAgentReview(record)
 
 不评估：`autoDiagram === false` 且本轮没有手动触发过。此时 `diagram` 保持 `null`，面板不显示这一节。
 
-规则是纯函数 `assessMateriality(files)`。先把每个路径归类：
+规则是纯函数 `assessMateriality(files)`。先把每个路径归类，先命中的类别优先（顺序：lockfile、test、schema、docs、config、code）：
 
 | 类别 | 判定 |
 |---|---|
-| `schema` | `schemas/` 目录、`*.schema.json`、`*.schema.sql`、`schema.sql`、`migrations/**/*.sql`、`*.proto`、`*.graphql`、`*.gql` |
-| `test` | `test` / `tests` / `__tests__` / `spec` / `specs` 目录下的文件，或 `*.test.*`、`*.spec.*` |
-| `docs` | `docs/` / `documentation/` 目录、`*.md` / `mdx` / `rst` / `txt` / `adoc`、`LICENSE` / `NOTICE` / `COPYING` |
-| `lockfile` | `package-lock.json`、`pnpm-lock.yaml`、`yarn.lock`、`bun.lockb`、`Cargo.lock`、`poetry.lock`、`uv.lock`、`Pipfile.lock`、`composer.lock`、`Gemfile.lock`、`go.sum` |
-| `config` | `.github/` / `.gitlab/` / `config/` 目录、`*.json` / `yaml` / `yml` / `toml` / `ini` / `conf` / `config` / `properties`、常见点文件、`Dockerfile`、`Makefile` |
-| `code` | 其余 |
+| `lockfile` | `package-lock.json`、`npm-shrinkwrap.json`、`pnpm-lock.yaml`、`bun.lockb`、`go.sum`，以及任何 `*.lock` |
+| `test` | `test` / `tests` / `__tests__` / `spec` / `specs` 目录下的文件；`*.test.*`、`*.spec.*`、`*_test.*`、`*_spec.*`；仓库根的 `test_*` |
+| `schema` | `schema` / `schemas` 目录、`schema.sql` / `schema.rb` / `schema.prisma`、`*.schema.json` / `*.schema.sql`、`migrations/` 下的 `*.sql`、`*.proto`、`*.graphql`、`*.gql`、`*.prisma` |
+| `docs` | 仓库根的 `docs/` / `documentation/` 目录、`*.md` / `mdx` / `rst` / `txt` / `adoc`、`LICENSE*` / `NOTICE*` / `COPYING*` |
+| `config` | 仓库根的 `.github/` / `.gitlab/` / `config/` 目录、`*.json` / `yaml` / `yml` / `toml` / `ini` / `conf` / `config` / `properties`、常见点文件（`.gitignore`、`.editorconfig`、`.npmrc`、`.env*`、`.dockerignore`，以及 `.eslintrc.js` 这类 `.*rc` 文件）、`Dockerfile*`、`Makefile*` |
+| `code` | 其余。`src/config/`、`internal/docs/` 这类非根目录下的源码仍是 `code` |
 
 再按顺序判定，命中即停：
 
@@ -79,14 +79,12 @@ runAgentReview(record)
 |---|---|---|---|
 | 1 | 有 `schema` 类改动，且不是纯重命名 | `material` | `schema-change` |
 | 2 | 没有文件 | `immaterial` | `no-changes` |
-| 3 | 全是 `docs` 或 `lockfile` | `immaterial` | `only-docs-and-lockfiles` |
-| 4 | 全是 `docs` / `lockfile` / `test` | `immaterial` | `only-tests-and-supporting-files` |
-| 5 | 全是 `docs` / `lockfile` / `config` | `immaterial` | `only-configuration-and-supporting-files` |
-| 6 | 全是纯重命名 | `immaterial` | `rename-only` |
-| 7 | 文件 ≤ 2、增删行合计 < 40、且没有二进制 | `immaterial` | `small-change` |
-| 8 | 其余 | `material` | `material-change` |
+| 3 | 全是 `docs` / `lockfile` / `test` / `config` | `immaterial` | 含 `test` → `only-tests-and-supporting-files`；否则含 `config` → `only-configuration-and-supporting-files`；否则 `only-docs-and-lockfiles` |
+| 4 | 全是纯重命名 | `immaterial` | `rename-only` |
+| 5 | 文件 ≤ 2、增删行合计 < 40、且没有「无行数」的文件 | `immaterial` | `small-change` |
+| 6 | 其余 | `material` | `material-change` |
 
-纯重命名：`status === 'renamed'` 且增删行都是 0。二进制：增删行都是 0 且不是重命名。
+重命名：`status === 'renamed'`，或 `previousPath` 非空且不等于 `path`（Codeup 这类平台会把重命名报成 modified）。纯重命名：重命名且增删行都是 0。无行数：增删行都是 0 且不是重命名，可能是二进制、空文件或只改了权限；这类文件不让改动显得小。
 
 同一 head 的同轮重试沿用已有门槛结果。
 
@@ -410,7 +408,8 @@ interface DiagramChange {
 
 | 文件 | 变化 |
 |---|---|
-| `diagram-model.js`（新） | `DIAGRAM_TYPES`、`assessMateriality`、`diffHunkRanges`、`validateDiagram`、`diagramChanges`、`sanitizeDiagram`。纯函数，不依赖宿主 |
+| `diagram-model.js`（新） | `DIAGRAM_TYPES`、`assessMateriality`、`validateDiagram`、`diagramChanges`、`sanitizeDiagram`。纯函数，不依赖宿主 |
+| `diff.js` | 新增 `diffHunkRanges`：unified diff 每个 hunk 在新侧和旧侧显示的行范围 |
 | `review-runner.js` | 出图步骤、`missingSectionsOf` 与 `gapPrompt` 扩展、`purpose: 'diagram'`、`READONLY_AGENT_PROMPT` |
 | `index.js` | 门槛评估、两个工具、`POST /diagram`、序列化、持久化清洗、配置项 |
 | `prompts/review-task.md`、`prompts/review-data.md` | 新占位符与手动入口的说明 |
