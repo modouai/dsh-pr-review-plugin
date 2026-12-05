@@ -3405,7 +3405,7 @@ test('a persisted diagram is served with its derived change list', async () => {
     assert.deepEqual(review.diagram.views[0].changes, [
       { subject: 'orders', nodeId: 'orders', change: 'modified', path: 'src/a.js', line: 1, side: 'head' },
     ]);
-    // The historical round entry carries the stored data; the derived list lives on the top level.
+    // The round list carries no diagram in v1; the current one is served at the top level with its changes.
     assert.equal(review.rounds[0].diagram, undefined, 'the round list carries no diagram; the top level does');
   } finally {
     await plugin.dispose();

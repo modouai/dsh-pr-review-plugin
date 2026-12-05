@@ -162,7 +162,7 @@ interface DiagramSpec {
 | `immaterial` | 「本轮不产出变更图：改动不满足出图门槛（原因），不需要调用 `review_update_diagram`。」 |
 | 未启用（`diagram` 为 `null`） | 空 |
 
-`coverageRequirement` 在 `material` 时追加「本轮还要求 `review_update_diagram` 写回变更图」。同轮重试且图已存在时，重试说明追加「变更图已存在，不要重写」。
+`coverageRequirement` 在 `material` 且图仍未写回时追加「本轮还要求 `review_update_diagram` 写回变更图」。同轮重试且图已完成时，`diagramSection` 换成一句「变更图已写回或已判定不适用，本轮不需要再调用 `review_update_diagram`」，覆盖率要求不再追加。
 
 排在结论之后：结论是主交付，先落盘，再让出图的 JSON 和修复循环占用上下文。
 
@@ -391,7 +391,7 @@ interface DiagramChange {
 
 ### 阶段 2：面板与文档
 
-`client.diagram.js`（布局、渲染、交互）、总览接入、i18n、`cordis.patch.yml`、README（中英）、版本 0.6.0。
+`client.diagram.js`（布局、渲染、交互）、总览接入、i18n；版本在阶段 1 已升到 0.6.0，阶段 2 不重复 bump。
 
 ### 阶段 3：手动入口
 

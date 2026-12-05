@@ -150,7 +150,7 @@ A workspace that is not a git repository activates no repository: the panel show
 | `pollSeconds` | number ≥ 15 | `60` | How often the plugin polls for open pull requests. It also bounds how quickly new commits are noticed; the minimum is 15 seconds. |
 | `autoReview` | boolean | `true` | Start a round automatically when a pull request first appears or its head SHA changes. Set `false` to review only when you click **Review now**. A failed round is retried after 5 minutes. |
 | `autoAnalyze` | boolean | `true` | Whether the Agent task includes per-file analysis. When false the Agent writes only the overall report and conclusion. |
-| `autoDiagram` | boolean | `true` | Whether a review round asks the agent for a change diagram. When off, the round neither asks for one nor serves diagram data. |
+| `autoDiagram` | boolean | `true` | Whether a review round asks the agent for a change diagram. When off, rounds that start afterwards neither ask for one nor serve diagram data. |
 | `commentLanguage` | `zh`, `en` | `zh` | Language of the published comment (labels, headings, appendix, footer) and the language the built-in prompts ask the model to write in: per-file analysis, conclusion, discussion answers and feedback parsing. It defaults to `zh`, so an English repository needs `commentLanguage: en` explicitly. The setting applies when text is generated; content generated earlier is not rewritten. |
 
 ### Model and limits

@@ -296,13 +296,16 @@ function serializeReview(record) {
     }),
     stale: staleOf(record),
     // The round list carries no diagram: v1 shows only the current round, served at the top level.
-    rounds: (Array.isArray(record.rounds) ? record.rounds : []).map(({ diagram, ...entry }) => ({
-      ...entry,
-      snapshots: (Array.isArray(entry?.snapshots) ? entry.snapshots : []).map((snapshot) => ({
-        ...snapshot,
-        view: conclusionViewOf(snapshot.conclusion, snapshot.findings, snapshot.report?.order ?? []),
-      })),
-    })),
+    rounds: (Array.isArray(record.rounds) ? record.rounds : []).map((entry) => {
+      const { diagram, ...rest } = entry ?? {};
+      return {
+        ...rest,
+        snapshots: (Array.isArray(rest.snapshots) ? rest.snapshots : []).map((snapshot) => ({
+          ...snapshot,
+          view: conclusionViewOf(snapshot.conclusion, snapshot.findings, snapshot.report?.order ?? []),
+        })),
+      };
+    }),
     published: allPublished(record),
     feedback: currentFeedback(record),
     diagram: diagramViewOf(round?.diagram),

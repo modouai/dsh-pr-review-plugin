@@ -150,7 +150,7 @@ dsh --profile <name> --dump-config
 | `pollSeconds` | 数字，≥ 15 | `60` | 轮询 open PR 的间隔，也决定新提交多久被发现；最小 15 秒。 |
 | `autoReview` | 布尔 | `true` | PR 首次出现或 head sha 变化时自动开启一轮审查。设为 `false` 后只在点「立即审查」时审查。失败的轮次 5 分钟后重试。 |
 | `autoAnalyze` | 布尔 | `true` | Agent 任务是否包含逐文件分析；关闭时 Agent 只写总体报告与结论。 |
-| `autoDiagram` | 布尔 | `true` | 审查轮次是否自动出变更图。关闭后本轮不会要求审查 Agent 出图，也不显示变更图数据。 |
+| `autoDiagram` | 布尔 | `true` | 审查轮次是否自动出变更图。关闭之后开始的轮次既不要求审查 Agent 出图，也不下发变更图数据。 |
 | `commentLanguage` | `zh`、`en` | `zh` | 发布评论的语言（固定标签、标题、附录、署名行），也是内置提示词要求模型使用的输出语言：逐文件分析、最终结论、讨论回答、反馈解析。默认 `zh`，英文仓库需要显式设置 `commentLanguage: en`。语言只在生成时生效，已生成的内容不会被重写。 |
 
 ### 模型与上限
