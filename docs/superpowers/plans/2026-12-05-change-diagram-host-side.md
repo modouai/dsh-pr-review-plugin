@@ -3563,7 +3563,7 @@ test('a persisted diagram is served with its derived change list', async () => {
 
 test('a persisted diagram with no displayable view is an explicit error', async () => {
   const plugin = await setup({
-    reviews: { 1: newShapeRecord({ rounds: [diagramRound(plannedDiagram({ status: 'done', views: [{ id: 'x', type: 'erd', title: 'x' }] })]), status: 'done' }) },
+    reviews: { 1: newShapeRecord({ rounds: [diagramRound(plannedDiagram({ status: 'done', views: [{ id: 'x', type: 'erd', title: 'x' }] }))], status: 'done' }) },
   });
   try {
     const review = await plugin.review(1);
