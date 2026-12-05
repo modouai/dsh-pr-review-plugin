@@ -8,10 +8,15 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import {
+  CHANGE_STATUSES,
   DiagramError,
   assessMateriality,
   classifyPath,
+  diagramChanges,
+  diagramReasonOf,
+  diagramSatisfied,
   validateDiagram,
+  validateDiagramInput,
 } from '../diagram-model.js';
 import { diffHunkRanges, parseDiff } from '../diff.js';
 import { unifiedDiffFromFiles } from '../provider-common.js';
@@ -412,4 +417,75 @@ test('empty optional fields count as absent', () => {
   assert.equal('kind' in spec.edges[0], false);
   // An id is trimmed before it is compared with the others.
   assert.throws(() => validate({ ...architectureSpec(), nodes: [nodes[0], { ...nodes[3], id: ' checkout ' }] }), /节点 id 重复：checkout/);
+});
+
+test('validateDiagramInput checks the submission around the views', () => {
+  const view = (overrides = {}) => (
+    { id: 'flow', type: 'architecture', title: '结算链路', diagram: architectureSpec(), ...overrides }
+  );
+  const input = validateDiagramInput({ title: '账本接入', summary: ' 看这里 ', views: [view()] }, CONTEXT);
+  assert.deepEqual(input, {
+    title: '账本接入',
+    summary: '看这里',
+    views: [{ id: 'flow', type: 'architecture', title: '结算链路', caption: '', spec: validate(architectureSpec()) }],
+  });
+  assert.throws(() => validateDiagramInput({ title: 't', views: [] }, CONTEXT), /views 须有 1–4 张/);
+  assert.throws(() => validateDiagramInput({ title: 't', views: [view(), view()] }, CONTEXT), /视图 id 重复：flow/);
+  assert.throws(() => validateDiagramInput({ title: 't', views: [view({ type: 'sequence' })] }, CONTEXT), /不一致/);
+  assert.throws(
+    () => validateDiagramInput({ views: [view()] }, CONTEXT),
+    (error) => error instanceof DiagramError && error.where === 'title',
+  );
+  assert.deepEqual(CHANGE_STATUSES, ['added', 'modified', 'removed']);
+});
+
+test('validateDiagramInput reports every broken view in one message', () => {
+  const broken = (id, line) => ({
+    id,
+    type: 'architecture',
+    title: '结算链路',
+    diagram: {
+      ...architectureSpec(),
+      nodes: [{ id: 'checkout', label: 'Checkout API', change: 'modified', evidence: { path: 'src/checkout.ts', line } }],
+    },
+  });
+  assert.throws(
+    () => validateDiagramInput({ title: 't', views: [broken('a', 99), broken('b', 98)] }, CONTEXT),
+    (error) => error instanceof DiagramError
+      && error.where === ''
+      && error.message === [
+        'views/a/nodes[0]（checkout）：evidence.line 99 不在该文件 diff 的新侧 hunk 范围内（10–14）',
+        'views/b/nodes[0]（checkout）：evidence.line 98 不在该文件 diff 的新侧 hunk 范围内（10–14）',
+      ].join('\n'),
+  );
+});
+
+test('diagramReasonOf requires a real reason', () => {
+  assert.equal(diagramReasonOf(' 没有结构性变化 '), '没有结构性变化');
+  assert.throws(() => diagramReasonOf(''), /reason 不能为空/);
+  assert.throws(() => diagramReasonOf('可以合并'), /判定字样/);
+});
+
+test('diagramChanges lists nodes before edges, each with the line to open', () => {
+  assert.deepEqual(diagramChanges(validate(architectureSpec())), [
+    { subject: 'Checkout API', nodeId: 'checkout', change: 'modified', path: 'src/checkout.ts', line: 11, side: 'head' },
+    { subject: 'Ledger service', nodeId: 'ledger', change: 'added', path: 'src/ledger.ts', line: 2, side: 'head' },
+    { subject: 'Audit service', nodeId: 'audit', change: 'removed', path: 'src/audit.ts', line: 1, side: 'base' },
+    { subject: 'Checkout API → Ledger service', nodeId: null, change: 'added', path: 'src/checkout.ts', line: 11, side: 'head' },
+    { subject: 'Checkout API → Audit service', nodeId: null, change: 'removed', path: 'src/checkout.ts', line: 12, side: 'base' },
+  ]);
+  assert.deepEqual(diagramChanges(null), []);
+});
+
+test('diagramSatisfied follows the gate decision, the status and the head', () => {
+  const diagram = (overrides = {}) => (
+    { gate: { decision: 'material', reasons: ['material-change'], forced: false }, status: 'pending', headSha: 'abc', ...overrides }
+  );
+  assert.equal(diagramSatisfied(null, 'abc'), true, 'nothing planned');
+  assert.equal(diagramSatisfied(diagram({ gate: { decision: 'immaterial', reasons: [], forced: false } }), 'abc'), true);
+  assert.equal(diagramSatisfied(diagram(), 'abc'), false);
+  assert.equal(diagramSatisfied(diagram({ status: 'done' }), 'abc'), true);
+  assert.equal(diagramSatisfied(diagram({ status: 'not-applicable' }), 'abc'), true);
+  assert.equal(diagramSatisfied(diagram({ status: 'done', headSha: 'old' }), 'abc'), false);
+  assert.equal(diagramSatisfied(diagram({ status: 'error' }), 'abc'), false);
 });

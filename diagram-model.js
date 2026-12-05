@@ -288,3 +288,80 @@ export function validateDiagram(raw, context, where = '') {
     ...(groups.length > 0 ? { groups } : {}),
   };
 }
+
+/**
+ * Validate one review_update_diagram submission into what the round stores. Every view is
+ * checked, so one round of repair can fix several broken views at once.
+ */
+export function validateDiagramInput(input, context) {
+  const title = textField(input?.title, 'title', 160, 'title', { required: true });
+  const summary = textField(input?.summary, 'summary', 1200, 'summary');
+  const views = input?.views;
+  if (!Array.isArray(views) || views.length < 1 || views.length > DIAGRAM_LIMITS.maxViews) {
+    fail(`views 须有 1–${DIAGRAM_LIMITS.maxViews} 张`, 'views');
+  }
+  const seen = new Set();
+  const problems = [];
+  const validated = views.flatMap((view, index) => {
+    try {
+      const id = idOf(view?.id, `views[${index}]/id`);
+      if (seen.has(id)) fail(`视图 id 重复：${id}`, `views[${index}]/id`);
+      seen.add(id);
+      if (!DIAGRAM_TYPES.includes(view.type)) fail(`type 必须是 ${DIAGRAM_TYPES.join(' / ')}`, `views[${index}]/type`);
+      const at = `views/${id}`;
+      const viewTitle = textField(view.title, 'title', 80, `${at}/title`, { required: true });
+      const caption = textField(view.caption, 'caption', 300, `${at}/caption`);
+      const spec = validateDiagram(view.diagram, context, at);
+      if (spec.type !== view.type) fail(`diagram.type（${spec.type}）与视图 type（${view.type}）不一致`, `${at}/diagram`);
+      return [{ id, type: view.type, title: viewTitle, caption, spec }];
+    } catch (error) {
+      if (!(error instanceof DiagramError)) throw error;
+      problems.push(error.where === '' ? error.message : `${error.where}：${error.message}`);
+      return [];
+    }
+  });
+  if (problems.length > 0) fail(problems.join('\n'), '');
+  return { title, summary, views: validated };
+}
+
+/** The not-applicable reason: required, bounded and free of verdict words. */
+export function diagramReasonOf(value) {
+  return textField(value, 'reason', DIAGRAM_LIMITS.maxReasonChars, 'reason', { required: true });
+}
+
+/**
+ * Flat list of the changed elements for the panel: nodes first, then edges, each in array
+ * order, each with the diff line to open.
+ */
+export function diagramChanges(spec) {
+  const labelOf = new Map((spec?.nodes ?? []).map((node) => [node.id, node.label]));
+  const row = (subject, nodeId, element) => ({
+    subject,
+    nodeId,
+    change: element.change,
+    path: element.evidence.path,
+    line: element.evidence.line ?? element.evidence.baseLine,
+    side: element.evidence.line === undefined ? 'base' : 'head',
+  });
+  const rows = [];
+  for (const node of spec?.nodes ?? []) {
+    if (node.change === undefined || node.evidence === undefined) continue;
+    rows.push(row(node.label, node.id, node));
+  }
+  for (const edge of spec?.edges ?? []) {
+    if (edge.change === undefined || edge.evidence === undefined) continue;
+    rows.push(row(`${labelOf.get(edge.from) ?? edge.from} → ${labelOf.get(edge.to) ?? edge.to}`, null, edge));
+  }
+  return rows;
+}
+
+/**
+ * Whether the round's diagram requirement is met. Nothing planned counts as met; a planned
+ * diagram is met once it was written, or judged not applicable, for this head.
+ */
+export function diagramSatisfied(diagram, headSha) {
+  if (diagram === null || diagram === undefined) return true;
+  if (diagram.gate?.decision !== 'material') return true;
+  if (diagram.status !== 'done' && diagram.status !== 'not-applicable') return false;
+  return diagram.headSha === headSha;
+}
