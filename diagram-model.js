@@ -84,13 +84,15 @@ function idOf(value, where) {
  * under `src/config/` or `internal/docs/` stays code.
  */
 export function classifyPath(filePath) {
-  const target = String(filePath ?? '').toLowerCase();
+  const raw = String(filePath ?? '');
+  const target = raw.toLowerCase();
   const name = target.slice(target.lastIndexOf('/') + 1);
+  const rawName = raw.slice(raw.lastIndexOf('/') + 1);
   const lockfile = /^(?:package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|bun\.lockb?|go\.sum)$/.test(name)
     || /\.lock$/.test(name);
   if (lockfile) return 'lockfile';
   const test = /(?:^|\/)(?:test|tests|__tests__|spec|specs)(?:\/|$)/.test(target)
-    || /[._-](?:test|spec)(?:\.[^/]+|_[^/]*)$/.test(target)
+    || /[._-](?:test|spec)(?:\.[^/]+|_[^/]*|$)/.test(target)
     || /(?:^|\/)test_[^/]*$/.test(target);
   if (test) return 'test';
   const schema = /(?:^|\/)schemas?(?:\/|$)/.test(target)
@@ -101,14 +103,16 @@ export function classifyPath(filePath) {
   if (schema) return 'schema';
   const docs = /^(?:docs?|documentation)\//.test(target)
     || /\.(?:md|mdx|rst|txt|adoc)$/.test(target)
-    || /^(?:license|notice|copying)/.test(name);
+    || /^(?:LICEN[CS]E|NOTICE|COPYING)/.test(rawName)
+    || /^(?:license|notice|copying)$/.test(name);
   if (docs) return 'docs';
   const config = /^(?:\.github|\.gitlab|config)\//.test(target)
     || /\.(?:json|ya?ml|toml|ini|conf|config|properties)$/.test(target)
     || /^\.(?:gitignore|gitattributes|editorconfig|npmrc|nvmrc|dockerignore)$/.test(name)
     || /^\.env(?:\..*)?$/.test(name)
     || /^\.[^/]*rc(?:\.[^/]+)?$/.test(name)
-    || /^(?:dockerfile|makefile)(?:[.-][^/]+)?$/.test(name);
+    || /^(?:Dockerfile|Makefile)(?:[.-][^/]*)?$/.test(rawName)
+    || /^(?:dockerfile|makefile)$/.test(name);
   if (config) return 'config';
   return 'code';
 }
