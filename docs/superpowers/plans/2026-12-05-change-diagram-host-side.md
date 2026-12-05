@@ -2631,7 +2631,8 @@ git commit -m "feat(review): persist and serve the round's change diagram" -m "C
 
 **Files:**
 - Modify: `README.md`、`README.zh-CN.md`（只在「对话工具」清单里加一行）
-- Modify: `docs/superpowers/specs/2026-12-05-overview-change-diagram-design.md`（状态行）
+- Modify: `docs/superpowers/specs/2026-12-05-overview-change-diagram-design.md`（措辞、已知局限、状态行）
+- Modify: `tests/diagram-model.test.js`（补五个归类用例，改一条断言）
 
 - [ ] **Step 1: 全量测试**
 
@@ -2676,7 +2677,64 @@ Expected: 全部 PASS，`fail 0`。测试数应是基线的 248 加上新增的 
 The change diagram (`review_update_diagram`) is written only when the review agent's task asks for one: only material changes get a diagram, and every changed element must point at a line the PR diff actually shows. The overview's diagram section arrives in phase 2; this phase only serves the data.
 ```
 
-- [ ] **Step 3: spec 的几处措辞**
+- [ ] **Step 3: 门槛的小尾巴**
+
+Task 1 复核留下的几条小的，顺手收掉。
+
+`tests/diagram-model.test.js` 的 `classifyPath` 用例表末尾补五行：
+
+```js
+    ['tests/fixtures/migration.sql', 'test'],
+    ['tests/fixtures/api.proto', 'test'],
+    ['src/config/settings.yaml', 'config'],
+    ['docs/img.png', 'docs'],
+    ['.github/scripts/release.sh', 'config'],
+```
+
+「malformed entries never crash and never make a change look small」这个测试里，数字字符串那条断言被同组的 `null` 条目掩盖了，拦不住 `Number()` 强转被去掉的回归。把：
+
+```js
+  assert.deepEqual(
+    assessMateriality([{ path: 'src/a.ts', previousPath: '', status: 'modified', additions: '12', deletions: '3' }, null]),
+    { decision: 'material', reasons: ['material-change'] },
+  );
+```
+
+改成：
+
+```js
+  // Line counts may arrive as numeric strings (Gitee does): they must still count.
+  assert.deepEqual(
+    assessMateriality([
+      { path: 'src/a.ts', previousPath: '', status: 'modified', additions: '10', deletions: '5' },
+      { path: 'src/b.ts', previousPath: '', status: 'modified', additions: '12', deletions: '8' },
+    ]),
+    { decision: 'immaterial', reasons: ['small-change'] },
+  );
+  assert.deepEqual(
+    assessMateriality([{ path: 'src/a.ts', previousPath: '', status: 'modified', additions: '12', deletions: '3' }, null]),
+    { decision: 'material', reasons: ['material-change'] },
+  );
+```
+
+Run: `node --test tests/diagram-model.test.js`
+Expected: PASS，仍是 10 个测试（用例加在已有测试里）。
+
+设计文档 §5 的类别表，「仓库根的 `test_*`」改成「任意目录下的 `test_*`」；`*_test.*` / `*_spec.*` 改成 `*_test.*` / `*_spec.*` / `*_test_*` / `*_spec_*`，与实现一致。
+
+设计文档「探针」一节末尾加上已知局限：
+
+```
+门槛的已知局限，探针时留意误判率：
+
+- 仓库根 `config/` 目录下的源码（例如 `config/default.ts`）仍归为配置，只改它的 PR 不出图。
+- 非根目录的 `docs/`、`config/` 下扩展名不在清单里的文件归为 code，方向是多出图。
+- 图片等二进制资产没有行数，一律按实质改动处理。
+- Alembic、Rails 迁移这类用代码写的迁移不会被识别为 schema 改动。
+- GitHub 把复制文件报成 `copied`，没有行数时按纯重命名处理。
+```
+
+- [ ] **Step 4: spec 的几处措辞**
 
 Task 0 的质量审查指出的几处，顺手改掉。都在 `docs/superpowers/specs/2026-12-05-overview-change-diagram-design.md`。
 
@@ -2732,14 +2790,14 @@ Task 0 的质量审查指出的几处，顺手改掉。都在 `docs/superpowers/
 
 §16「轮次变长」那一条里的「阶段 0 记录耗时增量」改成「探针记录耗时增量」。
 
-- [ ] **Step 4: spec 的状态行**
+- [ ] **Step 5: spec 的状态行**
 
 把 `状态：设计草案，待评审` 改成 `状态：阶段 1 已实现，待实机探针`。
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 6: Commit**
 
 ```sh
-git add README.md README.zh-CN.md docs/superpowers/specs/2026-12-05-overview-change-diagram-design.md
+git add README.md README.zh-CN.md docs/superpowers/specs/2026-12-05-overview-change-diagram-design.md tests/diagram-model.test.js
 git commit -m "docs: note the diagram write tool while the panel section is pending" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
 ```
 
