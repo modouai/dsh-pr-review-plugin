@@ -4366,6 +4366,17 @@ git commit -m "fix(diagram): close the whole-branch review's loose ends" -m "Co-
 
 ---
 
+## 结论行内开关的挤压修复
+
+本地实机测试时发现「修改建议」条目的正文被挤成一列。原因不在数据：`.prr-linklike` 是给整行链接用的 `display:block;width:100%`，被复用到与正文同处一个 flex 行的「隐藏 / 显示」按钮上；按钮吃掉整行宽度，正文缩到 min-content（约一个汉字宽）。
+
+- `client.core.js` 新增 `.prr-linklike-inline{display:inline-block;width:auto;flex:0 0 auto;white-space:nowrap;word-break:normal}`，放在 `.prr-linklike` 之后。
+- `client.conclusion.js` 的隐藏 / 显示按钮改用 `prr-linklike prr-linklike-inline`。
+- `tests/client.test.js` 增加回归测试：按钮带行内修饰类，CSS 规则含 `width:auto` 与 `flex:0 0 auto`。
+- `client.js` 的 chunk 戳随 `node scripts/stamp.js` 更新。
+
+---
+
 ## 实机探针（人工，需要 DSH）
 
 这一步决定要不要进阶段 2，由人在 DSH 实机上做。
