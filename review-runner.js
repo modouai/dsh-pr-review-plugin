@@ -76,7 +76,7 @@ function currentDiagram(record) {
 /** Whether this round still owes a diagram: planned, material, and not written for this head. */
 function diagramPending(record) {
   const diagram = currentDiagram(record);
-  if (diagram === null || diagram.gate?.decision !== 'material') return false;
+  if (diagram === null || diagram.gate?.decision === 'immaterial') return false;
   return !diagramSatisfied(diagram, record.headSha ?? record.pull?.headSha ?? '');
 }
 
@@ -84,7 +84,7 @@ function diagramPending(record) {
 function diagramSectionOf(record) {
   const diagram = currentDiagram(record);
   if (diagram === null) return '';
-  if (diagram.gate?.decision !== 'material') {
+  if (diagram.gate?.decision === 'immaterial') {
     const reasons = (diagram.gate?.reasons ?? []).join('、');
     return `本轮不产出变更图：改动不满足出图门槛（${reasons}），不需要调用 \`review_update_diagram\`。`;
   }

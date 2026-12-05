@@ -2973,7 +2973,7 @@ export function apply(ctx, config) {
           assertDiagramRunner(record, exec.agent);
           const round = currentRoundEntry(record);
           const diagram = round.diagram;
-          if (diagram === null || diagram === undefined || diagram.gate?.decision !== 'material') {
+          if (diagram === null || diagram === undefined || diagram.gate?.decision === 'immaterial') {
             throw toolError(TOOL_ERROR.conflict, '本轮未计划变更图（改动不满足出图门槛，或未启用变更图），不需要写入。');
           }
           assertToolRevision(record, args.revision);

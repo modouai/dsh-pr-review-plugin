@@ -2545,11 +2545,12 @@ test('serializeReview sends a null conclusionView until a snapshot is frozen', a
   }
 });
 
-test('a null round entry does not break the payload', async () => {
+test('a null round entry in the cache is cleaned on restore', async () => {
   const plugin = await setup({
     reviews: { 1: newShapeRecord({ rounds: [null] }) },
   });
   try {
+    // Restore turns the null into a sound entry before serialization ever sees it.
     const review = await plugin.review();
     assert.equal(review.rounds.length, 1);
     assert.deepEqual(review.rounds[0].snapshots, []);

@@ -576,6 +576,7 @@ test('a planned diagram that is never written leaves the round incomplete', asyn
   assert.equal(record.run.status, 'incomplete');
   assert.deepEqual(record.run.missingSections, ['变更图（review_update_diagram）']);
   assert.match(record.run.error, /审查未完成/);
+  assert.match(record.run.error, /变更图（review_update_diagram）未写回/);
 });
 
 test('a not-applicable diagram satisfies the planned step', async () => {
