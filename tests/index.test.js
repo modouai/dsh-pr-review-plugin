@@ -2178,6 +2178,36 @@ async function writeReportAndConclusion(executeTool, agent) {
   }, agent);
 }
 
+/** A valid submission for the material PR above: one architecture view with three changed nodes. */
+const DIAGRAM_VIEWS = [{
+  id: 'flow',
+  type: 'architecture',
+  title: '结算链路',
+  diagram: {
+    type: 'architecture',
+    title: '结算链路',
+    nodes: [
+      { id: 'checkout', label: 'Checkout API', change: 'modified', evidence: { path: 'src/checkout.ts', line: 11 } },
+      { id: 'ledger', label: 'Ledger service', change: 'added', evidence: { path: 'src/ledger.ts', line: 2 } },
+      { id: 'audit', label: 'Audit service', change: 'removed', evidence: { path: 'src/audit.ts', baseLine: 1 } },
+    ],
+    edges: [
+      { from: 'checkout', to: 'ledger', label: 'append entry', change: 'added', evidence: { path: 'src/checkout.ts', line: 11 } },
+      { from: 'checkout', to: 'audit', label: 'log event', change: 'removed', evidence: { path: 'src/checkout.ts', baseLine: 12 } },
+    ],
+    groups: [{ id: 'prod', label: 'Production' }],
+  },
+}];
+
+/** The panel-side list derived from DIAGRAM_VIEWS. */
+const DIAGRAM_CHANGES = [
+  { subject: 'Checkout API', nodeId: 'checkout', change: 'modified', path: 'src/checkout.ts', line: 11, side: 'head' },
+  { subject: 'Ledger service', nodeId: 'ledger', change: 'added', path: 'src/ledger.ts', line: 2, side: 'head' },
+  { subject: 'Audit service', nodeId: 'audit', change: 'removed', path: 'src/audit.ts', line: 1, side: 'base' },
+  { subject: 'Checkout API → Ledger service', nodeId: null, change: 'added', path: 'src/checkout.ts', line: 11, side: 'head' },
+  { subject: 'Checkout API → Audit service', nodeId: null, change: 'removed', path: 'src/checkout.ts', line: 12, side: 'base' },
+];
+
 test('agent engine runs through the plugin, binds writes to its PR, and refuses publish', async () => {
   const workspace = await makeGitWorkspace();
   const base = legacyReview();
@@ -3158,6 +3188,160 @@ test('autoDiagram off leaves the round without a diagram', async () => {
     await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
     const done = await plugin.waitFor(1, (review) => review.status !== 'reviewing', 8000);
     assert.equal(done.diagram, null);
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+/** Start one review round on a git workspace and wait until it stops reviewing. */
+async function runRound(plugin, workspace, number = 1) {
+  await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
+  await plugin.call('/pr-review-api/review', 'POST', { number, force: true });
+  return plugin.waitFor(number, (review) => review.status !== 'reviewing', 8000);
+}
+
+test('the review agent writes the diagram and the payload carries derived changes', async () => {
+  const workspace = await makeGitWorkspace();
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    fetch: diagramFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      const got = await executeTool('review_get', {}, agent);
+      await executeTool('review_update_diagram', {
+        revision: revisionOf(got),
+        applicable: true,
+        title: '账本接入',
+        summary: '结算改走账本',
+        views: DIAGRAM_VIEWS,
+      }, agent);
+    },
+  });
+  try {
+    const done = await runRound(plugin, workspace);
+    assert.equal(done.status, 'done');
+    assert.equal(done.diagram.status, 'done');
+    assert.equal(done.diagram.title, '账本接入');
+    assert.equal(done.diagram.summary, '结算改走账本');
+    assert.equal(done.diagram.views[0].spec.nodes.length, 3);
+    assert.equal(done.diagram.views[0].id, 'flow');
+    // The panel-side change list is derived at serialization; Task 10 wires it and asserts DIAGRAM_CHANGES.
+    assert.ok(done.audit.some((entry) => entry.tool === 'review_update_diagram'));
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('a planned diagram that is never written leaves the round incomplete', async () => {
+  const workspace = await makeGitWorkspace();
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    fetch: diagramFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+    },
+  });
+  try {
+    const done = await runRound(plugin, workspace);
+    assert.equal(done.status, 'incomplete');
+    assert.deepEqual(done.run.missingSections, ['变更图（review_update_diagram）']);
+    assert.equal(done.diagram.status, 'pending');
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('the agent can close the diagram step as not applicable', async () => {
+  const workspace = await makeGitWorkspace();
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    fetch: diagramFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      const got = await executeTool('review_get', {}, agent);
+      await executeTool('review_update_diagram', {
+        revision: revisionOf(got),
+        applicable: false,
+        reason: '只是把一处常量换了名字，没有结构性变化',
+      }, agent);
+    },
+  });
+  try {
+    const done = await runRound(plugin, workspace);
+    assert.equal(done.status, 'done');
+    assert.equal(done.diagram.status, 'not-applicable');
+    assert.equal(done.diagram.reason, '只是把一处常量换了名字，没有结构性变化');
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('a stale revision and evidence outside the PR diff are both refused, then the retry lands', async () => {
+  const workspace = await makeGitWorkspace();
+  const stale = {};
+  const outside = {};
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    fetch: diagramFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      const revision = revisionOf(await executeTool('review_get', {}, agent));
+      const badView = JSON.parse(JSON.stringify(DIAGRAM_VIEWS));
+      badView[0].diagram.nodes[1].evidence.line = 99;
+      try {
+        await executeTool('review_update_diagram', { revision: revision - 1, applicable: true, title: 't', views: DIAGRAM_VIEWS }, agent);
+      } catch (error) {
+        stale.message = error.message;
+      }
+      try {
+        await executeTool('review_update_diagram', { revision, applicable: true, title: 't', views: badView }, agent);
+      } catch (error) {
+        outside.message = error.message;
+      }
+      await executeTool('review_update_diagram', { revision, applicable: true, title: '账本接入', views: DIAGRAM_VIEWS }, agent);
+    },
+  });
+  try {
+    const done = await runRound(plugin, workspace);
+    assert.match(String(stale.message), /审查数据已被更新/);
+    assert.equal(
+      outside.message,
+      'views/flow/nodes[1]（ledger）：evidence.line 99 不在该文件 diff 的新侧 hunk 范围内（1–5）',
+    );
+    assert.equal(done.diagram.status, 'done');
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('only the running review agent may write the diagram, and only when planned', async () => {
+  const workspace = await makeGitWorkspace();
+  const unplanned = {};
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    fetch: agentFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      const revision = revisionOf(await executeTool('review_get', {}, agent));
+      try {
+        await executeTool('review_update_diagram', { revision, applicable: true, title: 't', views: DIAGRAM_VIEWS }, agent);
+      } catch (error) {
+        unplanned.message = error.message;
+      }
+    },
+  });
+  try {
+    await runRound(plugin, workspace);
+    assert.match(String(unplanned.message), /本轮未计划变更图/);
+    await assert.rejects(
+      () => plugin.runTool('review_update_diagram', { revision: 1, applicable: false, reason: '没有结构性变化' }, { session: { id: 'session-main' } }),
+      /只能由审查 Agent 写入/,
+    );
   } finally {
     await plugin.dispose();
     await rm(workspace.dir, { recursive: true, force: true });

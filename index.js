@@ -2048,6 +2048,16 @@ export function apply(ctx, config) {
     throw toolError(TOOL_ERROR.conflict, '该审查会话已被新一轮替换或已结束，不能再写入；请使用当前审查会话。');
   }
 
+  /** Only the session running this record's review owns the diagram plan and may write it. */
+  function assertDiagramRunner(record, agent) {
+    const sessionId = agentSessionId(agent);
+    if (sessionId !== '' && record.run?.status === 'running' && record.run.agentSessionId === sessionId) return;
+    if (sessionId !== '' && agentReviewBinding.has(sessionId)) {
+      throw toolError(TOOL_ERROR.conflict, '该审查会话已被新一轮替换或已结束，不能再写入；请使用当前审查会话。');
+    }
+    throw toolError(TOOL_ERROR.conflict, '变更图只能由审查 Agent 写入，且须在本轮审查轮次内。');
+  }
+
   /** Reject a write whose revision is stale: the model re-reads and retries. */
   function assertToolRevision(record, revision) {
     const current = record.revision ?? 0;
@@ -2906,6 +2916,85 @@ export function apply(ctx, config) {
             `已写入结论（revision ${record.revision}）：${snapshot.verdict} · ${conclusion.summary.slice(0, 160)}`,
             `阻塞项 ${conclusionViewOf(conclusion, record.findings, record.report?.order ?? []).blockers.length} 条 · 修改建议 ${conclusionViewOf(conclusion, record.findings, record.report?.order ?? []).suggestions.length} 条`,
             '这就是下一份发布评论的正文；在审查面板点「发布」并按需勾选后即可发出。',
+          ]);
+        },
+      },
+      {
+        name: 'review_update_diagram',
+        description: '写回本轮的变更图（1–4 张带变更标记的视图，一次整体替换），显示在审查面板总览的「变更图」一节。只在任务消息要求出图时调用；必须带 review_get 返回的 revision 做乐观锁。',
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            revision: { type: 'integer', description: 'review_get 返回的 revision。' },
+            applicable: { type: 'boolean', description: 'false：读完代码后确认没有值得画的结构性变化，此时 reason 必填。' },
+            reason: { type: 'string', description: 'applicable 为 false 时的理由；不超过 600 字。' },
+            title: { type: 'string', description: '这组变更图的标题；1–160 字。' },
+            summary: { type: 'string', description: '一两句话说明这组图看什么；不超过 1200 字。' },
+            views: {
+              type: 'array',
+              description: '1–4 张视图；每张 { id, type, title, caption?, diagram }。diagram 是出图规范里的图结构 { type, title, caption?, nodes, edges, groups? }。',
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: { type: 'string', description: '视图 id：字母开头，只含字母、数字、_、-。' },
+                  type: { type: 'string', enum: ['architecture', 'sequence', 'erd'], description: '图种。' },
+                  title: { type: 'string', description: '视图标题；1–80 字。' },
+                  caption: { type: 'string', description: '这张图看什么；不超过 300 字。' },
+                  diagram: { type: 'object', additionalProperties: true, description: '图结构，字段见出图规范。' },
+                },
+                required: ['id', 'type', 'title', 'diagram'],
+              },
+            },
+            number: numberProperty,
+          },
+          required: ['revision', 'applicable'],
+        },
+        output: textOutput,
+        async execute(args, exec) {
+          const record = requireToolReview(exec.agent, args.number);
+          assertDiagramRunner(record, exec.agent);
+          const round = currentRoundEntry(record);
+          const diagram = round.diagram;
+          if (diagram === null || diagram === undefined || diagram.gate?.decision !== 'material') {
+            throw toolError(TOOL_ERROR.conflict, '本轮未计划变更图（改动不满足出图门槛，或未启用变更图），不需要写入。');
+          }
+          assertToolRevision(record, args.revision);
+          if (JSON.stringify(args).length > DIAGRAM_LIMITS.maxInputChars) {
+            throw toolError(TOOL_ERROR.limitExceeded, `变更图超过 ${DIAGRAM_LIMITS.maxInputChars} 字符，请精简后重试。`);
+          }
+          const now = Date.now();
+          if (args.applicable === false) {
+            let reason;
+            try {
+              reason = diagramReasonOf(args.reason);
+            } catch (error) {
+              if (!(error instanceof DiagramError)) throw error;
+              throw toolError(TOOL_ERROR.invalidArgs, error.message);
+            }
+            round.diagram = { ...diagram, status: 'not-applicable', error: null, reason, title: '', summary: '', views: [], updatedAt: now, source: 'model' };
+            recordToolAudit(record, exec, 'review_update_diagram', `不适用：${reason.slice(0, 80)}`);
+            scheduleSave();
+            return toolText(['已记录：本轮没有需要画的变更图。', `理由：${reason}`]);
+          }
+          let input;
+          try {
+            input = validateDiagramInput(args, {
+              diffFiles: await ensureDiffFiles(record),
+              changedFiles: new Set((record.files ?? []).map((item) => item.path)),
+            });
+          } catch (error) {
+            if (!(error instanceof DiagramError)) throw error;
+            throw toolError(TOOL_ERROR.invalidArgs, error.where === '' ? error.message : `${error.where}：${error.message}`);
+          }
+          round.diagram = { ...diagram, ...input, status: 'done', error: null, reason: '', updatedAt: now, source: 'model' };
+          recordToolAudit(record, exec, 'review_update_diagram', `${input.views.length} 个视图`);
+          scheduleSave();
+          return toolText([
+            `已写入变更图：${input.views.length} 个视图`,
+            ...input.views.map((view) => `- ${view.id}（${view.type}）：${view.title}，${view.spec.nodes.length} 个节点、${view.spec.edges.length} 条边`),
+            '需要修改请重新 review_get 取 revision 后整体重写。',
           ]);
         },
       },
