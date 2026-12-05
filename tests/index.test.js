@@ -3188,14 +3188,21 @@ test('a small change is not planned', async () => {
   }
 });
 
-test('autoDiagram off leaves the round without a diagram', async () => {
+test('autoDiagram off leaves the round without a diagram and refuses a write', async () => {
   const workspace = await makeGitWorkspace();
+  const refused = {};
   const plugin = await setup({
     autoDiagram: false,
     reviewCoverageRetries: 0,
     fetch: diagramFetch(workspace.headSha),
     onAgentFollowup: async ({ agent, executeTool }) => {
       await writeReportAndConclusion(executeTool, agent);
+      const revision = revisionOf(await executeTool('review_get', {}, agent));
+      try {
+        await executeTool('review_update_diagram', { revision, applicable: true, title: 't', views: DIAGRAM_VIEWS }, agent);
+      } catch (error) {
+        refused.message = error.message;
+      }
     },
   });
   try {
@@ -3203,6 +3210,8 @@ test('autoDiagram off leaves the round without a diagram', async () => {
     await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
     const done = await plugin.waitFor(1, (review) => review.status !== 'reviewing', 8000);
     assert.equal(done.diagram, null);
+    assert.equal(done.status, 'done');
+    assert.match(String(refused.message), /本轮未计划变更图/);
   } finally {
     await plugin.dispose();
     await rm(workspace.dir, { recursive: true, force: true });

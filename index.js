@@ -2954,7 +2954,7 @@ export function apply(ctx, config) {
                 type: 'object',
                 additionalProperties: false,
                 properties: {
-                  id: { type: 'string', description: '视图 id：字母开头，只含字母、数字、_、-。' },
+                  id: { type: 'string', description: '视图 id：字母开头，只含字母、数字、_、-，不超过 40 字符。' },
                   type: { type: 'string', enum: ['architecture', 'sequence', 'erd'], description: '图种。' },
                   title: { type: 'string', description: '视图标题；1–80 字。' },
                   caption: { type: 'string', description: '这张图看什么；不超过 300 字。' },
@@ -2994,10 +2994,14 @@ export function apply(ctx, config) {
             scheduleSave();
             return toolText(['已记录：本轮没有需要画的变更图。', `理由：${reason}`]);
           }
+          const diffFiles = await ensureDiffFiles(record);
+          // Re-check after the await: a newer round may have replaced this session or bumped the revision.
+          assertDiagramRunner(record, exec.agent);
+          assertToolRevision(record, args.revision);
           let input;
           try {
             input = validateDiagramInput(args, {
-              diffFiles: await ensureDiffFiles(record),
+              diffFiles,
               changedFiles: new Set((record.files ?? []).map((item) => item.path)),
             });
           } catch (error) {

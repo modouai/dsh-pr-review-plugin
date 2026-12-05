@@ -101,14 +101,14 @@ export function classifyPath(filePath) {
   if (schema) return 'schema';
   const docs = /^(?:docs?|documentation)\//.test(target)
     || /\.(?:md|mdx|rst|txt|adoc)$/.test(target)
-    || /^(?:license|notice|copying)(?:[.-]|$)/.test(name);
+    || /^(?:license|notice|copying)/.test(name);
   if (docs) return 'docs';
   const config = /^(?:\.github|\.gitlab|config)\//.test(target)
     || /\.(?:json|ya?ml|toml|ini|conf|config|properties)$/.test(target)
     || /^\.(?:gitignore|gitattributes|editorconfig|npmrc|nvmrc|dockerignore)$/.test(name)
     || /^\.env(?:\..*)?$/.test(name)
     || /^\.[^/]*rc(?:\.[^/]+)?$/.test(name)
-    || /^(?:dockerfile|makefile)(?:\.[^/]+)?$/.test(name);
+    || /^(?:dockerfile|makefile)(?:[.-][^/]+)?$/.test(name);
   if (config) return 'config';
   return 'code';
 }
