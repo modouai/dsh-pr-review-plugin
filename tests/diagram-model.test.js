@@ -17,21 +17,37 @@ test('the package ships the diagram model', () => {
 test('classifyPath sorts a path into its gate category', () => {
   const cases = [
     ['pnpm-lock.yaml', 'lockfile'],
+    ['flake.lock', 'lockfile'],
     ['go.sum', 'lockfile'],
     ['src/__tests__/checkout.test.ts', 'test'],
     ['src/api.spec.js', 'test'],
+    ['src/checkout_test.go', 'test'],
+    ['test_checkout.py', 'test'],
     ['migrations/20261205_add_ledger.sql', 'schema'],
     ['schemas/order.schema.json', 'schema'],
+    ['db/schema.rb', 'schema'],
+    ['prisma/schema.prisma', 'schema'],
     ['api/order.proto', 'schema'],
     ['docs/design/review.md', 'docs'],
     ['README.md', 'docs'],
     ['LICENSE', 'docs'],
+    ['LICENSE-MIT', 'docs'],
     ['.github/workflows/ci.yml', 'config'],
+    ['config/app.yaml', 'config'],
     ['tsconfig.json', 'config'],
     ['.gitignore', 'config'],
+    ['.eslintrc.js', 'config'],
+    ['.prettierrc', 'config'],
+    ['.env.example', 'config'],
+    ['.dockerignore', 'config'],
     ['Dockerfile', 'config'],
+    ['Dockerfile.prod', 'config'],
+    ['Makefile.inc', 'config'],
     ['src/checkout.ts', 'code'],
     ['src/latest.ts', 'code'],
+    ['app.rc.ts', 'code'],
+    ['src/config/gen.ts', 'code'],
+    ['internal/docs/gen.go', 'code'],
   ];
   for (const [filePath, category] of cases) assert.equal(classifyPath(filePath), category, filePath);
 });
@@ -86,4 +102,49 @@ test('code changes are material once they are not tiny', () => {
     assessMateriality([file('src/a.ts', 10, 5), file('logo.png', 0, 0)]),
     { decision: 'material', reasons: ['material-change'] },
   );
+});
+
+test('tests and configuration together stay immaterial', () => {
+  const file = (path, additions = 1, deletions = 0, extra = {}) => (
+    { path, previousPath: '', status: 'modified', additions, deletions, ...extra }
+  );
+  assert.deepEqual(
+    assessMateriality([file('src/a.test.ts', 30, 0), file('src/b.test.ts', 30, 0), file('.github/workflows/ci.yml', 10, 0)]),
+    { decision: 'immaterial', reasons: ['only-tests-and-supporting-files'] },
+  );
+  assert.deepEqual(
+    assessMateriality([file('tsconfig.json', 10, 0), file('.eslintrc.js', 5, 0), file('README.md')]),
+    { decision: 'immaterial', reasons: ['only-configuration-and-supporting-files'] },
+  );
+});
+
+test('the small-change thresholds are 40 lines and 2 files', () => {
+  const file = (path, additions) => ({ path, previousPath: '', status: 'modified', additions, deletions: 0 });
+  assert.deepEqual(assessMateriality([file('src/a.ts', 39)]), { decision: 'immaterial', reasons: ['small-change'] });
+  assert.deepEqual(assessMateriality([file('src/a.ts', 40)]), { decision: 'material', reasons: ['material-change'] });
+  assert.deepEqual(
+    assessMateriality([file('src/a.ts', 5), file('src/b.ts', 5)]),
+    { decision: 'immaterial', reasons: ['small-change'] },
+  );
+  assert.deepEqual(
+    assessMateriality([file('src/a.ts', 5), file('src/b.ts', 5), file('src/c.ts', 5)]),
+    { decision: 'material', reasons: ['material-change'] },
+  );
+});
+
+test('malformed entries never crash and never make a change look small', () => {
+  assert.deepEqual(assessMateriality(null), { decision: 'immaterial', reasons: ['no-changes'] });
+  assert.deepEqual(
+    assessMateriality([{ path: 'src/a.ts', previousPath: '', status: 'modified', additions: '12', deletions: '3' }, null]),
+    { decision: 'material', reasons: ['material-change'] },
+  );
+  assert.deepEqual(
+    assessMateriality([{ path: 'src/empty.ts', status: 'added', additions: 0, deletions: 0 }]),
+    { decision: 'material', reasons: ['material-change'] },
+  );
+});
+
+test('a file that only moved is a pure rename even when the platform says modified', () => {
+  const moved = { path: 'src/new.ts', previousPath: 'src/old.ts', status: 'modified', additions: 0, deletions: 0 };
+  assert.deepEqual(assessMateriality([moved]), { decision: 'immaterial', reasons: ['rename-only'] });
 });

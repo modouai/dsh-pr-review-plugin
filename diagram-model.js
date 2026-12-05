@@ -7,19 +7,43 @@
  */
 
 /**
- * One change category per path. Order matters: lockfiles come before the generic *.json
- * config rule, schema before config, so `package-lock.json` and `x.schema.json` sort right.
+ * One change category per path. Order matters: lockfiles and tests come first (a fixture
+ * under `tests/` is a test whatever its extension), then schema, docs and config. The
+ * directory rules for docs and config are anchored at the repository root, so source code
+ * under `src/config/` or `internal/docs/` stays code.
  */
 export function classifyPath(filePath) {
   const target = String(filePath ?? '').toLowerCase();
   const name = target.slice(target.lastIndexOf('/') + 1);
-  if (/^(?:package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|cargo\.lock|poetry\.lock|uv\.lock|pipfile\.lock|composer\.lock|gemfile\.lock|go\.sum)$/.test(name)) return 'lockfile';
-  if (/(?:^|\/)(?:test|tests|__tests__|spec|specs)(?:\/|$)/.test(target) || /[._-](?:test|spec)\.[^/]+$/.test(target)) return 'test';
-  if (/(?:^|\/)schemas?(?:\/|$)/.test(target) || /\.schema\.(?:json|sql)$/.test(target) || name === 'schema.sql' || (/(?:^|\/)migrations?(?:\/|$)/.test(target) && name.endsWith('.sql')) || /\.(?:proto|graphql|gql)$/.test(target)) return 'schema';
-  if (/(?:^|\/)(?:docs?|documentation)(?:\/|$)/.test(target) || /\.(?:md|mdx|rst|txt|adoc)$/.test(target) || /^(?:license|notice|copying)(?:\.|$)/.test(name)) return 'docs';
-  if (/(?:^|\/)(?:\.github|\.gitlab|config)(?:\/|$)/.test(target) || /\.(?:json|ya?ml|toml|ini|conf|config|properties)$/.test(target) || /^\.(?:gitignore|gitattributes|editorconfig|npmrc|nvmrc)$/.test(name) || /(?:^|\.)rc\.[^/]+$/.test(name) || /^(?:dockerfile|makefile)$/.test(name)) return 'config';
+  const lockfile = /^(?:package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|bun\.lockb?|go\.sum)$/.test(name)
+    || /\.lock$/.test(name);
+  if (lockfile) return 'lockfile';
+  const test = /(?:^|\/)(?:test|tests|__tests__|spec|specs)(?:\/|$)/.test(target)
+    || /[._-](?:test|spec)(?:\.[^/]+|_[^/]*)$/.test(target)
+    || /(?:^|\/)test_[^/]*$/.test(target);
+  if (test) return 'test';
+  const schema = /(?:^|\/)schemas?(?:\/|$)/.test(target)
+    || /(?:^|\/)schema\.(?:sql|rb|prisma)$/.test(target)
+    || /\.schema\.(?:json|sql)$/.test(target)
+    || (/(?:^|\/)migrations?(?:\/|$)/.test(target) && name.endsWith('.sql'))
+    || /\.(?:proto|graphql|gql|prisma)$/.test(target);
+  if (schema) return 'schema';
+  const docs = /^(?:docs?|documentation)\//.test(target)
+    || /\.(?:md|mdx|rst|txt|adoc)$/.test(target)
+    || /^(?:license|notice|copying)(?:[.-]|$)/.test(name);
+  if (docs) return 'docs';
+  const config = /^(?:\.github|\.gitlab|config)\//.test(target)
+    || /\.(?:json|ya?ml|toml|ini|conf|config|properties)$/.test(target)
+    || /^\.(?:gitignore|gitattributes|editorconfig|npmrc|nvmrc|dockerignore)$/.test(name)
+    || /^\.env(?:\..*)?$/.test(name)
+    || /^\.[^/]*rc(?:\.[^/]+)?$/.test(name)
+    || /^(?:dockerfile|makefile)(?:\.[^/]+)?$/.test(name);
+  if (config) return 'config';
   return 'code';
 }
+
+/** Categories that never make a change material on their own. */
+const SUPPORTING_CATEGORIES = ['docs', 'lockfile', 'test', 'config'];
 
 /**
  * Whether a change is worth a diagram. The first matching row wins.
@@ -36,20 +60,24 @@ export function assessMateriality(files) {
       additions,
       deletions,
       pureRename: renamed && additions === 0 && deletions === 0,
-      binary: additions === 0 && deletions === 0 && !renamed,
+      // No line counts at all: maybe binary, maybe empty or mode-only. Never let such a
+      // file make the change look small.
+      noLineCounts: additions === 0 && deletions === 0 && !renamed,
     };
   });
-  const only = (categories) => list.every((file) => categories.includes(file.category));
   const immaterial = (reason) => ({ decision: 'immaterial', reasons: [reason] });
   if (list.some((file) => file.category === 'schema' && !file.pureRename)) {
     return { decision: 'material', reasons: ['schema-change'] };
   }
   if (list.length === 0) return immaterial('no-changes');
-  if (only(['docs', 'lockfile'])) return immaterial('only-docs-and-lockfiles');
-  if (only(['docs', 'lockfile', 'test'])) return immaterial('only-tests-and-supporting-files');
-  if (only(['docs', 'lockfile', 'config'])) return immaterial('only-configuration-and-supporting-files');
+  if (list.every((file) => SUPPORTING_CATEGORIES.includes(file.category))) {
+    const categories = new Set(list.map((file) => file.category));
+    if (categories.has('test')) return immaterial('only-tests-and-supporting-files');
+    if (categories.has('config')) return immaterial('only-configuration-and-supporting-files');
+    return immaterial('only-docs-and-lockfiles');
+  }
   if (list.every((file) => file.pureRename)) return immaterial('rename-only');
   const changedLines = list.reduce((sum, file) => sum + file.additions + file.deletions, 0);
-  if (list.length <= 2 && changedLines < 40 && !list.some((file) => file.binary)) return immaterial('small-change');
+  if (list.length <= 2 && changedLines < 40 && !list.some((file) => file.noLineCounts)) return immaterial('small-change');
   return { decision: 'material', reasons: ['material-change'] };
 }
