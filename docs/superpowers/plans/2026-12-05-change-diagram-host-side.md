@@ -2654,7 +2654,9 @@ git commit -m "feat(review): plan the change diagram from the materiality gate" 
 
 - [ ] **Step 1: 写失败的测试**
 
-`tests/review-runner.test.js` 的 `runnerFor` 函数之后加一个辅助函数，再在文件末尾追加九个测试：
+`tests/review-runner.test.js` 的 `runnerFor` 函数之后加一个辅助函数，再在文件末尾追加九个测试。
+
+注意：`runnerFor` 默认 `analyze: true`，所以断言轮次 `done` 的测试，假 Agent 回调里必须同时写回 `src/a.js` 的逐文件分析（`record.analyses.set('src/a.js', { status: 'done', updatedAt: Date.now() })`），否则轮次会因为文件覆盖缺失而是 `incomplete`。下面四个断言 `done` 的测试都带了这一行。
 
 ```js
 /** A round entry whose gate planned a change diagram for the current head. */
@@ -2682,6 +2684,7 @@ test('a planned diagram is step 7 of the task prompt, followed by the rules', as
   const prompts = [];
   const ctx = fakeCtx((message) => {
     prompts.push(message.content[0].text);
+    record.analyses.set('src/a.js', { status: 'done', updatedAt: Date.now() });
     completeReview(record);
     record.rounds[0].diagram.status = 'done';
   });
@@ -2712,6 +2715,7 @@ test('a not-applicable diagram satisfies the planned step', async () => {
   const record = fakeRecord(['src/a.js']);
   planDiagram(record);
   const ctx = fakeCtx(() => {
+    record.analyses.set('src/a.js', { status: 'done', updatedAt: Date.now() });
     completeReview(record);
     record.rounds[0].diagram.status = 'not-applicable';
   });
@@ -2731,7 +2735,11 @@ test('an immaterial gate tells the agent not to draw', async () => {
   const record = fakeRecord(['src/a.js']);
   planDiagram(record, { gate: { decision: 'immaterial', reasons: ['only-tests-and-supporting-files'], forced: false } });
   let prompt = '';
-  const ctx = fakeCtx((message) => { prompt = message.content[0].text; completeReview(record); });
+  const ctx = fakeCtx((message) => {
+    prompt = message.content[0].text;
+    record.analyses.set('src/a.js', { status: 'done', updatedAt: Date.now() });
+    completeReview(record);
+  });
   await runnerFor(record, ctx, { reviewCoverageRetries: 0 }).start();
   assert.match(prompt, /不满足出图门槛（only-tests-and-supporting-files）/);
   assert.doesNotMatch(prompt, /出图规范/);
@@ -2741,7 +2749,11 @@ test('an immaterial gate tells the agent not to draw', async () => {
 test('a round without a diagram plan says nothing about diagrams', async () => {
   const record = fakeRecord(['src/a.js']);
   let prompt = '';
-  const ctx = fakeCtx((message) => { prompt = message.content[0].text; completeReview(record); });
+  const ctx = fakeCtx((message) => {
+    prompt = message.content[0].text;
+    record.analyses.set('src/a.js', { status: 'done', updatedAt: Date.now() });
+    completeReview(record);
+  });
   await runnerFor(record, ctx, { reviewCoverageRetries: 0 }).start();
   assert.doesNotMatch(prompt, /review_update_diagram/);
   assert.equal(record.run.status, 'done');
