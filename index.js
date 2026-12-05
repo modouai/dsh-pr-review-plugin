@@ -56,6 +56,16 @@ import {
   verdictOf,
 } from './review-model.js';
 
+import {
+  DIAGRAM_LIMITS,
+  DiagramError,
+  assessMateriality,
+  diagramChanges,
+  diagramReasonOf,
+  sanitizeDiagram,
+  validateDiagramInput,
+} from './diagram-model.js';
+
 /** Cordis function-plugin name. */
 export const name = 'pr-review';
 
@@ -92,6 +102,7 @@ const DEFAULTS = {
   reviewAgentPreset: 'pr-review-readonly',
   reviewCoverageRetries: 2,
   reviewAgentMaxTokens: 8000,
+  autoDiagram: true,
 };
 
 /** GUI launches can have a minimal PATH; try the common absolute locations too. */
@@ -127,6 +138,7 @@ export const Config = Schema.object({
   reviewAgentPreset: Schema.string().default(DEFAULTS.reviewAgentPreset),
   reviewCoverageRetries: Schema.number().min(0).max(5).default(DEFAULTS.reviewCoverageRetries),
   reviewAgentMaxTokens: Schema.number().min(1000).default(DEFAULTS.reviewAgentMaxTokens),
+  autoDiagram: Schema.boolean().default(DEFAULTS.autoDiagram),
 });
 
 /** Stable tool failure codes: the tool registry keeps `error.code` for HarnessError only. */
@@ -291,6 +303,7 @@ function serializeReview(record) {
     })),
     published: allPublished(record),
     feedback: currentFeedback(record),
+    diagram: round?.diagram ?? null,
     pullChat: record.pullChat ?? [],
     publishing: record.publishing === true,
     revision: record.revision ?? 0,
@@ -1093,6 +1106,31 @@ export function apply(ctx, config) {
     // `dismissed` is PR-level memory and survives the round.
   }
 
+  /**
+   * Decide whether this round gets a change diagram and record it on the round entry. It only
+   * reads the changed-file list, so it runs before any agent starts. A retry of the same head
+   * keeps the earlier decision and whatever the diagram already holds.
+   */
+  function evaluateDiagramGate(record) {
+    const round = currentRoundEntry(record);
+    const headSha = record.headSha ?? record.pull?.headSha ?? '';
+    if (round.diagram !== null && round.diagram !== undefined && round.diagram.headSha === headSha) return round.diagram;
+    if (settings.autoDiagram === false) return null;
+    round.diagram = {
+      gate: assessMateriality(record.files),
+      status: 'pending',
+      error: null,
+      headSha,
+      title: '',
+      summary: '',
+      reason: '',
+      views: [],
+      updatedAt: Date.now(),
+      source: 'model',
+    };
+    return round.diagram;
+  }
+
   /** Create the record shell and kick off the report; safe to call repeatedly. */
   function startReview(number, force) {
     const existing = state.reviews.get(number);
@@ -1284,6 +1322,7 @@ export function apply(ctx, config) {
       return;
     }
     if (record.reviewGeneration !== generation) return;
+    evaluateDiagramGate(record);
     const selection = resolveSelection(ctx, settings);
     const worktree = await prepareReviewWorktree(record);
     if (record.reviewGeneration !== generation) {
@@ -1491,6 +1530,7 @@ export function apply(ctx, config) {
         baseUrl: provider.baseUrl,
         autoReview: settings.autoReview !== false,
         autoAnalyze: settings.autoAnalyze === true,
+        autoDiagram: settings.autoDiagram !== false,
         pollSeconds: settings.pollSeconds,
         commentLanguage: commentLanguage(),
         lastPollAt: state.lastPollAt,

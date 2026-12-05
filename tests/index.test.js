@@ -381,6 +381,7 @@ async function setup(options = {}) {
     // off to avoid the review-runner work unless the test is about that path.
     ...(options.useDefaultAutoAnalyze === true ? {} : { autoAnalyze: options.autoAnalyze === true }),
     ...(options.reviewCoverageRetries === undefined ? {} : { reviewCoverageRetries: options.reviewCoverageRetries }),
+    ...(options.autoDiagram === undefined ? {} : { autoDiagram: options.autoDiagram }),
   });
 
   async function call(pathname, method = 'GET', body) {
@@ -2098,6 +2099,85 @@ function revisionOf(text) {
   return Number(match[1]);
 }
 
+const DIAGRAM_DIFF = [
+  'diff --git a/src/checkout.ts b/src/checkout.ts',
+  '--- a/src/checkout.ts',
+  '+++ b/src/checkout.ts',
+  '@@ -10,4 +10,5 @@ export async function checkout(order) {',
+  '   const total = sum(order);',
+  '+  const entry = await ledger.append(order);',
+  '+  order.ledgerRef = entry.id;',
+  '   await orders.update(order);',
+  '-  await audit.log(order);',
+  '   return order;',
+  'diff --git a/src/ledger.ts b/src/ledger.ts',
+  '--- /dev/null',
+  '+++ b/src/ledger.ts',
+  '@@ -0,0 +1,5 @@',
+  '+export const ledger = {',
+  '+  async append(order) {',
+  '+    return { id: 1 };',
+  '+  },',
+  '+};',
+  'diff --git a/src/audit.ts b/src/audit.ts',
+  '--- a/src/audit.ts',
+  '+++ /dev/null',
+  '@@ -1,3 +0,0 @@',
+  '-export const audit = {',
+  '-  log() {},',
+  '-};',
+].join('\n');
+
+/** Fetch fake for a material PR: three code files with 17 changed lines between them. */
+function diagramFetch(headSha) {
+  return async (url) => {
+    const target = String(url);
+    if (target.includes('/pulls?state=open')) return jsonResponse(200, []);
+    if (target.endsWith('/pulls/1.diff')) return textResponse(200, DIAGRAM_DIFF);
+    if (target.includes('/pulls/1/files')) {
+      return jsonResponse(200, [
+        { filename: 'src/checkout.ts', status: 'modified', additions: 2, deletions: 1, changes: 3 },
+        { filename: 'src/ledger.ts', status: 'added', additions: 5, deletions: 0, changes: 5 },
+        { filename: 'src/audit.ts', status: 'removed', additions: 0, deletions: 3, changes: 3 },
+      ]);
+    }
+    if (/\/pulls\/1(?:\?.*)?$/.test(target)) {
+      return jsonResponse(200, {
+        number: 1,
+        title: 'PR 标题',
+        body: '',
+        user: { login: 'dev' },
+        state: 'open',
+        merged: false,
+        additions: 7,
+        deletions: 4,
+        changed_files: 3,
+        head: { ref: 'feature', sha: headSha },
+        base: { ref: 'main', sha: 'def456' },
+        html_url: 'https://git.example/acme/demo/pulls/1',
+      });
+    }
+    throw new Error(`unexpected fetch in test: ${target}`);
+  };
+}
+
+/** Write the report and conclusion a round needs when autoAnalyze is off. */
+async function writeReportAndConclusion(executeTool, agent) {
+  await executeTool('review_update_report', {
+    revision: revisionOf(await executeTool('review_get', {}, agent)),
+    summary: 'Agent 报告',
+    order: [],
+    findings: [],
+  }, agent);
+  await executeTool('review_update_conclusion', {
+    revision: revisionOf(await executeTool('review_get', {}, agent)),
+    summary: 'Agent 结论',
+    entries: [],
+    nextSteps: [],
+    resolutions: [],
+  }, agent);
+}
+
 test('agent engine runs through the plugin, binds writes to its PR, and refuses publish', async () => {
   const workspace = await makeGitWorkspace();
   const base = legacyReview();
@@ -3009,5 +3089,74 @@ test('review_update_finding rejects a duplicate problem', async () => {
     assert.equal(after.revision, view.revision, 'a rejected update writes nothing');
   } finally {
     await harness.dispose();
+  }
+});
+
+// ---------- change diagram (plugin level) ----------
+
+test('a material round plans a change diagram before the agent starts', async () => {
+  const workspace = await makeGitWorkspace();
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    fetch: diagramFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+    },
+  });
+  try {
+    await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
+    await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
+    const done = await plugin.waitFor(1, (review) => review.status !== 'reviewing', 8000);
+    assert.equal(done.diagram.gate.decision, 'material');
+    assert.deepEqual(done.diagram.gate.reasons, ['material-change']);
+    assert.equal(done.diagram.status, 'pending');
+    assert.equal(done.diagram.headSha, workspace.headSha);
+    const list = await plugin.call('/pr-review-api/prs');
+    assert.equal(list.json.autoDiagram, true);
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('a small change is not planned', async () => {
+  const workspace = await makeGitWorkspace();
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    fetch: agentFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+    },
+  });
+  try {
+    await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
+    await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
+    const done = await plugin.waitFor(1, (review) => review.status !== 'reviewing', 8000);
+    assert.equal(done.diagram.gate.decision, 'immaterial');
+    assert.deepEqual(done.diagram.gate.reasons, ['small-change']);
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('autoDiagram off leaves the round without a diagram', async () => {
+  const workspace = await makeGitWorkspace();
+  const plugin = await setup({
+    autoDiagram: false,
+    reviewCoverageRetries: 0,
+    fetch: diagramFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+    },
+  });
+  try {
+    await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
+    await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
+    const done = await plugin.waitFor(1, (review) => review.status !== 'reviewing', 8000);
+    assert.equal(done.diagram, null);
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
   }
 });
