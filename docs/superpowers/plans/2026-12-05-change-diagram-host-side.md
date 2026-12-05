@@ -4323,11 +4323,11 @@ git commit -m "docs: align the wrap-up wording with the shipped behaviour" -m "C
 - Modify: `diagram-model.js`、`review-runner.js`、`README.md`、`README.zh-CN.md`、`tests/diagram-model.test.js`、`tests/index.test.js`
 
 1. `diagram-model.js` 的 `diagramChanges`：证据侧别与 `changed` 用同一判定——`line` 是 ≥1 的整数算新侧，否则有效的 `baseLine` 算旧侧；`from`/`to` 不是非空字符串的边跳过，不再拼出 `undefined → undefined`。测试补 `line: null` / `line: 0` 加 `baseLine`，以及缺端点的边。
-2. `diagram-model.js` 的 `diagramSatisfied`：缺 `gate` 按 `material` 读（与 `sanitizeDiagram` 一致），只有 `gate.decision === 'immaterial'` 直接算满足。同步改 `tests/diagram-model.test.js` 里把「缺 gate 算满足」钉住的那条断言。
+2. `diagram-model.js` 的 `diagramSatisfied`：缺 `gate` 按 `material` 读（与 `sanitizeDiagram` 一致），只有 `gate.decision === 'immaterial'` 直接算满足。同步改 `tests/diagram-model.test.js` 里把「缺 gate 算满足」钉住的那条断言；`review-runner.js` 的 `diagramPending`、`diagramSectionOf` 与 `index.js` 写工具的门槛判断也统一成「只有 immaterial 才不要求」，避免缺 gate 时一边要求出图、一边拒绝写入。
 3. `diagram-model.js`：一次 `validateDiagramInput` 内按路径缓存 `diffHunkRanges`，避免同一文件的 diff 被每个证据元素重复解析。
 4. `review-runner.js` 的 analyze 路径 incomplete 文案点名缺的收口项：只拼非空部分，例如「审查未完成：2 个文件未写分析，报告、变更图（review_update_diagram）未写回」。
 5. 两份 README 的完整配置块（各 5 处）在 `autoAnalyze: true` 后补 `    autoDiagram: true`。
-6. 测试补齐：`validateDiagram` 的 `maxEdges`、`maxGroups`、group id 重复、id 格式、label / note 长度；`review_update_diagram` 的 40000 字符 `LIMIT_EXCEEDED`；`rounds` 含 `null` 条目的下发。把 `tests/index.test.js:3229` 的注释与测试名改成它实际断言的内容。
+6. 测试补齐：`validateDiagram` 的 `maxEdges`、`maxGroups`、group id 重复、id 格式、label / note 长度；`review_update_diagram` 的 40000 字符 `LIMIT_EXCEEDED`；`rounds` 含 `null` 条目的下发（测试名写清是「缓存条目在恢复时被清洗」，不声称覆盖 `serializeReview` 的解构）。把 `tests/index.test.js:3229` 的注释与测试名改成它实际断言的内容；analyze 路径的 incomplete 文案补断言 `/变更图（review_update_diagram）未写回/`。
 7. 探针项（不改代码）：确认工具执行上下文里的 `exec.agent` 能取到 session id；`review_update_diagram` 取不到时 fail closed 会拒绝真正的 runner。写进设计文档 §15 的探针清单。
 
 Run: `node scripts/stamp.js --check && node --test tests/*.test.js`
