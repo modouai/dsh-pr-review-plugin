@@ -3696,7 +3696,8 @@ git commit -m "feat(review): persist and serve the round's change diagram" -m "C
 ### Task 11: 阶段 1 收尾
 
 **Files:**
-- Modify: `README.md`、`README.zh-CN.md`（只在「对话工具」清单里加一行）
+- Modify: `README.md`、`README.zh-CN.md`（工具清单、配置表）
+- Modify: `cordis.patch.yml`、`package.json`（默认配置、版本号）
 - Modify: `docs/superpowers/specs/2026-12-05-overview-change-diagram-design.md`（措辞、已知局限、状态行）
 - Modify: `diagram-model.js`、`tests/diagram-model.test.js`（报错文案与用例）
 - Modify: `prompts/fragments/diagram-rules.md`（三处措辞）
@@ -3708,7 +3709,7 @@ git commit -m "feat(review): persist and serve the round's change diagram" -m "C
 Run: `node scripts/stamp.js --check && node --test tests/*.test.js`
 Expected: 全部 PASS，`fail 0`，当前 306 个；本任务补充完之后是 308 个。
 
-- [ ] **Step 2: README 的工具清单**
+- [ ] **Step 2: README、默认配置与版本号**
 
 `README.zh-CN.md` 第 27 行里把：
 
@@ -3745,6 +3746,29 @@ Expected: 全部 PASS，`fail 0`，当前 306 个；本任务补充完之后是 
 ```
 The change diagram (`review_update_diagram`) is written only when the review agent's task asks for one: only material changes get a diagram, and every changed element must point at a line the PR diff actually shows. The overview's diagram section arrives in phase 2; this phase only serves the data.
 ```
+
+两份 README 的「审查行为」配置表各加一行（放在 `autoAnalyze` 行之后）：
+
+中文：
+
+```
+| `autoDiagram` | 布尔 | `true` | 审查轮次是否自动出变更图。关闭后本轮不会要求审查 Agent 出图，也不显示变更图数据。 |
+```
+
+英文：
+
+```
+| `autoDiagram` | boolean | `true` | Whether a review round asks the agent for a change diagram. When off, the round neither asks for one nor serves diagram data. |
+```
+
+`cordis.patch.yml` 里 `autoAnalyze: true` 之后加一行（带注释）：
+
+```yaml
+        # 每轮审查是否在结论之后出变更图；门槛判定为非实质改动时不出图。
+        autoDiagram: true
+```
+
+`package.json` 的版本从 `0.5.0` 改成 `0.6.0`。
 
 - [ ] **Step 3: 收尾的小尾巴**
 
@@ -3975,6 +3999,80 @@ test('a same-head retry keeps the diagram the earlier attempt planned', async ()
 Run: `node --test tests/index.test.js`
 Expected: PASS，多一个测试。
 
+Task 10 复核留下的两处，也顺手收掉。
+
+`index.js` 的 `serializeReview` 里，`rounds` 的映射剥掉 `diagram`（v1 不展示历史轮的图，顶层那份才是面板的数据；不剥的话每次 `/review` 都多带上每轮的原始图）。把：
+
+```js
+    rounds: (Array.isArray(record.rounds) ? record.rounds : []).map((entry) => ({
+      ...entry,
+```
+
+改成：
+
+```js
+    // The round list carries no diagram: v1 shows only the current round, served at the top level.
+    rounds: (Array.isArray(record.rounds) ? record.rounds : []).map(({ diagram, ...entry }) => ({
+      ...entry,
+```
+
+`tests/index.test.js` 的「a persisted diagram is served with its derived change list」里，把：
+
+```js
+    assert.deepEqual(review.rounds[0].diagram.views[0].changes, undefined);
+```
+
+改成：
+
+```js
+    assert.equal(review.rounds[0].diagram, undefined, 'the round list carries no diagram; the top level does');
+```
+
+同一个测试文件末尾补两个测试：
+
+```js
+test('a record restored from an older cache has no diagram', async () => {
+  const plugin = await setup({ reviews: { 1: newShapeRecord() } });
+  try {
+    const review = await plugin.review(1);
+    assert.equal(review.diagram, null);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('a restored diagram with a malformed element still serves a change list', async () => {
+  const diagram = plannedDiagram({
+    status: 'done',
+    views: [{
+      id: 'flow',
+      type: 'architecture',
+      title: 'T',
+      caption: '',
+      spec: {
+        type: 'architecture',
+        title: 'T',
+        nodes: [{ id: 'a', change: 'added', evidence: { path: 'src/a.js', line: 1 } }],
+        edges: [],
+      },
+    }],
+  });
+  const plugin = await setup({ reviews: { 1: newShapeRecord({ rounds: [diagramRound(diagram)] }) } });
+  try {
+    const review = await plugin.review(1);
+    assert.equal(review.diagram.status, 'done');
+    assert.deepEqual(review.diagram.views[0].changes, [
+      { subject: 'a', nodeId: 'a', change: 'added', path: 'src/a.js', line: 1, side: 'head' },
+    ]);
+  } finally {
+    await plugin.dispose();
+  }
+});
+```
+
+Run: `node --test tests/index.test.js`
+Expected: PASS，82 个测试。
+
 `prompts/fragments/diagram-rules.md` 里三处措辞收紧（Task 6 复核留下的）：
 
 把：
@@ -4159,7 +4257,7 @@ Task 0 的质量审查指出的几处，顺手改掉。都在 `docs/superpowers/
 - [ ] **Step 6: Commit**
 
 ```sh
-git add README.md README.zh-CN.md docs/superpowers/specs/2026-12-05-overview-change-diagram-design.md diagram-model.js tests/diagram-model.test.js prompts/fragments/diagram-rules.md index.js tests/index.test.js review-runner.js tests/review-runner.test.js
+git add README.md README.zh-CN.md docs/superpowers/specs/2026-12-05-overview-change-diagram-design.md diagram-model.js tests/diagram-model.test.js prompts/fragments/diagram-rules.md index.js tests/index.test.js review-runner.js tests/review-runner.test.js cordis.patch.yml package.json
 git commit -m "chore: close out phase 1 of the change diagram" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
 ```
 

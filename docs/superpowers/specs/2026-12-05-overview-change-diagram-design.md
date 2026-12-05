@@ -339,6 +339,7 @@ interface DiagramChange {
 - 证据链接：节点的「打开 diff」走 `onOpenFile(path, line)`；旧侧证据只打开文件，不定位行。边不响应点击，边上的证据从变更清单进入。
 - 变更清单：服务端派生的 `changes` 列在图下面，每行 `subject · 变更 · 路径:行`，点击打开 diff，节点和边都在里面。
 - 「重新生成」调 `POST /pr-review-api/diagram`。
+- v1 只展示当前轮；恢复出来的当前轮图可能对应较早的 head（应用重启后、新提交尚未开新一轮时），阶段 2 用 `diagram.headSha` 与 `pull.headSha` 比对，不一致时提示这张图对应较早的 head。历史轮的原始图保留在缓存里，但不在 `/review` 载荷里下发。
 - 主题用面板现有的 CSS 变量，跟随宿主主题，不需要额外读取。
 
 ## 12. 配置
