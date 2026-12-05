@@ -4011,7 +4011,53 @@ Expected: PASS，多一个测试。
 用 `review_update_diagram` 一次整体替换：`{ number, revision, applicable: true, title, summary, views: [{ id, type, title, caption?, diagram }] }`，`title` 必填，视图的 `id` 在一次提交内唯一；`diagram` 就是上面示例那样的结构
 ```
 
-`review-runner.js` 的 `gapPrompt` 里，把 revision 提醒挪到规范块之前，让规范块收尾（模型对结尾的指令最敏感）。把：
+`tests/index.test.js` 末尾补一个测试，钉住工具的三条拒绝路径（Task 9 复核留下的）：
+
+```js
+test('diagram writes reject a verdict-worded reason, too many views, and a stale follow-up write', async () => {
+  const workspace = await makeGitWorkspace();
+  const verdict = {};
+  const many = {};
+  const stale = {};
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    fetch: diagramFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      const revision = revisionOf(await executeTool('review_get', {}, agent));
+      try {
+        await executeTool('review_update_diagram', { revision, applicable: false, reason: '可以合并' }, agent);
+      } catch (error) {
+        verdict.message = error.message;
+      }
+      try {
+        await executeTool('review_update_diagram', { revision, applicable: true, title: 't', views: [DIAGRAM_VIEWS[0], DIAGRAM_VIEWS[0], DIAGRAM_VIEWS[0], DIAGRAM_VIEWS[0], DIAGRAM_VIEWS[0]] }, agent);
+      } catch (error) {
+        many.message = error.message;
+      }
+      await executeTool('review_update_diagram', { revision, applicable: true, title: '账本接入', views: DIAGRAM_VIEWS }, agent);
+      try {
+        await executeTool('review_update_conclusion', { revision, summary: '太旧了', entries: [], nextSteps: [], resolutions: [] }, agent);
+      } catch (error) {
+        stale.message = error.message;
+      }
+    },
+  });
+  try {
+    const done = await runRound(plugin, workspace);
+    assert.match(String(verdict.message), /含有判定字样/);
+    assert.match(String(many.message), /须有 1–4 张视图/);
+    assert.match(String(stale.message), /审查数据已被更新/);
+    assert.equal(done.diagram.status, 'done');
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+```
+
+Run: `node --test tests/index.test.js`
+Expected: PASS，80 个测试。
 
 ```js
     if (sections.some((item) => item.startsWith('变更图'))) {
