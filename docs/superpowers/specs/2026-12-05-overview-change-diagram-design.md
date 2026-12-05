@@ -391,7 +391,7 @@ interface DiagramChange {
 
 ### 阶段 2：面板与文档
 
-`client.diagram.js`（布局、渲染、交互）、总览接入、i18n；版本在阶段 1 已升到 0.6.0，阶段 2 不重复 bump。
+`client.diagram.js`（布局、渲染、交互）、总览接入、i18n、README（中英）；`cordis.patch.yml` 的配置在阶段 1 已加，版本在阶段 1 已升到 0.6.0，阶段 2 都不重复改。
 
 ### 阶段 3：手动入口
 

@@ -4263,6 +4263,58 @@ git commit -m "chore: close out phase 1 of the change diagram" -m "Co-Authored-B
 
 ---
 
+## Task 11 补充：质量审查后的措辞与容错
+
+Task 11 复核留下的五处，最后一个小提交。
+
+**Files:**
+- Modify: `tests/index.test.js`、`index.js`、`README.md`、`README.zh-CN.md`、`docs/superpowers/specs/2026-12-05-overview-change-diagram-design.md`
+
+1. `tests/index.test.js` 第 3408 行的旧注释「The historical round entry carries the stored data; the derived list lives on the top level.」与下一行断言矛盾，换成：`// The round list carries no diagram in v1; the current one is served at the top level with its changes.`
+2. 设计文档 §7.1 表格下的一段话（Task 8 修订时漏改）：「`coverageRequirement` 在 `material` 时追加「本轮还要求 `review_update_diagram` 写回变更图」。同轮重试且图已存在时，重试说明追加「变更图已存在，不要重写」。」改成：「`coverageRequirement` 在 `material` 且图仍未写回时追加「本轮还要求 `review_update_diagram` 写回变更图」。同轮重试且图已完成时，`diagramSection` 换成一句「变更图已写回或已判定不适用，本轮不需要再调用 `review_update_diagram`」，覆盖率要求不再追加。」
+3. 设计文档 §15 的阶段 2 清单里只处理版本项（`cordis.patch.yml`、README（中英）保留在清单里，阶段 2 仍要写图的说明），整句改为：「`client.diagram.js`（布局、渲染、交互）、总览接入、i18n、README（中英）；`cordis.patch.yml` 的配置在阶段 1 已加，版本在阶段 1 已升到 0.6.0，阶段 2 都不重复改。」
+4. README 双语的关闭行为措辞与实现对齐（只影响关闭之后开始的轮次）：中文「关闭后本轮不会要求审查 Agent 出图，也不显示变更图数据」改成「关闭之后开始的轮次既不要求审查 Agent 出图，也不下发变更图数据」；英文「When off, the round neither asks for one nor serves diagram data.」改成「When off, rounds that start afterwards neither ask for one nor serve diagram data.」
+5. `index.js` 的 `serializeReview` 里 `rounds` 的映射恢复对 `null` 条目的容错（解构 `null` 会抛）。把：
+
+```js
+    // The round list carries no diagram: v1 shows only the current round, served at the top level.
+    rounds: (Array.isArray(record.rounds) ? record.rounds : []).map(({ diagram, ...entry }) => ({
+      ...entry,
+      snapshots: (Array.isArray(entry?.snapshots) ? entry.snapshots : []).map((snapshot) => ({
+        ...snapshot,
+        view: conclusionViewOf(snapshot.conclusion, snapshot.findings, snapshot.report?.order ?? []),
+      })),
+    })),
+```
+
+改成：
+
+```js
+    // The round list carries no diagram: v1 shows only the current round, served at the top level.
+    rounds: (Array.isArray(record.rounds) ? record.rounds : []).map((entry) => {
+      const { diagram, ...rest } = entry ?? {};
+      return {
+        ...rest,
+        snapshots: (Array.isArray(rest.snapshots) ? rest.snapshots : []).map((snapshot) => ({
+          ...snapshot,
+          view: conclusionViewOf(snapshot.conclusion, snapshot.findings, snapshot.report?.order ?? []),
+        })),
+      };
+    }),
+```
+
+Run: `node scripts/stamp.js --check && node --test tests/*.test.js`
+Expected: 全部通过，310 个。
+
+提交：
+
+```sh
+git add tests/index.test.js index.js README.md README.zh-CN.md docs/superpowers/specs/2026-12-05-overview-change-diagram-design.md
+git commit -m "docs: align the wrap-up wording with the shipped behaviour" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
 ## 实机探针（人工，需要 DSH）
 
 这一步决定要不要进阶段 2，由人在 DSH 实机上做。
