@@ -3134,6 +3134,9 @@ test('a small change is not planned', async () => {
     const done = await plugin.waitFor(1, (review) => review.status !== 'reviewing', 8000);
     assert.equal(done.diagram.gate.decision, 'immaterial');
     assert.deepEqual(done.diagram.gate.reasons, ['small-change']);
+    const task = plugin.agentState.followups[0].content[0].text;
+    assert.match(task, /不满足出图门槛（small-change）/);
+    assert.doesNotMatch(task, /出图规范/);
   } finally {
     await plugin.dispose();
     await rm(workspace.dir, { recursive: true, force: true });

@@ -5,7 +5,8 @@
 
 import { randomUUID } from 'node:crypto';
 
-import { renderPrompt } from './prompts.js';
+import { fragment, renderPrompt } from './prompts.js';
+import { diagramSatisfied } from './diagram-model.js';
 import { latestSnapshotOf } from './review-model.js';
 
 export function userMessage(text) {
@@ -67,6 +68,26 @@ function baselinePrompt(record) {
   return lines.join('\n');
 }
 
+function currentDiagram(record) {
+  const diagram = record.rounds?.[record.rounds.length - 1]?.diagram;
+  return diagram === null || diagram === undefined ? null : diagram;
+}
+
+/** The diagram part of the task message: step 7 plus the rules, or why there is no diagram. */
+function diagramSectionOf(record) {
+  const diagram = currentDiagram(record);
+  if (diagram === null) return '';
+  if (diagram.gate?.decision !== 'material') {
+    const reasons = (diagram.gate?.reasons ?? []).join('、');
+    return `本轮不产出变更图：改动不满足出图门槛（${reasons}），不需要调用 \`review_update_diagram\`。`;
+  }
+  return [
+    '7. 写完结论后产出变更图：按下面的出图规范选 1–3 张视图，基于已读代码（必要时补读调用方）用 `review_update_diagram` 提交。读完代码确实没有值得画的结构性变化，就提交 `applicable: false` 并写明理由。',
+    '',
+    fragment('diagram-rules'),
+  ].join('\n');
+}
+
 function taskPrompt(record, cwd, analyzeFiles, cwdNote, retryNote = '') {
   const files = allFiles(record);
   const scope = `全部变更文件（${files.length} 个）`;
@@ -84,6 +105,7 @@ function taskPrompt(record, cwd, analyzeFiles, cwdNote, retryNote = '') {
     cwdNote: typeof cwdNote === 'string' && cwdNote !== '' ? cwdNote : '本轮工作区已检出 PR head。',
     scope,
     baselineSection: baselinePrompt(record),
+    diagramSection: diagramSectionOf(record),
     retrySection: typeof retryNote === 'string' ? retryNote : '',
     fileAnalysisStep: analyzeFiles
       ? '对每个文件：`review_get_file` / `review_get_diff` 获取 PR head 内容；按需读取调用方、定义、测试；分析后调用 `review_update_analysis` 写回叙述与 findings。'
@@ -101,14 +123,17 @@ function taskPrompt(record, cwd, analyzeFiles, cwdNote, retryNote = '') {
           '   - 没有发现问题时 findings 写空数组，并在 summary 里说明依据。',
         ].join('\n')
       : '   - 本轮跳过逐文件分析，不需要调用 `review_update_analysis`。',
-    coverageRequirement: analyzeFiles
-      ? '上面范围内的每个文件都必须有 `review_update_analysis`。无法读取的文件写进 summary；不要猜测。'
-      : '本轮只要求 `review_update_report` 与 `review_update_conclusion` 写回；逐文件分析由用户后续触发。',
+    coverageRequirement: [
+      analyzeFiles
+        ? '上面范围内的每个文件都必须有 `review_update_analysis`。无法读取的文件写进 summary；不要猜测。'
+        : '本轮只要求 `review_update_report` 与 `review_update_conclusion` 写回；逐文件分析由用户后续触发。',
+      currentDiagram(record)?.gate?.decision === 'material' ? '本轮还要求 `review_update_diagram` 写回变更图。' : '',
+    ].filter((line) => line !== '').join(' '),
   });
 }
 
-/** The two terminal writes a round needs besides per-file analyses. */
-function missingSectionsOf(record, beforeReportAt, beforeConclusionAt) {
+/** The terminal writes a round needs besides per-file analyses; the diagram only when planned. */
+function missingSectionsOf(record, beforeReportAt, beforeConclusionAt, headSha) {
   const missing = [];
   if (record.report === null || record.report === undefined || (record.reportUpdatedAt ?? 0) <= beforeReportAt) {
     missing.push('总体报告（review_update_report）');
@@ -117,6 +142,9 @@ function missingSectionsOf(record, beforeReportAt, beforeConclusionAt) {
   const summary = typeof snapshot?.conclusion?.summary === 'string' ? snapshot.conclusion.summary.trim() : '';
   if (snapshot === null || summary === '' || (record.conclusionUpdatedAt ?? 0) <= beforeConclusionAt) {
     missing.push('最终结论（review_update_conclusion）');
+  }
+  if (!diagramSatisfied(currentDiagram(record), headSha)) {
+    missing.push('变更图（review_update_diagram）');
   }
   return missing;
 }
@@ -145,6 +173,9 @@ function gapPrompt(files, sections, failed = []) {
   if (sections.length > 0) {
     lines.push('本轮终稿还缺少：');
     for (const item of sections) lines.push(`- ${item}`);
+    if (sections.some((item) => item.startsWith('变更图'))) {
+      lines.push('变更图：按任务消息里的出图规范，用 `review_update_diagram` 提交；确实没有结构性变化就提交 `applicable: false` 并写理由。');
+    }
     lines.push('请先重新调用 `review_get` 取最新 revision，再写回终稿；首次写结论必须带 summary。');
   }
   lines.push('不要修改代码、不要发布评论。');
@@ -184,7 +215,7 @@ const DANGEROUS_GLOBAL_TOOLS = [
  * actual tool set. */
 export const READONLY_AGENT_PROMPT = [
   '你是通过 pr-review-readonly 预设运行的只读审查 Agent。',
-  '可用的写回工具只有 review_update_analysis、review_update_report、review_add_finding、review_update_finding、review_remove_finding、review_update_conclusion。',
+  '可用的写回工具只有 review_update_analysis、review_update_report、review_add_finding、review_update_finding、review_remove_finding、review_update_conclusion、review_update_diagram。',
   '你的工具集里没有 review_publish、write、bash、create_worktree。',
   '不要建议或尝试发布评论、重新生成结论，也不要在最终答复里声称这些工具可用。',
 ].join('\n');
@@ -345,6 +376,10 @@ export function createReviewRunner({ ctx, settings, record, selection, cwd, anal
           `本轮是同一轮重试：以下 ${reusedFiles.length} 个文件的分析会沿用，不要重复分析：${reusedFiles.length > 0 ? reusedFiles.join('、') : '无'}。`,
           `上次未完成：${previousMissing.length > 0 ? previousMissing.join('、') : '无'}。只补缺口，并重新写 report/conclusion（本轮必须重新写，不能沿用上次时间戳）。`,
         ].join('\n');
+        const planned = currentDiagram(record);
+        if (planned !== null && planned.gate?.decision === 'material' && diagramSatisfied(planned, headSha)) {
+          retryNote += '\n变更图已存在，不要重写。';
+        }
       }
       agent.followup(userMessage(taskPrompt(record, cwd, analyze, cwdNote, retryNote)));
       await waitIdle(agent);
@@ -352,14 +387,14 @@ export function createReviewRunner({ ctx, settings, record, selection, cwd, anal
 
       const retries = Number.isInteger(settings.reviewCoverageRetries) ? settings.reviewCoverageRetries : 2;
       if (!analyze) {
-        let sections = missingSectionsOf(record, beforeReportAt, beforeConclusionAt);
+        let sections = missingSectionsOf(record, beforeReportAt, beforeConclusionAt, headSha);
         for (let attempt = 0; attempt < retries && sections.length > 0; attempt += 1) {
           activeRun.missingSections = sections;
           changed();
           agent.followup(userMessage(gapPrompt([], sections)));
           await waitIdle(agent);
           if (cancelled) return;
-          sections = missingSectionsOf(record, beforeReportAt, beforeConclusionAt);
+          sections = missingSectionsOf(record, beforeReportAt, beforeConclusionAt, headSha);
         }
         finish(
           sections.length === 0 ? 'done' : 'incomplete',
@@ -371,7 +406,7 @@ export function createReviewRunner({ ctx, settings, record, selection, cwd, anal
       }
 
       let files = missingFilesOf(record, before, reusedSet);
-      let sections = missingSectionsOf(record, beforeReportAt, beforeConclusionAt);
+      let sections = missingSectionsOf(record, beforeReportAt, beforeConclusionAt, headSha);
       for (let attempt = 0; attempt < retries && (files.length > 0 || sections.length > 0); attempt += 1) {
         activeRun.missingFiles = files;
         activeRun.missingSections = sections;
@@ -380,7 +415,7 @@ export function createReviewRunner({ ctx, settings, record, selection, cwd, anal
         await waitIdle(agent);
         if (cancelled) return;
         files = missingFilesOf(record, before, reusedSet);
-        sections = missingSectionsOf(record, beforeReportAt, beforeConclusionAt);
+        sections = missingSectionsOf(record, beforeReportAt, beforeConclusionAt, headSha);
       }
       const complete = files.length === 0 && sections.length === 0;
       finish(

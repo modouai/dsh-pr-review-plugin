@@ -131,6 +131,23 @@ function runnerFor(record, ctx, overrides = {}, extra = {}) {
   });
 }
 
+/** A round entry whose gate planned a change diagram for the current head. */
+function planDiagram(record, overrides = {}) {
+  record.rounds[record.rounds.length - 1].diagram = {
+    gate: { decision: 'material', reasons: ['material-change'], forced: false },
+    status: 'pending',
+    error: null,
+    headSha: record.headSha,
+    title: '',
+    summary: '',
+    reason: '',
+    views: [],
+    updatedAt: 0,
+    source: 'model',
+    ...overrides,
+  };
+}
+
 test('the runner creates a read-only review agent and sends the task prompt', async () => {
   const record = fakeRecord(['src/a.js']);
   const prompts = [];
@@ -525,4 +542,104 @@ test('userMessage uses the user source and a unique id', () => {
   assert.equal(a.role, 'user');
   assert.deepEqual(a.source, { kind: 'user' });
   assert.notEqual(a.id, b.id);
+});
+
+test('a planned diagram is step 7 of the task prompt, followed by the rules', async () => {
+  const record = fakeRecord(['src/a.js']);
+  planDiagram(record);
+  const prompts = [];
+  const ctx = fakeCtx((message) => {
+    prompts.push(message.content[0].text);
+    record.analyses.set('src/a.js', { status: 'done', updatedAt: Date.now() });
+    completeReview(record);
+    record.rounds[0].diagram.status = 'done';
+  });
+  await runnerFor(record, ctx, { reviewCoverageRetries: 0 }).start();
+  assert.ok(prompts[0].indexOf('7. 写完结论后产出变更图') > prompts[0].indexOf('6. 调用 `review_update_conclusion`'));
+  assert.match(prompts[0], /## 出图规范/);
+  assert.match(prompts[0], /"type": "architecture"/);
+  assert.match(prompts[0], /本轮还要求 `review_update_diagram` 写回变更图。/);
+  assert.equal(record.run.status, 'done');
+  assert.deepEqual(record.run.missingSections, []);
+});
+
+test('a planned diagram that is never written leaves the round incomplete', async () => {
+  const record = fakeRecord(['src/a.js']);
+  planDiagram(record);
+  const prompts = [];
+  const ctx = fakeCtx((message) => { prompts.push(message.content[0].text); completeReview(record); });
+  await runnerFor(record, ctx, { reviewCoverageRetries: 1 }).start();
+  assert.equal(prompts.length, 2, 'task + one gap follow-up for the diagram');
+  assert.match(prompts[1], /变更图/);
+  assert.match(prompts[1], /review_update_diagram/);
+  assert.equal(record.run.status, 'incomplete');
+  assert.deepEqual(record.run.missingSections, ['变更图（review_update_diagram）']);
+  assert.match(record.run.error, /审查未完成/);
+});
+
+test('a not-applicable diagram satisfies the planned step', async () => {
+  const record = fakeRecord(['src/a.js']);
+  planDiagram(record);
+  const ctx = fakeCtx(() => {
+    record.analyses.set('src/a.js', { status: 'done', updatedAt: Date.now() });
+    completeReview(record);
+    record.rounds[0].diagram.status = 'not-applicable';
+  });
+  await runnerFor(record, ctx, { reviewCoverageRetries: 0 }).start();
+  assert.equal(record.run.status, 'done');
+});
+
+test('a diagram written for another head does not satisfy the step', async () => {
+  const record = fakeRecord(['src/a.js']);
+  planDiagram(record, { status: 'done', headSha: 'old' });
+  const ctx = fakeCtx(() => { completeReview(record); });
+  await runnerFor(record, ctx, { reviewCoverageRetries: 0 }).start();
+  assert.deepEqual(record.run.missingSections, ['变更图（review_update_diagram）']);
+});
+
+test('an immaterial gate tells the agent not to draw', async () => {
+  const record = fakeRecord(['src/a.js']);
+  planDiagram(record, { gate: { decision: 'immaterial', reasons: ['only-tests-and-supporting-files'], forced: false } });
+  let prompt = '';
+  const ctx = fakeCtx((message) => {
+    prompt = message.content[0].text;
+    record.analyses.set('src/a.js', { status: 'done', updatedAt: Date.now() });
+    completeReview(record);
+  });
+  await runnerFor(record, ctx, { reviewCoverageRetries: 0 }).start();
+  assert.match(prompt, /不满足出图门槛（only-tests-and-supporting-files）/);
+  assert.doesNotMatch(prompt, /出图规范/);
+  assert.equal(record.run.status, 'done');
+});
+
+test('a round without a diagram plan says nothing about diagrams', async () => {
+  const record = fakeRecord(['src/a.js']);
+  let prompt = '';
+  const ctx = fakeCtx((message) => {
+    prompt = message.content[0].text;
+    record.analyses.set('src/a.js', { status: 'done', updatedAt: Date.now() });
+    completeReview(record);
+  });
+  await runnerFor(record, ctx, { reviewCoverageRetries: 0 }).start();
+  assert.doesNotMatch(prompt, /review_update_diagram/);
+  assert.equal(record.run.status, 'done');
+});
+
+test('a same-round retry keeps an existing diagram and says so', async () => {
+  const record = fakeRecord(['src/a.js']);
+  planDiagram(record, { status: 'done' });
+  record.run = { round: 1, headSha: 'abc', status: 'error' };
+  record.analyses.set('src/a.js', { status: 'done', updatedAt: 100 });
+  let prompt = '';
+  const ctx = fakeCtx((message) => { prompt = message.content[0].text; completeReview(record); });
+  await runnerFor(record, ctx, { reviewCoverageRetries: 0 }).start();
+  assert.match(prompt, /变更图已存在，不要重写/);
+  assert.equal(record.run.status, 'done');
+});
+
+test('the read-only prompt lists the diagram write tool', async () => {
+  const record = fakeRecord(['src/a.js']);
+  const ctx = fakeCtx(() => { completeReview(record); });
+  await runnerFor(record, ctx, { reviewCoverageRetries: 0 }).start();
+  assert.match(ctx.promptSections[0].text, /review_update_diagram/);
 });
