@@ -635,6 +635,76 @@ git add diff.js tests/diagram-model.test.js
 git commit -m "feat(diagram): parse diff hunk ranges" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
 ```
 
+### Task 2 补充：质量审查后的边界用例
+
+质量审查实测了 hunk 头的各种变体，实现都正确；建议把其中几类钉成测试，并补全注释。后面的任务在这个测试文件里继续追加，先把输入形状钉住。
+
+**Files:**
+- Modify: `diff.js`（只改 `diffHunkRanges` 的注释）
+- Modify: `tests/diagram-model.test.js`
+
+- [ ] **Step 1: 补测试**
+
+`tests/diagram-model.test.js` 的 import 再加一行：
+
+```js
+import { unifiedDiffFromFiles } from '../provider-common.js';
+```
+
+文件末尾追加：
+
+```js
+test('diffHunkRanges ignores body lines that only look like a hunk header', () => {
+  const text = '@@ -1,3 +1,4 @@\n+@@ -9,9 +9,9 @@\n-@@ -8,8 +8,8 @@\n @@ -7,7 +7,7 @@\n';
+  assert.deepEqual(diffHunkRanges(text), { head: [[1, 4]], base: [[1, 3]] });
+});
+
+test('diffHunkRanges yields nothing for combined diffs and malformed headers', () => {
+  assert.deepEqual(diffHunkRanges('@@@ -1,2 -1,2 +1,3 @@@\n'), { head: [], base: [] });
+  assert.deepEqual(diffHunkRanges('@@ -a,b +c,d @@\n@@ -1,2 +1,2 @@\n'), { head: [[1, 2]], base: [[1, 2]] });
+  assert.deepEqual(diffHunkRanges(null), { head: [], base: [] });
+  // An omitted count means 1, on either side; a CRLF header still parses.
+  assert.deepEqual(diffHunkRanges('@@ -5 +5,2 @@\n'), { head: [[5, 6]], base: [[5, 5]] });
+  assert.deepEqual(diffHunkRanges('@@ -10,4 +10,5 @@\r\n+a\r\n'), { head: [[10, 14]], base: [[10, 13]] });
+});
+
+test('diffHunkRanges reads a diff rebuilt from per-file patches', () => {
+  // GitLab, Gitee and Codeup deliver per-file patches; the host rebuilds one unified diff.
+  const files = parseDiff(unifiedDiffFromFiles([
+    {
+      path: 'src/checkout.ts',
+      previousPath: '',
+      status: 'modified',
+      patch: '@@ -10,4 +10,5 @@ export async function checkout(order) {\n   const total = sum(order);\n+  const entry = await ledger.append(order);\n',
+    },
+  ]));
+  assert.deepEqual(diffHunkRanges(files.get('src/checkout.ts').text), { head: [[10, 14]], base: [[10, 13]] });
+});
+```
+
+Run: `node --test tests/diagram-model.test.js`
+Expected: PASS，15 个测试。新用例对现有实现应当已经成立，这一步是回归保护，不要求先看到失败。
+
+- [ ] **Step 2: 补注释**
+
+`diff.js` 里 `diffHunkRanges` 的注释换成：
+
+```js
+/**
+ * New-side (`head`) and old-side (`base`) line ranges a unified diff shows, one range per
+ * hunk. Ranges are inclusive `[first, last]`; an omitted count means 1. A side with zero
+ * lines in a hunk yields no range for it, and lines that only start like a hunk header
+ * (combined diffs, malformed counts) yield nothing rather than a wrong range.
+ */
+```
+
+- [ ] **Step 3: Commit**
+
+```sh
+git add diff.js tests/diagram-model.test.js
+git commit -m "test(diagram): pin the hunk header edge cases" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
 ---
 
 ### Task 3: 校验一张图的结构与证据
@@ -1014,7 +1084,7 @@ export function validateDiagram(raw, context, where = '') {
 - [ ] **Step 4: 跑测试，确认通过**
 
 Run: `node --test tests/diagram-model.test.js`
-Expected: PASS，19 个测试。
+Expected: PASS，22 个测试。
 
 - [ ] **Step 5: Commit**
 
@@ -1183,7 +1253,7 @@ export function diagramSatisfied(diagram, headSha) {
 - [ ] **Step 4: 跑测试，确认通过**
 
 Run: `node --test tests/diagram-model.test.js`
-Expected: PASS，23 个测试。
+Expected: PASS，26 个测试。
 
 - [ ] **Step 5: Commit**
 
@@ -1308,7 +1378,7 @@ export function sanitizeDiagram(raw) {
 - [ ] **Step 4: 跑测试，确认通过**
 
 Run: `node --test tests/diagram-model.test.js`
-Expected: PASS，24 个测试。
+Expected: PASS，27 个测试。
 
 - [ ] **Step 5: Commit**
 
@@ -2637,7 +2707,7 @@ git commit -m "feat(review): persist and serve the round's change diagram" -m "C
 - [ ] **Step 1: 全量测试**
 
 Run: `node scripts/stamp.js --check && node --test tests/*.test.js`
-Expected: 全部 PASS，`fail 0`。测试数应是基线的 248 加上新增的 25 + 8 + 11 个，共 292 个。
+Expected: 全部 PASS，`fail 0`。测试数应是基线的 248 加上新增的 28 + 8 + 11 个，共 295 个。
 
 - [ ] **Step 2: README 的工具清单**
 
