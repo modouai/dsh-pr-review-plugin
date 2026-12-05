@@ -148,17 +148,20 @@ interface DiagramSpec {
 
 ### 7.1 任务消息
 
-`review-task.md` 新增 `{{diagramStep}}` 与 `{{diagramRules}}`，流程加第 7 步，排在写结论之后：
+`review-task.md` 新增一个占位符 `{{diagramSection}}`，位置在第 6 步（写结论）之后：
 
 ```
-7. {{diagramStep}}
-{{diagramRules}}
+6. 调用 `review_update_conclusion`…
+{{diagramSection}}
+
+覆盖率要求：{{coverageRequirement}}
 ```
 
-| 门槛 | `diagramStep` | `diagramRules` |
-|---|---|---|
-| `material` | 写完结论后产出变更图：按下面的出图规范选 1–3 张视图，基于已读代码（必要时补读调用方）用 `review_update_diagram` 提交。读完代码确实没有值得画的结构性变化，就提交 `applicable: false` 并写明理由。 | 规范片段全文 |
-| `immaterial` | 本轮改动不满足出图门槛（原因），不需要调用 `review_update_diagram`。 | 空 |
+| 门槛 | `diagramSection` |
+|---|---|
+| `material` | 第 7 步「写完结论后产出变更图：按下面的出图规范选 1–3 张视图，基于已读代码（必要时补读调用方）用 `review_update_diagram` 提交。读完代码确实没有值得画的结构性变化，就提交 `applicable: false` 并写明理由。」，后接规范片段全文 |
+| `immaterial` | 一句说明：本轮不产出变更图，改动不满足出图门槛（原因），不需要调用 `review_update_diagram` |
+| 未启用（`diagram` 为 `null`） | 空 |
 
 `coverageRequirement` 在 `material` 时追加「本轮还要求 `review_update_diagram` 写回变更图」。同轮重试且图已存在时，重试说明追加「变更图已存在，不要重写」。
 
@@ -170,7 +173,7 @@ interface DiagramSpec {
 
 `prompts/fragments/diagram-rules.md` 的内容：
 
-- 目的：给看审查结果的人定向——改了什么、影响传到哪、邻居是谁。不是风险判定；`SAFE`、`LOW RISK`、`MERGEABLE`、`NO IMPACT`、`VERIFIED PR`、可合并、无风险、没有影响、已验证，这些字样会被拒绝。
+- 目的：给看审查结果的人定向——改了什么、影响传到哪、邻居是谁。不是风险判定；`SAFE`、`LOW RISK`、`MERGEABLE`、`NO IMPACT`、`VERIFIED PR`（英文按大写原样匹配）、可以合并、可合并、无风险、没有影响，这些字样会被拒绝。
 - 选图，按依赖切片：迁移、表、列、索引 → `erd`；服务、模块、队列的增减与关系 → `architecture`；调用顺序或多了一跳 → `sequence`。一般 1–3 张。
 - 合并超集：一张图同时画改动前后。每个元素标一次 `change`，`removed` 留在原位；未改动的只画让改动可读的一跳邻居。
 - `emphasis` 标在最先要看的 1–2 个元素上，不叠在带 `change` 的元素上。
@@ -206,7 +209,7 @@ interface DiagramSpec {
 
 ### 7.4 执行流程
 
-1. `requireToolReview`。调用方必须是本记录当前的 runner 会话：审查运行看 `record.run.agentSessionId`，只出图运行看 `record.diagramRun.agentSessionId`。否则 `CONFLICT`；主对话 Agent 得到的指引是用 `review_generate_diagram`。
+1. `requireToolReview`。调用方必须是本记录当前的 runner 会话：审查运行看 `record.run.agentSessionId`，只出图运行看 `record.diagramRun.agentSessionId`。否则 `CONFLICT`；阶段 3 接入手动入口后，主对话 Agent 得到的指引是用 `review_generate_diagram`。
 2. 门槛必须是 `material`，否则 `CONFLICT`（本轮未计划变更图）。
 3. `assertToolRevision`。
 4. `applicable === false`：写 `status: 'not-applicable'` 与 `reason`，审计，返回。后面的步骤不再执行。
