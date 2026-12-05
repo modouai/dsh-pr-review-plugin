@@ -231,7 +231,7 @@ interface DiagramSpec {
 - 同轮重试：同一 head 已完成的图沿用，不重写。
 - 新 head：开新轮，重新过门槛。
 - 轮次被取消：沿用现有行为。
-- 重启：`gate` 与已完成的状态随缓存恢复；只出图运行的 `running` 恢复为 `error`（「应用重启，变更图生成中断」）。
+- 重启：`gate` 与已完成的状态随缓存恢复；只出图运行的 `running` 恢复为 `error`（「应用重启，变更图生成中断。」）。
 - 变更图不进入 `staleOf`、`verdictOf`、`coverageOf`，不进发布评论。
 
 ## 9. 手动入口
@@ -288,7 +288,8 @@ interface Diagram {
 
 - 整份变更图是几 KB 的 JSON，随轮次条目持久化。没有文件产物，`pruneReviews` 不需要额外清理。
 - `makeRoundEntry` 与 `rollNewRound` 的新条目 `diagram` 为 `null`。
-- `sanitizeRoundEntry` 调 `sanitizeDiagram`：丢弃结构不合法的视图（字段缺失或类型不符）；状态不在枚举内，或一个视图都不剩时，保留 `gate`，把 `status` 置为 `error`。恢复时不重跑证据核对，校验规则以后收紧也不会让已完成的图失效。
+- `sanitizeRoundEntry` 调 `sanitizeDiagram`：丢弃结构不合法的视图（字段缺失、类型不符，或 `id` 与前一张重复）；状态不在枚举内时给「变更图状态未知」，一个视图都不剩时给「变更图数据损坏」，两种都保留 `gate` 并把 `status` 置为 `error`。缺 `gate` 时按 `material` 读：未启用的数据是 `null`，一个对象缺 `gate` 只说明门槛结果丢了，不能让出图要求随之消失。恢复时不重跑证据核对，校验规则以后收紧也不会让已完成的图失效。
+- 恢复出来的视图里，元素的内容不检查：可能缺 `label`、`evidence` 可能不是对象。消费方必须兜底——变更清单跳过证据不完整的元素，渲染器在 `label` 缺失时回退到 `id`。
 
 下发：`serializeReview` 顶层增加 `diagram`（当前轮条目的那份），每个视图附带服务端派生的 `changes` 清单，由 `diagramChanges(spec)` 从带 `change` 的节点和边得出：
 

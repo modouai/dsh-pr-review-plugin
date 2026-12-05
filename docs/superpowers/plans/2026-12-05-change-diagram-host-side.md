@@ -1872,6 +1872,177 @@ git commit -m "feat(diagram): sanitize a persisted diagram" -m "Co-Authored-By: 
 
 ---
 
+### Task 5 修订：质量审查后的修正
+
+质量审查用 12 万个模糊输入实测：零抛错、输出形状可靠。要修的是一个没写明的设计角落和几处小的。
+
+**Files:**
+- Modify: `diagram-model.js`
+- Modify: `tests/diagram-model.test.js`
+
+改了什么：
+
+- 缺 `gate` 时按 `material` 读。未启用变更图的数据是 `null`，一个对象缺 `gate` 只能是门槛结果丢了；按「不出图」读会让同轮重试时出图要求悄悄消失。设计文档 §10 已同步。
+- 视图 id 重复的只保留第一张（阶段 2 的面板会拿 `views[].id` 当页签和 React key）。
+- 状态不在枚举内时给一句文案「变更图状态未知」，不再是一个没有说明的错误状态；`raw` 是数组时返回 `null`。
+- 过滤条件提取成 `isSoundView`；注释写明「元素内容不检查，消费方兜底」这个契约；「应用重启，变更图生成中断。」补上句号，和宿主现有文案一致。
+
+- [ ] **Step 1: 改测试**
+
+`tests/diagram-model.test.js` 的「sanitizeDiagram keeps a sound diagram and turns the rest into explicit states」里，把：
+
+```js
+  assert.equal(sanitizeDiagram(null), null);
+```
+
+改成：
+
+```js
+  assert.equal(sanitizeDiagram(null), null);
+  assert.equal(sanitizeDiagram([]), null, 'an array is not a diagram');
+```
+
+把：
+
+```js
+  assert.equal(sanitizeDiagram({ ...stored, status: 'weird' }).status, 'error');
+  assert.deepEqual(sanitizeDiagram({ status: 'pending' }).gate, { decision: 'immaterial', reasons: [], forced: false });
+});
+```
+
+改成：
+
+```js
+  assert.equal(sanitizeDiagram({ ...stored, status: 'weird' }).status, 'error');
+  assert.match(sanitizeDiagram({ ...stored, status: 'weird' }).error, /状态未知/);
+  // A diagram that exists but lost its gate keeps the diagram requirement: "not enabled" is null.
+  assert.deepEqual(sanitizeDiagram({ status: 'pending' }).gate, { decision: 'material', reasons: [], forced: false });
+  assert.deepEqual(
+    sanitizeDiagram({ ...stored, gate: { decision: 'immaterial', reasons: ['a', 5, null], forced: 'yes' } }).gate,
+    { decision: 'immaterial', reasons: ['a'], forced: false },
+  );
+  // A repeated view id keeps its first view only.
+  const twice = sanitizeDiagram({ ...stored, views: [sound, { ...sound }] });
+  assert.deepEqual(twice.views.map((view) => view.id), ['flow']);
+  const notApplicable = sanitizeDiagram({ ...stored, status: 'not-applicable', reason: '没有结构性变化', views: [] });
+  assert.equal(notApplicable.status, 'not-applicable');
+  assert.equal(notApplicable.reason, '没有结构性变化');
+  const sloppy = sanitizeDiagram({ ...stored, title: 5, summary: null, reason: 7, updatedAt: '5', error: 42 });
+  assert.deepEqual([sloppy.title, sloppy.summary, sloppy.reason, sloppy.updatedAt, sloppy.error], ['', '', '', 0, null]);
+  assert.deepEqual(sanitizeDiagram({ ...stored, views: 'nope' }).views, []);
+  assert.equal(sanitizeDiagram({ ...stored, views: 'nope' }).status, 'error');
+});
+```
+
+- [ ] **Step 2: 跑测试，确认失败**
+
+Run: `node --test tests/diagram-model.test.js`
+Expected: FAIL。缺 `gate` 的那条（现在归 `immaterial`）、`sanitizeDiagram([])`（现在返回对象）、「状态未知」文案、视图 id 去重这几处断言失败；其余新断言对现有实现应当已经成立。
+
+- [ ] **Step 3: 改实现**
+
+`diagram-model.js` 的模块头注释换成：
+
+```js
+/**
+ * Change-diagram model: the materiality gate, the DiagramSpec contract and its validation,
+ * the submission-level validation around the views, the derived change list, the
+ * round-completion check and the restore-time sanitizing. Pure functions, no host imports.
+ *
+ * A diagram orients the reviewer — what changed and where it propagates — and is never a
+ * verdict. Every changed element cites a line the PR diff actually shows.
+ */
+```
+
+把文件末尾的 `sanitizeDiagram`（连同它上面那段注释）整体换成下面两个函数：
+
+```js
+/** One view that kept its shape. Element contents are not checked; see `sanitizeDiagram`. */
+function isSoundView(view) {
+  return view !== null && typeof view === 'object'
+    && DIAGRAM_TYPES.includes(view.type)
+    && typeof view.id === 'string' && view.id !== ''
+    && typeof view.title === 'string'
+    && view.spec !== null && typeof view.spec === 'object'
+    && view.spec.type === view.type
+    && Array.isArray(view.spec.nodes) && Array.isArray(view.spec.edges)
+    && [...view.spec.nodes, ...view.spec.edges].every((element) => element !== null && typeof element === 'object');
+}
+
+/**
+ * One persisted diagram, tolerating missing or malformed fields. Views that lost their shape,
+ * or repeat an id, are dropped. A status that no longer holds becomes an explicit error, never
+ * a silent pass; a missing gate is read as material, because "not enabled" is null and a
+ * diagram object without a gate only means the decision was lost. Evidence is not re-checked
+ * here: the diff is not available on restore, and a later tightening of the rules must not
+ * invalidate diagrams that were accepted when they were written. Element contents are not
+ * checked either: consumers fall back to the id when a label is missing and skip evidence
+ * that is not an object.
+ */
+export function sanitizeDiagram(raw) {
+  if (raw === null || raw === undefined || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const knownDecision = raw.gate?.decision === 'material' || raw.gate?.decision === 'immaterial';
+  const gate = {
+    decision: knownDecision ? raw.gate.decision : 'material',
+    reasons: Array.isArray(raw.gate?.reasons) ? raw.gate.reasons.filter((reason) => typeof reason === 'string') : [],
+    forced: raw.gate?.forced === true,
+  };
+  const seen = new Set();
+  const views = [];
+  for (const view of Array.isArray(raw.views) ? raw.views : []) {
+    if (!isSoundView(view) || seen.has(view.id)) continue;
+    seen.add(view.id);
+    views.push({
+      id: view.id,
+      type: view.type,
+      title: view.title,
+      caption: typeof view.caption === 'string' ? view.caption : '',
+      spec: view.spec,
+    });
+  }
+  const knownStatus = DIAGRAM_STATUSES.includes(raw.status);
+  let status = knownStatus ? raw.status : 'error';
+  let error = typeof raw.error === 'string' ? raw.error : (knownStatus ? null : '变更图状态未知');
+  if (status === 'running') {
+    status = 'error';
+    error = '应用重启，变更图生成中断。';
+  } else if (status === 'done' && views.length === 0) {
+    status = 'error';
+    error = '变更图数据损坏，没有可显示的视图';
+  }
+  return {
+    gate,
+    status,
+    error,
+    headSha: typeof raw.headSha === 'string' ? raw.headSha : '',
+    title: typeof raw.title === 'string' ? raw.title : '',
+    summary: typeof raw.summary === 'string' ? raw.summary : '',
+    reason: typeof raw.reason === 'string' ? raw.reason : '',
+    views,
+    updatedAt: Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0,
+    source: 'model',
+  };
+}
+```
+
+文件其余部分不动。
+
+- [ ] **Step 4: 跑测试，确认通过**
+
+Run: `node --test tests/diagram-model.test.js`
+Expected: PASS，仍是 36 个测试（断言加在已有测试里）。
+
+再跑全量：`node scripts/stamp.js --check && node --test tests/*.test.js`，Expected: 全部通过，284 个。
+
+- [ ] **Step 5: Commit**
+
+```sh
+git add diagram-model.js tests/diagram-model.test.js
+git commit -m "fix(diagram): keep the diagram requirement when the gate is lost" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
 ### Task 6: 出图规范
 
 **Files:**
