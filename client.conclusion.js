@@ -192,7 +192,7 @@ window.__ModuleLoader__.load({
                     onToggleHidden
                       ? h('button', {
                           type: 'button',
-                          className: 'prr-linklike',
+                          className: 'prr-linklike prr-linklike-inline',
                           onClick: () => onToggleHidden(entry.findingId),
                         }, entry.hidden ? t('entryUnhide') : t('entryHide'))
                       : null,

@@ -3046,6 +3046,25 @@ test('ConclusionBlock exposes hide/unhide and refreeze actions', () => {
   assert.ok(hiddenView.textOnly.includes('恢复发布'));
 });
 
+test('the hide toggle stays inline so the entry text keeps the row width', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  const finding = { id: 'f-1', file: 'src/a.js', line: 3, severity: 'block', problem: 'p', fix: '' };
+  const view = {
+    verdict: 'block', summary: 's', nextSteps: [],
+    blockers: [{ finding, findingId: 'f-1', text: 'p', hidden: false }],
+    suggestions: [], all: [],
+  };
+  const rendered = fake.render(fake.React.createElement(parts.ConclusionBlock, {
+    view, t, onOpenFile: () => {}, onToggleHidden: () => {},
+  }));
+  const toggle = rendered.elements.find((node) => node.type === 'button' && fake.textOf(node) === '不发布');
+  assert.match(toggle.props.className, /prr-linklike-inline/);
+  const rule = cssRule(parts.CSS, '.prr-linklike-inline');
+  assert.match(rule, /width:auto/);
+  assert.match(rule, /flex:0 0 auto/);
+});
+
 test('ConclusionBlock carries the full verdict label for every verdict', () => {
   const { parts, fake } = loadClient();
   const t = translator(parts);

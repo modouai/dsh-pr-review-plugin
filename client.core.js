@@ -842,6 +842,7 @@ window.__ModuleLoader__.load({
 .prr-filetag{font:11.5px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--dsw-alias-label-secondary);word-break:break-all}
 .prr-linklike{display:block;width:100%;padding:0;border:0;background:transparent;color:var(--dsw-alias-brand-primary);font:inherit;text-align:left;cursor:pointer;word-break:break-all}
 .prr-linklike:hover{text-decoration:underline}
+.prr-linklike-inline{display:inline-block;width:auto;flex:0 0 auto;white-space:nowrap;word-break:normal}
 .prr-rowitem{display:flex;gap:8px;align-items:flex-start;padding:7px 0;border-bottom:1px dashed var(--dsw-alias-border-l1)}
 .prr-rowitem:last-child{border-bottom:0;padding-bottom:0}
 .prr-rowitem:first-child{padding-top:0}
