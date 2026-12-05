@@ -3323,6 +3323,18 @@ Task 3 复核留下的三条，也顺手收掉。
 
 「empty optional fields count as absent」里的节点把 `group: ''` 改成 `group: '   '`（全空白同样当没写）。
 
+`diagram-model.js` 的 `validateDiagramInput` 里，视图数量的报错在 Task 4 补充里被写成了硬编码，改回引用常量。把：
+
+```js
+    fail('须有 1–4 张视图', 'views');
+```
+
+改成：
+
+```js
+    fail(`须有 1–${DIAGRAM_LIMITS.maxViews} 张视图`, 'views');
+```
+
 Run: `node --test tests/diagram-model.test.js`
 Expected: PASS，仍是 37 个测试（用例加在已有测试里）。
 
