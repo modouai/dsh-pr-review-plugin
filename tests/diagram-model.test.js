@@ -525,6 +525,7 @@ test('diagramSatisfied stays unmet for a malformed planned diagram', () => {
 
 test('sanitizeDiagram keeps a sound diagram and turns the rest into explicit states', () => {
   assert.equal(sanitizeDiagram(null), null);
+  assert.equal(sanitizeDiagram([]), null, 'an array is not a diagram');
   const sound = { id: 'flow', type: 'architecture', title: 'Flow', caption: 'c', spec: { type: 'architecture', title: 'Flow', nodes: [], edges: [] } };
   const stored = {
     gate: { decision: 'material', reasons: ['material-change'], forced: false },
@@ -552,5 +553,21 @@ test('sanitizeDiagram keeps a sound diagram and turns the rest into explicit sta
   assert.equal(interrupted.status, 'error');
   assert.match(interrupted.error, /应用重启/);
   assert.equal(sanitizeDiagram({ ...stored, status: 'weird' }).status, 'error');
-  assert.deepEqual(sanitizeDiagram({ status: 'pending' }).gate, { decision: 'immaterial', reasons: [], forced: false });
+  assert.match(sanitizeDiagram({ ...stored, status: 'weird' }).error, /状态未知/);
+  // A diagram that exists but lost its gate keeps the diagram requirement: "not enabled" is null.
+  assert.deepEqual(sanitizeDiagram({ status: 'pending' }).gate, { decision: 'material', reasons: [], forced: false });
+  assert.deepEqual(
+    sanitizeDiagram({ ...stored, gate: { decision: 'immaterial', reasons: ['a', 5, null], forced: 'yes' } }).gate,
+    { decision: 'immaterial', reasons: ['a'], forced: false },
+  );
+  // A repeated view id keeps its first view only.
+  const twice = sanitizeDiagram({ ...stored, views: [sound, { ...sound }] });
+  assert.deepEqual(twice.views.map((view) => view.id), ['flow']);
+  const notApplicable = sanitizeDiagram({ ...stored, status: 'not-applicable', reason: '没有结构性变化', views: [] });
+  assert.equal(notApplicable.status, 'not-applicable');
+  assert.equal(notApplicable.reason, '没有结构性变化');
+  const sloppy = sanitizeDiagram({ ...stored, title: 5, summary: null, reason: 7, updatedAt: '5', error: 42 });
+  assert.deepEqual([sloppy.title, sloppy.summary, sloppy.reason, sloppy.updatedAt, sloppy.error], ['', '', '', 0, null]);
+  assert.deepEqual(sanitizeDiagram({ ...stored, views: 'nope' }).views, []);
+  assert.equal(sanitizeDiagram({ ...stored, views: 'nope' }).status, 'error');
 });

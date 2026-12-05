@@ -1,7 +1,7 @@
 /**
  * Change-diagram model: the materiality gate, the DiagramSpec contract and its validation,
- * the submission-level validation around the views, the derived change list and the
- * round-completion check. Pure functions, no host imports.
+ * the submission-level validation around the views, the derived change list, the
+ * round-completion check and the restore-time sanitizing. Pure functions, no host imports.
  *
  * A diagram orients the reviewer — what changed and where it propagates — and is never a
  * verdict. Every changed element cites a line the PR diff actually shows.
@@ -380,40 +380,55 @@ export function diagramSatisfied(diagram, headSha) {
   return diagram.headSha === headSha;
 }
 
+/** One view that kept its shape. Element contents are not checked; see `sanitizeDiagram`. */
+function isSoundView(view) {
+  return view !== null && typeof view === 'object'
+    && DIAGRAM_TYPES.includes(view.type)
+    && typeof view.id === 'string' && view.id !== ''
+    && typeof view.title === 'string'
+    && view.spec !== null && typeof view.spec === 'object'
+    && view.spec.type === view.type
+    && Array.isArray(view.spec.nodes) && Array.isArray(view.spec.edges)
+    && [...view.spec.nodes, ...view.spec.edges].every((element) => element !== null && typeof element === 'object');
+}
+
 /**
- * One persisted diagram, tolerating missing or malformed fields. Views whose spec lost its
- * shape are dropped. A status that no longer holds becomes an explicit error, never a silent pass.
- * Evidence is not re-checked here: the diff is not available on restore, and a later tightening
- * of the rules must not invalidate diagrams that were accepted when they were written.
+ * One persisted diagram, tolerating missing or malformed fields. Views that lost their shape,
+ * or repeat an id, are dropped. A status that no longer holds becomes an explicit error, never
+ * a silent pass; a missing gate is read as material, because "not enabled" is null and a
+ * diagram object without a gate only means the decision was lost. Evidence is not re-checked
+ * here: the diff is not available on restore, and a later tightening of the rules must not
+ * invalidate diagrams that were accepted when they were written. Element contents are not
+ * checked either: consumers fall back to the id when a label is missing and skip evidence
+ * that is not an object.
  */
 export function sanitizeDiagram(raw) {
-  if (raw === null || raw === undefined || typeof raw !== 'object') return null;
+  if (raw === null || raw === undefined || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const knownDecision = raw.gate?.decision === 'material' || raw.gate?.decision === 'immaterial';
   const gate = {
-    decision: raw.gate?.decision === 'material' ? 'material' : 'immaterial',
+    decision: knownDecision ? raw.gate.decision : 'material',
     reasons: Array.isArray(raw.gate?.reasons) ? raw.gate.reasons.filter((reason) => typeof reason === 'string') : [],
     forced: raw.gate?.forced === true,
   };
-  const views = (Array.isArray(raw.views) ? raw.views : [])
-    .filter((view) => view !== null && typeof view === 'object'
-      && DIAGRAM_TYPES.includes(view.type)
-      && typeof view.id === 'string' && view.id !== ''
-      && typeof view.title === 'string'
-      && view.spec !== null && typeof view.spec === 'object'
-      && view.spec.type === view.type
-      && Array.isArray(view.spec.nodes) && Array.isArray(view.spec.edges)
-      && [...view.spec.nodes, ...view.spec.edges].every((element) => element !== null && typeof element === 'object'))
-    .map((view) => ({
+  const seen = new Set();
+  const views = [];
+  for (const view of Array.isArray(raw.views) ? raw.views : []) {
+    if (!isSoundView(view) || seen.has(view.id)) continue;
+    seen.add(view.id);
+    views.push({
       id: view.id,
       type: view.type,
       title: view.title,
       caption: typeof view.caption === 'string' ? view.caption : '',
       spec: view.spec,
-    }));
-  let status = DIAGRAM_STATUSES.includes(raw.status) ? raw.status : 'error';
-  let error = typeof raw.error === 'string' ? raw.error : null;
+    });
+  }
+  const knownStatus = DIAGRAM_STATUSES.includes(raw.status);
+  let status = knownStatus ? raw.status : 'error';
+  let error = typeof raw.error === 'string' ? raw.error : (knownStatus ? null : '变更图状态未知');
   if (status === 'running') {
     status = 'error';
-    error = '应用重启，变更图生成中断';
+    error = '应用重启，变更图生成中断。';
   } else if (status === 'done' && views.length === 0) {
     status = 'error';
     error = '变更图数据损坏，没有可显示的视图';
