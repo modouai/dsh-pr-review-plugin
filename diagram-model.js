@@ -6,6 +6,73 @@
  * verdict. Every changed element cites a line the PR diff actually shows.
  */
 
+import { diffHunkRanges } from './diff.js';
+
+export const DIAGRAM_TYPES = Object.freeze(['architecture', 'sequence', 'erd']);
+export const CHANGE_STATUSES = Object.freeze(['added', 'modified', 'removed']);
+export const EDGE_KINDS = Object.freeze(['sync', 'async', 'return']);
+
+/** Upper bounds of one diagram; they keep a submission small enough to read and render. */
+export const DIAGRAM_LIMITS = Object.freeze({
+  maxViews: 4,
+  maxNodes: 24,
+  maxEdges: 48,
+  maxGroups: 6,
+  maxInputChars: 40000,
+  maxReasonChars: 600,
+});
+
+const NODE_ID = /^[a-zA-Z][a-zA-Z0-9_-]*$/;
+/** Verdict words, matched as written: English in capitals, Chinese as whole phrases. */
+const VERDICT = /\b(?:SAFE|LOW RISK|MERGEABLE|NO IMPACT|VERIFIED PR)\b|可以合并|可合并|无风险|没有影响/;
+
+/** A validation failure; `where` names the offending element, e.g. `views/flow/nodes[3]（ledger）`. */
+export class DiagramError extends Error {
+  constructor(message, where = '') {
+    super(message);
+    this.name = 'DiagramError';
+    this.where = where;
+  }
+}
+
+const fail = (message, where) => {
+  throw new DiagramError(message, where);
+};
+
+/** One text field: trimmed, bounded and free of verdict words. Empty when optional and absent. */
+function textField(value, field, max, where, { required = false } = {}) {
+  if (value === undefined || value === null) {
+    if (required) fail(`${field} 不能为空`, where);
+    return '';
+  }
+  if (typeof value !== 'string') fail(`${field} 必须是字符串`, where);
+  const trimmed = value.trim();
+  if (required && trimmed === '') fail(`${field} 不能为空`, where);
+  if (trimmed.length > max) fail(`${field} 超过 ${max} 字`, where);
+  if (VERDICT.test(trimmed)) fail(`${field} 含有判定字样；变更图只做定向，不写可合并、无风险这类结论`, where);
+  return trimmed;
+}
+
+function changeOf(value, where) {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (!CHANGE_STATUSES.includes(value)) fail('change 必须是 added / modified / removed', where);
+  return value;
+}
+
+function optionalFlag(value, field, where) {
+  if (value === undefined || value === null) return false;
+  if (typeof value !== 'boolean') fail(`${field} 必须是布尔值`, where);
+  return value;
+}
+
+function idOf(value, where) {
+  const id = typeof value === 'string' ? value.trim() : '';
+  if (!NODE_ID.test(id) || id.length > 40) {
+    fail('id 必须以字母开头，只含字母、数字、_、-，且不超过 40 字符', where);
+  }
+  return id;
+}
+
 /**
  * One change category per path. Order matters: lockfiles and tests come first (a fixture
  * under `tests/` is a test whatever its extension), then schema, docs and config. The
@@ -80,4 +147,134 @@ export function assessMateriality(files) {
   const changedLines = list.reduce((sum, file) => sum + file.additions + file.deletions, 0);
   if (list.length <= 2 && changedLines < 40 && !list.some((file) => file.noLineCounts)) return immaterial('small-change');
   return { decision: 'material', reasons: ['material-change'] };
+}
+
+/** The evidence line must fall inside a hunk the PR diff shows for that file. */
+function evidenceOf(raw, where, context) {
+  const filePath = typeof raw?.path === 'string' ? raw.path.trim() : '';
+  if (filePath === '') fail('evidence.path 不能为空', where);
+  if (!context.changedFiles.has(filePath)) fail(`evidence.path 不是本次变更的文件：${filePath}`, where);
+  const diff = context.diffFiles.get(filePath);
+  if (diff === undefined || diff.binary === true || typeof diff.text !== 'string' || diff.text === '') {
+    fail(`${filePath} 没有可核对的 diff，换一个有 diff 的变更文件作证据`, where);
+  }
+  const hasLine = raw.line !== undefined && raw.line !== null;
+  const hasBaseLine = raw.baseLine !== undefined && raw.baseLine !== null;
+  if (hasLine === hasBaseLine) fail('evidence 的 line 与 baseLine 必须给且只给一个', where);
+  const field = hasLine ? 'line' : 'baseLine';
+  const side = hasLine ? 'head' : 'base';
+  const value = raw[field];
+  if (!Number.isInteger(value) || value < 1) fail(`evidence.${field} 必须是 ≥ 1 的整数`, where);
+  const ranges = diffHunkRanges(diff.text)[side];
+  if (!ranges.some(([start, end]) => value >= start && value <= end)) {
+    const shown = ranges.map(([start, end]) => `${start}–${end}`).join('、');
+    fail(`evidence.${field} ${value} 不在该文件 diff 的${hasLine ? '新侧' : '旧侧'} hunk 范围内（${shown || '无'}）`, where);
+  }
+  return hasLine ? { path: filePath, line: value } : { path: filePath, baseLine: value };
+}
+
+/**
+ * Validate one view's diagram against the DiagramSpec contract and the PR diff.
+ * `context` is { diffFiles, changedFiles }. Returns the normalized spec: trimmed text,
+ * absent optional fields left out.
+ */
+export function validateDiagram(raw, context, where = '') {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) fail('图结构必须是对象', where);
+  if (!DIAGRAM_TYPES.includes(raw.type)) fail(`type 必须是 ${DIAGRAM_TYPES.join(' / ')}`, where);
+  const type = raw.type;
+  const title = textField(raw.title, 'title', 80, where, { required: true });
+  const caption = textField(raw.caption, 'caption', 300, where);
+  if (!Array.isArray(raw.nodes)) fail('nodes 必须是数组', where);
+  if (raw.nodes.length < 1 || raw.nodes.length > DIAGRAM_LIMITS.maxNodes) {
+    fail(`节点数量须在 1–${DIAGRAM_LIMITS.maxNodes} 之间`, where);
+  }
+  if (!Array.isArray(raw.edges)) fail('edges 必须是数组', where);
+  if (raw.edges.length > DIAGRAM_LIMITS.maxEdges) fail(`边不能超过 ${DIAGRAM_LIMITS.maxEdges} 条`, where);
+
+  const groups = [];
+  if (raw.groups !== undefined && raw.groups !== null) {
+    if (!Array.isArray(raw.groups)) fail('groups 必须是数组', where);
+    if (type !== 'architecture') fail('只有 architecture 使用 groups', where);
+    if (raw.groups.length > DIAGRAM_LIMITS.maxGroups) fail(`groups 不能超过 ${DIAGRAM_LIMITS.maxGroups} 个`, where);
+    const seen = new Set();
+    raw.groups.forEach((group, index) => {
+      const at = `${where}/groups[${index}]`;
+      const id = idOf(group?.id, at);
+      if (seen.has(id)) fail(`group id 重复：${id}`, at);
+      seen.add(id);
+      groups.push({ id, label: textField(group.label, 'label', 40, at, { required: true }) });
+    });
+  }
+  const groupIds = new Set(groups.map((group) => group.id));
+
+  const nodeIds = new Set();
+  const nodes = raw.nodes.map((node, index) => {
+    const id = idOf(node?.id, `${where}/nodes[${index}]`);
+    const at = `${where}/nodes[${index}]（${id}）`;
+    if (nodeIds.has(id)) fail(`节点 id 重复：${id}`, at);
+    nodeIds.add(id);
+    const next = { id, label: textField(node.label, 'label', 60, at, { required: true }) };
+    const sublabel = textField(node.sublabel, 'sublabel', 80, at);
+    if (sublabel !== '') next.sublabel = sublabel;
+    const note = textField(node.note, 'note', 300, at);
+    if (note !== '') next.note = note;
+    const change = changeOf(node.change, at);
+    if (change !== undefined) {
+      next.change = change;
+      if (node.evidence === undefined || node.evidence === null) fail('带 change 的节点必须给 evidence，指向 PR diff 里可见的一行', at);
+      next.evidence = evidenceOf(node.evidence, at, context);
+    } else if (node.evidence !== undefined && node.evidence !== null) {
+      fail('没有 change 的节点不写 evidence', at);
+    }
+    if (optionalFlag(node.emphasis, 'emphasis', at)) next.emphasis = true;
+    if (node.group !== undefined && node.group !== null && node.group !== '') {
+      if (type !== 'architecture') fail('只有 architecture 的节点使用 group', at);
+      const group = typeof node.group === 'string' ? node.group.trim() : '';
+      if (!groupIds.has(group)) fail(`group 引用了不存在的分组：${String(node.group)}`, at);
+      next.group = group;
+    }
+    return next;
+  });
+
+  const edges = raw.edges.map((edge, index) => {
+    for (const end of ['from', 'to']) {
+      if (typeof edge?.[end] !== 'string' || !nodeIds.has(edge[end].trim())) {
+        fail(`${end} 引用了不存在的节点：${String(edge?.[end])}`, `${where}/edges[${index}]`);
+      }
+    }
+    const from = edge.from.trim();
+    const to = edge.to.trim();
+    const at = `${where}/edges[${index}]（${from}→${to}）`;
+    if (from === to && type !== 'sequence') fail('只有 sequence 允许自调用（from 与 to 相同）', at);
+    const next = { from, to };
+    const label = textField(edge.label, 'label', 40, at);
+    if (label !== '') next.label = label;
+    if (edge.kind !== undefined && edge.kind !== null) {
+      if (type !== 'sequence') fail('只有 sequence 的边使用 kind', at);
+      if (!EDGE_KINDS.includes(edge.kind)) fail('kind 必须是 sync / async / return', at);
+      next.kind = edge.kind;
+    }
+    const change = changeOf(edge.change, at);
+    if (change !== undefined) {
+      next.change = change;
+      if (edge.evidence === undefined || edge.evidence === null) fail('带 change 的边必须给 evidence，指向 PR diff 里可见的一行', at);
+      next.evidence = evidenceOf(edge.evidence, at, context);
+    } else if (edge.evidence !== undefined && edge.evidence !== null) {
+      fail('没有 change 的边不写 evidence', at);
+    }
+    return next;
+  });
+
+  if (!nodes.some((node) => node.change !== undefined) && !edges.some((edge) => edge.change !== undefined)) {
+    fail('至少一个节点或边要标 change；只有上下文的图没有意义', where);
+  }
+
+  return {
+    type,
+    title,
+    ...(caption !== '' ? { caption } : {}),
+    nodes,
+    edges,
+    ...(groups.length > 0 ? { groups } : {}),
+  };
 }

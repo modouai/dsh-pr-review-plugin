@@ -7,7 +7,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { assessMateriality, classifyPath } from '../diagram-model.js';
+import {
+  DiagramError,
+  assessMateriality,
+  classifyPath,
+  validateDiagram,
+} from '../diagram-model.js';
 import { diffHunkRanges, parseDiff } from '../diff.js';
 import { unifiedDiffFromFiles } from '../provider-common.js';
 
@@ -219,4 +224,139 @@ test('diffHunkRanges reads a diff rebuilt from per-file patches', () => {
     },
   ]));
   assert.deepEqual(diffHunkRanges(files.get('src/checkout.ts').text), { head: [[10, 14]], base: [[10, 13]] });
+});
+
+const CONTEXT = {
+  diffFiles: parseDiff(DIFF),
+  changedFiles: new Set(['src/checkout.ts', 'src/ledger.ts', 'src/audit.ts']),
+};
+
+/** A valid architecture view: checkout writes the new ledger and stops calling the audit service. */
+function architectureSpec() {
+  return {
+    type: 'architecture',
+    title: '结算链路',
+    caption: '结算从同步写审计改为追加账本',
+    nodes: [
+      { id: 'checkout', label: 'Checkout API', change: 'modified', evidence: { path: 'src/checkout.ts', line: 11 } },
+      { id: 'ledger', label: 'Ledger service', note: '新增的账本服务。', change: 'added', emphasis: true, evidence: { path: 'src/ledger.ts', line: 2 } },
+      { id: 'audit', label: 'Audit service', change: 'removed', evidence: { path: 'src/audit.ts', baseLine: 1 } },
+      { id: 'orders', label: 'Orders', sublabel: 'PostgreSQL' },
+    ],
+    edges: [
+      { from: 'checkout', to: 'orders', label: 'SQL tx' },
+      { from: 'checkout', to: 'ledger', label: 'append entry', change: 'added', evidence: { path: 'src/checkout.ts', line: 11 } },
+      { from: 'checkout', to: 'audit', label: 'log event', change: 'removed', evidence: { path: 'src/checkout.ts', baseLine: 12 } },
+    ],
+    groups: [{ id: 'prod', label: 'Production' }],
+  };
+}
+
+const validate = (raw) => validateDiagram(raw, CONTEXT, 'views/flow');
+
+/** Assert the spec is rejected with a message matching `pattern`, located inside `views/flow`. */
+function invalid(raw, pattern) {
+  assert.throws(
+    () => validate(raw),
+    (error) => error instanceof DiagramError && pattern.test(error.message) && error.where.startsWith('views/flow'),
+  );
+}
+
+test('validateDiagram returns the normalized spec for a valid view', () => {
+  const spec = validate(architectureSpec());
+  assert.equal(spec.type, 'architecture');
+  assert.deepEqual(spec.nodes.map((node) => node.id), ['checkout', 'ledger', 'audit', 'orders']);
+  assert.deepEqual(spec.nodes[0], { id: 'checkout', label: 'Checkout API', change: 'modified', evidence: { path: 'src/checkout.ts', line: 11 } });
+  assert.equal(spec.nodes[1].emphasis, true);
+  assert.equal('change' in spec.nodes[3], false, 'an unchanged node carries no change field');
+  assert.deepEqual(spec.nodes[3].evidence, undefined);
+  assert.deepEqual(spec.edges[0], { from: 'checkout', to: 'orders', label: 'SQL tx' });
+  assert.deepEqual(spec.groups, [{ id: 'prod', label: 'Production' }]);
+  assert.equal(spec.caption, '结算从同步写审计改为追加账本');
+});
+
+test('validateDiagram rejects structural mistakes', () => {
+  const nodes = architectureSpec().nodes;
+  invalid({ ...architectureSpec(), title: '  ' }, /title 不能为空/);
+  invalid({ ...architectureSpec(), type: 'class' }, /type 必须是/);
+  invalid({ ...architectureSpec(), nodes: [nodes[0], nodes[0]] }, /节点 id 重复：checkout/);
+  invalid({ ...architectureSpec(), edges: [{ from: 'checkout', to: 'nope' }] }, /to 引用了不存在的节点：nope/);
+  invalid({ ...architectureSpec(), edges: [{ from: 'checkout', to: 'checkout' }] }, /只有 sequence 允许自调用/);
+  invalid({ ...architectureSpec(), edges: [{ from: 'checkout', to: 'orders', kind: 'async' }] }, /只有 sequence 的边使用 kind/);
+  invalid({ ...architectureSpec(), nodes: [nodes[0], { ...nodes[3], group: 'elsewhere' }] }, /group 引用了不存在的分组：elsewhere/);
+  invalid(
+    { ...architectureSpec(), nodes: Array.from({ length: 25 }, (_, index) => ({ ...nodes[0], id: `n${index}` })) },
+    /节点数量须在 1–24 之间/,
+  );
+  invalid({ ...architectureSpec(), nodes: [nodes[3]], edges: [{ from: 'orders', to: 'orders' }] }, /只有 sequence 允许自调用/);
+  invalid(
+    { ...architectureSpec(), nodes: [nodes[3]], edges: [] },
+    /至少一个节点或边要标 change/,
+  );
+});
+
+test('sequence allows self calls and kinds; other types allow no groups', () => {
+  const sequence = {
+    type: 'sequence',
+    title: '时序',
+    nodes: [{ id: 'a', label: 'A', change: 'modified', evidence: { path: 'src/checkout.ts', line: 11 } }],
+    edges: [{ from: 'a', to: 'a', label: 'loop', kind: 'return' }],
+  };
+  assert.equal(validate(sequence).edges[0].kind, 'return');
+  invalid({ ...sequence, edges: [{ from: 'a', to: 'a', kind: 'wrong' }] }, /kind 必须是 sync \/ async \/ return/);
+  invalid({ ...sequence, groups: [{ id: 'g', label: 'G' }] }, /只有 architecture 使用 groups/);
+  const erd = {
+    type: 'erd',
+    title: 'ERD',
+    nodes: [{ id: 'x', label: 'X', change: 'added', evidence: { path: 'src/ledger.ts', line: 1 }, group: 'g' }],
+    edges: [],
+  };
+  invalid({ ...erd, groups: [{ id: 'g', label: 'G' }] }, /只有 architecture 使用 groups/);
+  invalid(erd, /只有 architecture 的节点使用 group/);
+});
+
+test('changed elements must cite a line the PR diff shows', () => {
+  const nodes = architectureSpec().nodes;
+  const edges = architectureSpec().edges;
+  invalid({ ...architectureSpec(), nodes: [{ id: 'checkout', label: 'Checkout API', change: 'modified' }] }, /带 change 的节点必须给 evidence/);
+  invalid({ ...architectureSpec(), nodes: [nodes[0], { ...nodes[3], evidence: { path: 'src/checkout.ts', line: 11 } }] }, /没有 change 的节点不写 evidence/);
+  invalid({ ...architectureSpec(), edges: [{ from: 'checkout', to: 'orders', change: 'added' }] }, /带 change 的边必须给 evidence/);
+  invalid({ ...architectureSpec(), edges: [{ from: 'checkout', to: 'orders', evidence: { path: 'src/checkout.ts', line: 11 } }] }, /没有 change 的边不写 evidence/);
+});
+
+test('evidence outside the diff hunks is rejected and names the element', () => {
+  const nodes = architectureSpec().nodes;
+  assert.throws(
+    () => validate({ ...architectureSpec(), nodes: [{ ...nodes[0], evidence: { path: 'src/checkout.ts', line: 15 } }] }),
+    (error) => error instanceof DiagramError
+      && error.where === 'views/flow/nodes[0]（checkout）'
+      && error.message === 'evidence.line 15 不在该文件 diff 的新侧 hunk 范围内（10–14）',
+  );
+  assert.throws(
+    () => validate({ ...architectureSpec(), nodes: [nodes[0], nodes[1], { ...nodes[2], evidence: { path: 'src/audit.ts', baseLine: 9 } }] }),
+    /evidence\.baseLine 9 不在该文件 diff 的旧侧 hunk 范围内（1–3）/,
+  );
+});
+
+test('evidence takes exactly one of line and baseLine, on a changed file with a diff', () => {
+  const nodes = architectureSpec().nodes;
+  const withEvidence = (evidence) => validate({ ...architectureSpec(), nodes: [{ ...nodes[0], evidence }] });
+  assert.throws(() => withEvidence({ path: 'src/checkout.ts' }), /必须给且只给一个/);
+  assert.throws(() => withEvidence({ path: 'src/checkout.ts', line: 11, baseLine: 11 }), /必须给且只给一个/);
+  assert.throws(() => withEvidence({ path: 'src/checkout.ts', line: 0 }), /必须是 ≥ 1 的整数/);
+  assert.throws(() => withEvidence({ path: 'src/other.ts', line: 1 }), /不是本次变更的文件：src\/other\.ts/);
+  const binary = { ...CONTEXT, changedFiles: new Set([...CONTEXT.changedFiles, 'logo.png']), diffFiles: new Map([['logo.png', { binary: true, text: '' }]]) };
+  assert.throws(
+    () => validateDiagram({ ...architectureSpec(), nodes: [{ ...nodes[0], evidence: { path: 'logo.png', line: 1 } }] }, binary, ''),
+    /logo\.png 没有可核对的 diff/,
+  );
+});
+
+test('verdict words are rejected in any text', () => {
+  const nodes = architectureSpec().nodes;
+  invalid({ ...architectureSpec(), nodes: [{ ...nodes[0], label: 'SAFE to merge' }] }, /label 含有判定字样/);
+  invalid({ ...architectureSpec(), nodes: [{ ...nodes[1], note: '可以合并' }] }, /note 含有判定字样/);
+  invalid({ ...architectureSpec(), title: 'NO IMPACT' }, /title 含有判定字样/);
+  // A lowercase word inside an ordinary label is not a verdict.
+  assert.equal(validate({ ...architectureSpec(), nodes: [{ ...nodes[0], sublabel: 'fail-safe mode' }, ...nodes.slice(1)] }).nodes[0].sublabel, 'fail-safe mode');
 });
