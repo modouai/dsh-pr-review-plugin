@@ -303,13 +303,22 @@ function serializeReview(record) {
     })),
     published: allPublished(record),
     feedback: currentFeedback(record),
-    diagram: round?.diagram ?? null,
+    diagram: diagramViewOf(round?.diagram),
     pullChat: record.pullChat ?? [],
     publishing: record.publishing === true,
     revision: record.revision ?? 0,
     audit: Array.isArray(record.audit) ? record.audit : [],
   };
 }
+/** Client view of the current round's diagram: stored data plus each view's derived change list. */
+function diagramViewOf(diagram) {
+  if (diagram === null || diagram === undefined) return null;
+  return {
+    ...diagram,
+    views: (Array.isArray(diagram.views) ? diagram.views : []).map((view) => ({ ...view, changes: diagramChanges(view.spec) })),
+  };
+}
+
 /** A quick status row for the pull list; the final conclusion wins over the initial report. */
 function reviewSummary(record) {
   if (record === undefined) return null;
@@ -492,6 +501,7 @@ function makeRoundEntry(round, headSha, startedAt) {
     snapshots: [],
     published: [],
     feedback: null,
+    diagram: null,
   };
 }
 
@@ -539,6 +549,7 @@ function sanitizeRoundEntry(entry, index) {
     snapshots,
     published,
     feedback: entry?.feedback ?? null,
+    diagram: sanitizeDiagram(entry?.diagram),
   };
 }
 

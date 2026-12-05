@@ -3347,3 +3347,115 @@ test('only the running review agent may write the diagram, and only when planned
     await rm(workspace.dir, { recursive: true, force: true });
   }
 });
+
+/** One round entry carrying a diagram, for restore tests. */
+function diagramRound(diagram) {
+  return {
+    round: 1,
+    headSha: 'abc',
+    startedAt: 1,
+    finishedAt: 2,
+    baseline: { round: 0, headSha: '', findings: [], dismissed: [] },
+    snapshots: [],
+    published: [],
+    feedback: null,
+    diagram,
+  };
+}
+
+/** A planned diagram, as the tool leaves it on the round entry. */
+function plannedDiagram(overrides = {}) {
+  return {
+    gate: { decision: 'material', reasons: ['material-change'], forced: false },
+    status: 'pending',
+    error: null,
+    headSha: 'abc',
+    title: '',
+    summary: '',
+    reason: '',
+    views: [],
+    updatedAt: 1,
+    source: 'model',
+    ...overrides,
+  };
+}
+
+test('a persisted diagram is served with its derived change list', async () => {
+  const diagram = plannedDiagram({
+    status: 'done',
+    title: '账本接入',
+    views: [{
+      id: 'flow',
+      type: 'architecture',
+      title: '结算链路',
+      caption: '',
+      spec: {
+        type: 'architecture',
+        title: '结算链路',
+        nodes: [{ id: 'orders', label: 'orders', change: 'modified', evidence: { path: 'src/a.js', line: 1 } }],
+        edges: [],
+      },
+    }],
+  });
+  const plugin = await setup({ reviews: { 1: newShapeRecord({ rounds: [diagramRound(diagram)] }) } });
+  try {
+    const review = await plugin.review(1);
+    assert.equal(review.diagram.status, 'done');
+    assert.equal(review.diagram.title, '账本接入');
+    assert.deepEqual(review.diagram.views[0].changes, [
+      { subject: 'orders', nodeId: 'orders', change: 'modified', path: 'src/a.js', line: 1, side: 'head' },
+    ]);
+    // The historical round entry carries the stored data; the derived list lives on the top level.
+    assert.deepEqual(review.rounds[0].diagram.views[0].changes, undefined);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('a persisted diagram with no displayable view is an explicit error', async () => {
+  const plugin = await setup({
+    reviews: { 1: newShapeRecord({ rounds: [diagramRound(plannedDiagram({ status: 'done', views: [{ id: 'x', type: 'erd', title: 'x' }] }))], status: 'done' }) },
+  });
+  try {
+    const review = await plugin.review(1);
+    assert.equal(review.diagram.status, 'error');
+    assert.match(review.diagram.error, /没有可显示的视图/);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('a written diagram reaches the cache with its round', async () => {
+  const workspace = await makeGitWorkspace();
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    fetch: diagramFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      const got = await executeTool('review_get', {}, agent);
+      await executeTool('review_update_diagram', { revision: revisionOf(got), applicable: true, title: '账本接入', views: DIAGRAM_VIEWS }, agent);
+    },
+  });
+  try {
+    const done = await runRound(plugin, workspace);
+    assert.deepEqual(done.diagram.views[0].changes, DIAGRAM_CHANGES);
+    const cachePath = path.join(plugin.home, '.dsh', 'pr-review', CACHE_SLUG);
+    let persisted = null;
+    for (let attempt = 0; attempt < 60 && persisted === null; attempt += 1) {
+      try {
+        const entry = JSON.parse(await readFile(cachePath, 'utf8')).reviews?.['1'];
+        const round = entry?.rounds?.[entry.rounds.length - 1];
+        if (round?.diagram?.status === 'done') persisted = round.diagram;
+      } catch {
+        // The cache file still holds the previous state; save is debounced.
+      }
+      if (persisted === null) await delay(50);
+    }
+    assert.ok(persisted !== null, 'the diagram is written to the cache');
+    assert.equal(persisted.views[0].spec.nodes.length, 3);
+    assert.equal('changes' in persisted.views[0], false, 'the derived list is not persisted');
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
