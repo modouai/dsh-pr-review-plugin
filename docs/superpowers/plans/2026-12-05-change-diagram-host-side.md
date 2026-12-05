@@ -3613,7 +3613,7 @@ test('a written diagram reaches the cache with its round', async () => {
 - [ ] **Step 2: 跑测试，确认失败**
 
 Run: `node --test tests/index.test.js`
-Expected: FAIL。第一个测试在 `changes` 的 `deepEqual` 处失败，拿到的是 `undefined`；第二个测试报 `expected 'done' to be 'error'`。第三个测试此时已经通过，它守的是「派生清单不写进缓存」，留作回归。
+Expected: FAIL。前两个测试在 `review.diagram.status` 处因为 `review.diagram` 是 `null` 抛 `TypeError`（恢复缓存时还没有 `diagram` 字段）；第三个测试在 `done.diagram.views[0].changes` 处拿到 `undefined`。这里预测的失败形态以前两个的 TypeError 为准。
 
 - [ ] **Step 3: 实现**
 
