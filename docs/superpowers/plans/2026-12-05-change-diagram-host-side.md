@@ -3046,7 +3046,8 @@ test('the review agent writes the diagram and the payload carries derived change
     assert.equal(done.diagram.title, '账本接入');
     assert.equal(done.diagram.summary, '结算改走账本');
     assert.equal(done.diagram.views[0].spec.nodes.length, 3);
-    assert.deepEqual(done.diagram.views[0].changes, DIAGRAM_CHANGES);
+    assert.equal(done.diagram.views[0].id, 'flow');
+    // The panel-side change list is derived at serialization; Task 10 wires it and asserts DIAGRAM_CHANGES.
     assert.ok(done.audit.some((entry) => entry.tool === 'review_update_diagram'));
   } finally {
     await plugin.dispose();
@@ -3414,7 +3415,8 @@ test('a written diagram reaches the cache with its round', async () => {
     },
   });
   try {
-    await runRound(plugin, workspace);
+    const done = await runRound(plugin, workspace);
+    assert.deepEqual(done.diagram.views[0].changes, DIAGRAM_CHANGES);
     const cachePath = path.join(plugin.home, '.dsh', 'pr-review', CACHE_SLUG);
     let persisted = null;
     for (let attempt = 0; attempt < 60 && persisted === null; attempt += 1) {
