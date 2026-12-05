@@ -3707,7 +3707,7 @@ git commit -m "feat(review): persist and serve the round's change diagram" -m "C
 - [ ] **Step 1: 全量测试**
 
 Run: `node scripts/stamp.js --check && node --test tests/*.test.js`
-Expected: 全部 PASS，`fail 0`，当前 306 个；本任务补充完之后是 308 个。
+Expected: 全部 PASS，`fail 0`，当前 306 个；本任务补充完之后是 310 个。
 
 - [ ] **Step 2: README、默认配置与版本号**
 
@@ -4071,7 +4071,7 @@ test('a restored diagram with a malformed element still serves a change list', a
 ```
 
 Run: `node --test tests/index.test.js`
-Expected: PASS，82 个测试。
+Expected: PASS，85 个测试。
 
 `prompts/fragments/diagram-rules.md` 里三处措辞收紧（Task 6 复核留下的）：
 
@@ -4157,7 +4157,7 @@ test('diagram writes reject a verdict-worded reason, too many views, and a stale
 ```
 
 Run: `node --test tests/index.test.js`
-Expected: PASS，80 个测试。
+Expected: PASS，86 个测试。
 
 `review-runner.js` 的 `gapPrompt` 里，把 revision 提醒挪到规范块之前，让规范块收尾（模型对结尾的指令最敏感）。把：
 
@@ -4189,7 +4189,7 @@ Run: `node --test tests/review-runner.test.js`
 Expected: PASS，33 个测试。
 
 Run: `node scripts/stamp.js --check && node --test tests/*.test.js`
-Expected: 全部通过，308 个。
+Expected: 全部通过，310 个。
 
 Run: `node --test tests/diagram-model.test.js`
 Expected: PASS，仍是 37 个测试（用例加在已有测试里）。
