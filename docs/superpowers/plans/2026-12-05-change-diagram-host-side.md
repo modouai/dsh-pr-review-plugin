@@ -4011,6 +4011,35 @@ Expected: PASS，多一个测试。
 用 `review_update_diagram` 一次整体替换：`{ number, revision, applicable: true, title, summary, views: [{ id, type, title, caption?, diagram }] }`，`title` 必填，视图的 `id` 在一次提交内唯一；`diagram` 就是上面示例那样的结构
 ```
 
+`review-runner.js` 的 `gapPrompt` 里，把 revision 提醒挪到规范块之前，让规范块收尾（模型对结尾的指令最敏感）。把：
+
+```js
+    if (sections.some((item) => item.startsWith('变更图'))) {
+      lines.push('变更图：按下面的出图规范，用 `review_update_diagram` 提交；确实没有结构性变化就提交 `applicable: false` 并写理由。');
+      if (diagramRules !== '') lines.push('', diagramRules);
+    }
+    lines.push('请先重新调用 `review_get` 取最新 revision，再写回终稿；首次写结论必须带 summary。');
+```
+
+改成：
+
+```js
+    if (sections.some((item) => item.startsWith('变更图'))) {
+      lines.push('变更图：按下面的出图规范，用 `review_update_diagram` 提交；确实没有结构性变化就提交 `applicable: false` 并写理由。');
+    }
+    lines.push('请先重新调用 `review_get` 取最新 revision，再写回终稿；首次写结论必须带 summary。');
+    if (diagramRules !== '') lines.push('', diagramRules);
+```
+
+`diagramSectionOf` 的注释补上半句，把「已满足」这一种也写进去：
+
+```js
+/** The diagram part of the task message: step 7 plus the rules, why there is no diagram, or that it is done. */
+```
+
+Run: `node --test tests/review-runner.test.js`
+Expected: PASS，33 个测试。
+
 Run: `node --test tests/diagram-model.test.js`
 Expected: PASS，仍是 37 个测试（用例加在已有测试里）。
 
@@ -4077,7 +4106,7 @@ Task 0 的质量审查指出的几处，顺手改掉。都在 `docs/superpowers/
 - [ ] **Step 6: Commit**
 
 ```sh
-git add README.md README.zh-CN.md docs/superpowers/specs/2026-12-05-overview-change-diagram-design.md diagram-model.js tests/diagram-model.test.js prompts/fragments/diagram-rules.md index.js tests/index.test.js
+git add README.md README.zh-CN.md docs/superpowers/specs/2026-12-05-overview-change-diagram-design.md diagram-model.js tests/diagram-model.test.js prompts/fragments/diagram-rules.md index.js tests/index.test.js review-runner.js tests/review-runner.test.js
 git commit -m "chore: close out phase 1 of the change diagram" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
 ```
 
