@@ -1569,6 +1569,182 @@ git commit -m "feat(diagram): validate submissions and derive the change list" -
 
 ---
 
+### Task 4 补充：质量审查后的加固
+
+质量审查确认聚合、畸形输入和完成判定都正确。要加固的是「恢复出来的缓存数据」这条路：`diagramChanges` 会在序列化时对每张恢复出来的视图调用，而 Task 5 的清洗只保证 `nodes` / `edges` 是数组，不保证元素是对象——一个损坏的元素会让整份面板负载失败。顺带修两处文案和一处死代码。
+
+**Files:**
+- Modify: `diagram-model.js`
+- Modify: `tests/diagram-model.test.js`
+
+改了什么：
+
+- `diagramChanges` 做成全函数：`nodes` / `edges` 不是数组就当空；元素不是对象、没有 `change`、或 `evidence` 不是带 `path` 的对象，就不出行。
+- 视图的 `diagram.type` 缺失时，在进 `validateDiagram` 之前先点名 `diagram.type`，不让模型误以为是视图的 `type` 写错。
+- 逐视图错误里的 `error.where === '' ? … : …` 是死代码（那里的 `where` 一定非空），去掉。
+- 「views 须有 1–4 张」在工具层会读成「views：views 须有 1–4 张」，改成「须有 1–4 张视图」。
+- 模块头注释补上提交级校验和完成判定两项职责。
+
+- [ ] **Step 1: 改测试**
+
+「validateDiagramInput checks the submission around the views」里的 `assert.throws(() => validateDiagramInput({ title: 't', views: [] }, CONTEXT), /views 须有 1–4 张/);` 改成：
+
+```js
+  assert.throws(() => validateDiagramInput({ title: 't', views: [] }, CONTEXT), /须有 1–4 张视图/);
+```
+
+文件末尾追加四个测试：
+
+```js
+test('validateDiagramInput names the inner diagram.type when it is missing', () => {
+  const view = (overrides = {}) => (
+    { id: 'flow', type: 'architecture', title: '结算链路', diagram: architectureSpec(), ...overrides }
+  );
+  assert.throws(
+    () => validateDiagramInput({ title: 't', views: [view({ diagram: { ...architectureSpec(), type: undefined } })] }, CONTEXT),
+    /views\/flow\/diagram：diagram\.type 必须是/,
+  );
+  assert.throws(
+    () => validateDiagramInput({ title: 't', views: [view({ diagram: null })] }, CONTEXT),
+    /views\/flow\/diagram：diagram\.type 必须是/,
+  );
+});
+
+test('validateDiagramInput reports only DiagramError for malformed submissions', () => {
+  for (const input of [null, [], 'x', { title: 't', views: [null] }, { title: 't', views: [5] }]) {
+    assert.throws(() => validateDiagramInput(input, CONTEXT), DiagramError, JSON.stringify(input));
+  }
+});
+
+test('diagramChanges skips malformed elements instead of throwing', () => {
+  assert.deepEqual(diagramChanges({ nodes: {}, edges: [] }), []);
+  assert.deepEqual(diagramChanges({ nodes: [null, { id: 'a', label: 'A', change: 'added', evidence: null }], edges: [null] }), []);
+  assert.deepEqual(diagramChanges({ nodes: [], edges: [{ from: 'a', to: 'b', change: 'added' }] }), []);
+});
+
+test('diagramSatisfied stays unmet for a malformed planned diagram', () => {
+  assert.equal(diagramSatisfied({}, 'abc'), true, 'no gate means nothing was planned');
+  assert.equal(diagramSatisfied({ gate: { decision: 'material' }, status: 'weird' }, 'abc'), false);
+  assert.equal(diagramSatisfied({ gate: { decision: 'material' }, status: 'done' }, 'abc'), false);
+});
+```
+
+- [ ] **Step 2: 跑测试，确认失败**
+
+Run: `node --test tests/diagram-model.test.js`
+Expected: FAIL。「names the inner diagram.type」两条（现在报的是 `type 必须是`，不是 `diagram.type 必须是`）；「skips malformed elements」（现在抛 `TypeError`）；「checks the submission around the views」里改过的那条正则。其余新测试对现有实现应当已经成立。
+
+- [ ] **Step 3: 改实现**
+
+`diagram-model.js` 的文件头注释换成：
+
+```js
+/**
+ * Change-diagram model: the materiality gate, the DiagramSpec contract and its validation,
+ * the submission-level validation around the views, the derived change list and the
+ * round-completion check. Pure functions, no host imports.
+ *
+ * A diagram orients the reviewer — what changed and where it propagates — and is never a
+ * verdict. Every changed element cites a line the PR diff actually shows.
+ */
+```
+
+把 `validateDiagramInput` 和 `diagramChanges` 两个函数整体换成（`diagramReasonOf` 在两者之间，不动）：
+
+```js
+/**
+ * Validate one review_update_diagram submission into what the round stores. Every view is
+ * checked, so one round of repair can fix several broken views at once.
+ */
+export function validateDiagramInput(input, context) {
+  const title = textField(input?.title, 'title', 160, 'title', { required: true });
+  const summary = textField(input?.summary, 'summary', 1200, 'summary');
+  const views = input?.views;
+  if (!Array.isArray(views) || views.length < 1 || views.length > DIAGRAM_LIMITS.maxViews) {
+    fail('须有 1–4 张视图', 'views');
+  }
+  const seen = new Set();
+  const problems = [];
+  const validated = views.flatMap((view, index) => {
+    try {
+      const id = idOf(view?.id, `views[${index}]/id`);
+      if (seen.has(id)) fail(`视图 id 重复：${id}`, `views[${index}]/id`);
+      seen.add(id);
+      if (!DIAGRAM_TYPES.includes(view.type)) fail(`type 必须是 ${DIAGRAM_TYPES.join(' / ')}`, `views[${index}]/type`);
+      const at = `views/${id}`;
+      const viewTitle = textField(view.title, 'title', 80, `${at}/title`, { required: true });
+      const caption = textField(view.caption, 'caption', 300, `${at}/caption`);
+      // Name the inner field first: a missing diagram.type would otherwise read as a wrong view.type.
+      if (!DIAGRAM_TYPES.includes(view.diagram?.type)) {
+        fail(`diagram.type 必须是 ${DIAGRAM_TYPES.join(' / ')}，与视图的 type 一致`, `${at}/diagram`);
+      }
+      const spec = validateDiagram(view.diagram, context, at);
+      if (spec.type !== view.type) fail(`diagram.type（${spec.type}）与视图 type（${view.type}）不一致`, `${at}/diagram`);
+      return [{ id, type: view.type, title: viewTitle, caption, spec }];
+    } catch (error) {
+      if (!(error instanceof DiagramError)) throw error;
+      problems.push(`${error.where}：${error.message}`);
+      return [];
+    }
+  });
+  if (problems.length > 0) fail(problems.join('\n'), '');
+  return { title, summary, views: validated };
+}
+```
+
+```js
+/**
+ * Flat list of the changed elements for the panel: nodes first, then edges, each in array
+ * order, each with the diff line to open. Tolerates restored specs with malformed elements:
+ * an element that is not an object, or whose change or evidence is incomplete, yields no row.
+ */
+export function diagramChanges(spec) {
+  const nodes = Array.isArray(spec?.nodes) ? spec.nodes : [];
+  const edges = Array.isArray(spec?.edges) ? spec.edges : [];
+  const labelOf = new Map(nodes.filter((node) => typeof node?.id === 'string').map((node) => [node.id, node.label]));
+  const changed = (element) => element !== null && typeof element === 'object'
+    && typeof element.change === 'string' && element.change !== ''
+    && element.evidence !== null && typeof element.evidence === 'object'
+    && typeof element.evidence.path === 'string' && element.evidence.path !== '';
+  const row = (subject, nodeId, element) => ({
+    subject,
+    nodeId,
+    change: element.change,
+    path: element.evidence.path,
+    line: element.evidence.line ?? element.evidence.baseLine,
+    side: element.evidence.line === undefined ? 'base' : 'head',
+  });
+  const rows = [];
+  for (const node of nodes) {
+    if (!changed(node)) continue;
+    rows.push(row(node.label, node.id, node));
+  }
+  for (const edge of edges) {
+    if (!changed(edge)) continue;
+    rows.push(row(`${labelOf.get(edge.from) ?? edge.from} → ${labelOf.get(edge.to) ?? edge.to}`, null, edge));
+  }
+  return rows;
+}
+```
+
+文件其余部分不动。
+
+- [ ] **Step 4: 跑测试，确认通过**
+
+Run: `node --test tests/diagram-model.test.js`
+Expected: PASS，35 个测试。
+
+再跑全量：`node scripts/stamp.js --check && node --test tests/*.test.js`，Expected: 全部通过，283 个。
+
+- [ ] **Step 5: Commit**
+
+```sh
+git add diagram-model.js tests/diagram-model.test.js
+git commit -m "fix(diagram): make the change list tolerate restored specs" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
 ### Task 5: 恢复时的清洗
 
 **Files:**
@@ -1648,7 +1824,8 @@ export function sanitizeDiagram(raw) {
       && typeof view.title === 'string'
       && view.spec !== null && typeof view.spec === 'object'
       && view.spec.type === view.type
-      && Array.isArray(view.spec.nodes) && Array.isArray(view.spec.edges))
+      && Array.isArray(view.spec.nodes) && Array.isArray(view.spec.edges)
+      && [...view.spec.nodes, ...view.spec.edges].every((element) => element !== null && typeof element === 'object'))
     .map((view) => ({
       id: view.id,
       type: view.type,
@@ -1683,7 +1860,7 @@ export function sanitizeDiagram(raw) {
 - [ ] **Step 4: 跑测试，确认通过**
 
 Run: `node --test tests/diagram-model.test.js`
-Expected: PASS，32 个测试。
+Expected: PASS，36 个测试。
 
 - [ ] **Step 5: Commit**
 
@@ -3013,7 +3190,7 @@ git commit -m "feat(review): persist and serve the round's change diagram" -m "C
 - [ ] **Step 1: 全量测试**
 
 Run: `node scripts/stamp.js --check && node --test tests/*.test.js`
-Expected: 全部 PASS，`fail 0`。测试数应是基线的 248 加上新增的 33 + 8 + 11 个，共 300 个。
+Expected: 全部 PASS，`fail 0`。测试数应是基线的 248 加上新增的 37 + 8 + 11 个，共 304 个。
 
 - [ ] **Step 2: README 的工具清单**
 
@@ -3147,7 +3324,7 @@ Task 3 复核留下的三条，也顺手收掉。
 「empty optional fields count as absent」里的节点把 `group: ''` 改成 `group: '   '`（全空白同样当没写）。
 
 Run: `node --test tests/diagram-model.test.js`
-Expected: PASS，仍是 33 个测试（用例加在已有测试里）。
+Expected: PASS，仍是 37 个测试（用例加在已有测试里）。
 
 - [ ] **Step 4: spec 的几处措辞**
 
