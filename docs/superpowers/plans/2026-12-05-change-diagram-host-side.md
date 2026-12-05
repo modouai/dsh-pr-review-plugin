@@ -1771,6 +1771,7 @@ test('sanitizeDiagram keeps a sound diagram and turns the rest into explicit sta
       sound,
       { id: 'wrongtype', type: 'architecture', title: 'Wrong', spec: { type: 'erd', title: 'X', nodes: [], edges: [] } },
       { id: 'noshape', type: 'erd', title: 'No shape' },
+      { id: 'badelement', type: 'erd', title: 'Bad element', spec: { type: 'erd', title: 'X', nodes: [null], edges: [] } },
     ],
     updatedAt: 5,
     source: 'model',
@@ -3333,6 +3334,51 @@ Task 3 复核留下的三条，也顺手收掉。
 
 ```js
     fail(`须有 1–${DIAGRAM_LIMITS.maxViews} 张视图`, 'views');
+```
+
+`diagram-model.js` 的 `diagramChanges` 再收紧一处：残缺的元素不出不完整的行（质量审查实测，缓存元素级损坏时约一成的行缺 `line` 或 `subject`）。把：
+
+```js
+  const changed = (element) => element !== null && typeof element === 'object'
+    && typeof element.change === 'string' && element.change !== ''
+    && element.evidence !== null && typeof element.evidence === 'object'
+    && typeof element.evidence.path === 'string' && element.evidence.path !== '';
+```
+
+改成：
+
+```js
+  const changed = (element) => element !== null && typeof element === 'object'
+    && typeof element.change === 'string' && element.change !== ''
+    && element.evidence !== null && typeof element.evidence === 'object'
+    && typeof element.evidence.path === 'string' && element.evidence.path !== ''
+    && Number.isInteger(element.evidence.line ?? element.evidence.baseLine)
+    && (element.evidence.line ?? element.evidence.baseLine) >= 1;
+```
+
+把节点那段循环：
+
+```js
+  for (const node of nodes) {
+    if (!changed(node)) continue;
+    rows.push(row(node.label, node.id, node));
+  }
+```
+
+改成（节点没有可读的 label 时 `subject` 回退到 id；没有字符串 id 的节点不出行）：
+
+```js
+  for (const node of nodes) {
+    if (!changed(node) || typeof node.id !== 'string') continue;
+    rows.push(row(typeof node.label === 'string' && node.label !== '' ? node.label : node.id, node.id, node));
+  }
+```
+
+`tests/diagram-model.test.js` 的「diagramChanges skips malformed elements instead of throwing」里补一条：
+
+```js
+  // An element whose evidence has no usable line yields no row, not a row without a line.
+  assert.deepEqual(diagramChanges({ nodes: [{ id: 'a', label: 'A', change: 'added', evidence: { path: 'src/ledger.ts' } }], edges: [] }), []);
 ```
 
 Run: `node --test tests/diagram-model.test.js`
