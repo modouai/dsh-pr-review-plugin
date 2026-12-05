@@ -73,6 +73,13 @@ function currentDiagram(record) {
   return diagram === null || diagram === undefined ? null : diagram;
 }
 
+/** Whether this round still owes a diagram: planned, material, and not written for this head. */
+function diagramPending(record) {
+  const diagram = currentDiagram(record);
+  if (diagram === null || diagram.gate?.decision !== 'material') return false;
+  return !diagramSatisfied(diagram, record.headSha ?? record.pull?.headSha ?? '');
+}
+
 /** The diagram part of the task message: step 7 plus the rules, or why there is no diagram. */
 function diagramSectionOf(record) {
   const diagram = currentDiagram(record);
@@ -81,8 +88,11 @@ function diagramSectionOf(record) {
     const reasons = (diagram.gate?.reasons ?? []).join('、');
     return `本轮不产出变更图：改动不满足出图门槛（${reasons}），不需要调用 \`review_update_diagram\`。`;
   }
+  if (!diagramPending(record)) {
+    return '7. 变更图已写回或已判定不适用，本轮不需要再调用 `review_update_diagram`。';
+  }
   return [
-    '7. 写完结论后产出变更图：按下面的出图规范选 1–3 张视图，基于已读代码（必要时补读调用方）用 `review_update_diagram` 提交。读完代码确实没有值得画的结构性变化，就提交 `applicable: false` 并写明理由。',
+    '7. 写完结论后产出变更图：门槛已判定本轮为实质改动，默认应当出图。按下面的出图规范选 1–3 张视图，基于已读代码（必要时补读调用方）用 `review_update_diagram` 提交。只有读完相关代码后确认调用关系、数据结构和流程顺序都没有结构性变化，才提交 `applicable: false`，并在理由里写明核对过哪些文件。',
     '',
     fragment('diagram-rules'),
   ].join('\n');
@@ -127,7 +137,7 @@ function taskPrompt(record, cwd, analyzeFiles, cwdNote, retryNote = '') {
       analyzeFiles
         ? '上面范围内的每个文件都必须有 `review_update_analysis`。无法读取的文件写进 summary；不要猜测。'
         : '本轮只要求 `review_update_report` 与 `review_update_conclusion` 写回；逐文件分析由用户后续触发。',
-      currentDiagram(record)?.gate?.decision === 'material' ? '本轮还要求 `review_update_diagram` 写回变更图。' : '',
+      diagramPending(record) ? '本轮还要求 `review_update_diagram` 写回变更图。' : '',
     ].filter((line) => line !== '').join(' '),
   });
 }
@@ -160,7 +170,7 @@ function failedFilesOf(record) {
   return failed;
 }
 
-function gapPrompt(files, sections, failed = []) {
+function gapPrompt(files, sections, failed = [], diagramRules = '') {
   const lines = [];
   if (files.length > 0) {
     lines.push('以下文件还没有完成 `review_update_analysis`：');
@@ -174,7 +184,8 @@ function gapPrompt(files, sections, failed = []) {
     lines.push('本轮终稿还缺少：');
     for (const item of sections) lines.push(`- ${item}`);
     if (sections.some((item) => item.startsWith('变更图'))) {
-      lines.push('变更图：按任务消息里的出图规范，用 `review_update_diagram` 提交；确实没有结构性变化就提交 `applicable: false` 并写理由。');
+      lines.push('变更图：按下面的出图规范，用 `review_update_diagram` 提交；确实没有结构性变化就提交 `applicable: false` 并写理由。');
+      if (diagramRules !== '') lines.push('', diagramRules);
     }
     lines.push('请先重新调用 `review_get` 取最新 revision，再写回终稿；首次写结论必须带 summary。');
   }
@@ -372,14 +383,11 @@ export function createReviewRunner({ ctx, settings, record, selection, cwd, anal
       let retryNote = '';
       if (sameRoundRetry) {
         const previousMissing = Array.isArray(previousRun.missingFiles) ? previousRun.missingFiles : [];
+        const previousSections = Array.isArray(previousRun.missingSections) ? previousRun.missingSections : [];
         retryNote = [
           `本轮是同一轮重试：以下 ${reusedFiles.length} 个文件的分析会沿用，不要重复分析：${reusedFiles.length > 0 ? reusedFiles.join('、') : '无'}。`,
-          `上次未完成：${previousMissing.length > 0 ? previousMissing.join('、') : '无'}。只补缺口，并重新写 report/conclusion（本轮必须重新写，不能沿用上次时间戳）。`,
+          `上次未完成：${[...previousMissing, ...previousSections].join('、') || '无'}。只补缺口，并重新写 report/conclusion（本轮必须重新写，不能沿用上次时间戳）。`,
         ].join('\n');
-        const planned = currentDiagram(record);
-        if (planned !== null && planned.gate?.decision === 'material' && diagramSatisfied(planned, headSha)) {
-          retryNote += '\n变更图已存在，不要重写。';
-        }
       }
       agent.followup(userMessage(taskPrompt(record, cwd, analyze, cwdNote, retryNote)));
       await waitIdle(agent);
@@ -391,7 +399,7 @@ export function createReviewRunner({ ctx, settings, record, selection, cwd, anal
         for (let attempt = 0; attempt < retries && sections.length > 0; attempt += 1) {
           activeRun.missingSections = sections;
           changed();
-          agent.followup(userMessage(gapPrompt([], sections)));
+          agent.followup(userMessage(gapPrompt([], sections, [], diagramPending(record) ? fragment('diagram-rules') : '')));
           await waitIdle(agent);
           if (cancelled) return;
           sections = missingSectionsOf(record, beforeReportAt, beforeConclusionAt, headSha);
@@ -411,7 +419,7 @@ export function createReviewRunner({ ctx, settings, record, selection, cwd, anal
         activeRun.missingFiles = files;
         activeRun.missingSections = sections;
         changed();
-        agent.followup(userMessage(gapPrompt(files, sections, failedFilesOf(record))));
+        agent.followup(userMessage(gapPrompt(files, sections, failedFilesOf(record), diagramPending(record) ? fragment('diagram-rules') : '')));
         await waitIdle(agent);
         if (cancelled) return;
         files = missingFilesOf(record, before, reusedSet);

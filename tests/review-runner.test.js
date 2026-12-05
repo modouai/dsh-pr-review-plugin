@@ -572,6 +572,7 @@ test('a planned diagram that is never written leaves the round incomplete', asyn
   assert.equal(prompts.length, 2, 'task + one gap follow-up for the diagram');
   assert.match(prompts[1], /变更图/);
   assert.match(prompts[1], /review_update_diagram/);
+  assert.match(prompts[1], /## 出图规范/);
   assert.equal(record.run.status, 'incomplete');
   assert.deepEqual(record.run.missingSections, ['变更图（review_update_diagram）']);
   assert.match(record.run.error, /审查未完成/);
@@ -633,7 +634,8 @@ test('a same-round retry keeps an existing diagram and says so', async () => {
   let prompt = '';
   const ctx = fakeCtx((message) => { prompt = message.content[0].text; completeReview(record); });
   await runnerFor(record, ctx, { reviewCoverageRetries: 0 }).start();
-  assert.match(prompt, /变更图已存在，不要重写/);
+  assert.match(prompt, /变更图已写回或已判定不适用/);
+  assert.doesNotMatch(prompt, /## 出图规范/);
   assert.equal(record.run.status, 'done');
 });
 
@@ -642,4 +644,32 @@ test('the read-only prompt lists the diagram write tool', async () => {
   const ctx = fakeCtx(() => { completeReview(record); });
   await runnerFor(record, ctx, { reviewCoverageRetries: 0 }).start();
   assert.match(ctx.promptSections[0].text, /review_update_diagram/);
+});
+
+test('a diagram-only gap gets follow-ups in the sections-only branch too', async () => {
+  const record = fakeRecord(['src/a.js']);
+  planDiagram(record);
+  const prompts = [];
+  const ctx = fakeCtx((message) => { prompts.push(message.content[0].text); completeReview(record); });
+  await runnerFor(record, ctx, { reviewCoverageRetries: 1 }, { analyze: false }).start();
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1], /## 出图规范/);
+  assert.equal(record.run.status, 'incomplete');
+  assert.deepEqual(record.run.missingSections, ['变更图（review_update_diagram）']);
+  assert.match(record.run.error, /变更图（review_update_diagram）未写回/);
+});
+
+test('a diagram written during a gap follow-up completes the round', async () => {
+  const record = fakeRecord(['src/a.js']);
+  planDiagram(record);
+  let calls = 0;
+  const ctx = fakeCtx(() => {
+    calls += 1;
+    record.analyses.set('src/a.js', { status: 'done', updatedAt: Date.now() });
+    if (calls > 1) record.rounds[0].diagram.status = 'done';
+    completeReview(record);
+  });
+  await runnerFor(record, ctx, { reviewCoverageRetries: 1 }).start();
+  assert.equal(record.run.status, 'done');
+  assert.deepEqual(record.run.missingSections, []);
 });
