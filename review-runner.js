@@ -80,7 +80,7 @@ function diagramPending(record) {
   return !diagramSatisfied(diagram, record.headSha ?? record.pull?.headSha ?? '');
 }
 
-/** The diagram part of the task message: step 7 plus the rules, or why there is no diagram. */
+/** The diagram part of the task message: step 7 plus the rules, why there is no diagram, or that it is done. */
 function diagramSectionOf(record) {
   const diagram = currentDiagram(record);
   if (diagram === null) return '';
@@ -185,9 +185,9 @@ function gapPrompt(files, sections, failed = [], diagramRules = '') {
     for (const item of sections) lines.push(`- ${item}`);
     if (sections.some((item) => item.startsWith('变更图'))) {
       lines.push('变更图：按下面的出图规范，用 `review_update_diagram` 提交；确实没有结构性变化就提交 `applicable: false` 并写理由。');
-      if (diagramRules !== '') lines.push('', diagramRules);
     }
     lines.push('请先重新调用 `review_get` 取最新 revision，再写回终稿；首次写结论必须带 summary。');
+    if (diagramRules !== '') lines.push('', diagramRules);
   }
   lines.push('不要修改代码、不要发布评论。');
   return lines.join('\n');

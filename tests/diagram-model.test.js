@@ -61,6 +61,11 @@ test('classifyPath sorts a path into its gate category', () => {
     ['app.rc.ts', 'code'],
     ['src/config/gen.ts', 'code'],
     ['internal/docs/gen.go', 'code'],
+    ['tests/fixtures/migration.sql', 'test'],
+    ['tests/fixtures/api.proto', 'test'],
+    ['src/config/settings.yaml', 'config'],
+    ['docs/img.png', 'docs'],
+    ['.github/scripts/release.sh', 'config'],
   ];
   for (const [filePath, category] of cases) assert.equal(classifyPath(filePath), category, filePath);
 });
@@ -147,6 +152,14 @@ test('the small-change thresholds are 40 lines and 2 files', () => {
 
 test('malformed entries never crash and never make a change look small', () => {
   assert.deepEqual(assessMateriality(null), { decision: 'immaterial', reasons: ['no-changes'] });
+  // Line counts may arrive as numeric strings (Gitee does): they must still count.
+  assert.deepEqual(
+    assessMateriality([
+      { path: 'src/a.ts', previousPath: '', status: 'modified', additions: '10', deletions: '5' },
+      { path: 'src/b.ts', previousPath: '', status: 'modified', additions: '12', deletions: '8' },
+    ]),
+    { decision: 'immaterial', reasons: ['small-change'] },
+  );
   assert.deepEqual(
     assessMateriality([{ path: 'src/a.ts', previousPath: '', status: 'modified', additions: '12', deletions: '3' }, null]),
     { decision: 'material', reasons: ['material-change'] },
@@ -393,11 +406,24 @@ test('the verdict message names the word that tripped', () => {
 test('evidence on the wrong side of a new or deleted file says which side to use', () => {
   assert.throws(
     () => validate({ ...architectureSpec(), nodes: [{ id: 'audit', label: 'Audit service', change: 'removed', evidence: { path: 'src/audit.ts', line: 2 } }] }),
-    /src\/audit\.ts 的 diff 只有旧侧的行；被删除的元素请改用 baseLine/,
+    /src\/audit\.ts 的 diff 只有旧侧的行；请改用 baseLine/,
   );
   assert.throws(
     () => validate({ ...architectureSpec(), nodes: [{ id: 'ledger', label: 'Ledger service', change: 'added', evidence: { path: 'src/ledger.ts', baseLine: 1 } }] }),
-    /src\/ledger\.ts 的 diff 只有新侧的行；新增或修改的元素请改用 line/,
+    /src\/ledger\.ts 的 diff 只有新侧的行；请改用 line/,
+  );
+  // A file with no hunk at all (a pure rename) has nothing to cite on either side.
+  const renameOnly = {
+    ...CONTEXT,
+    changedFiles: new Set([...CONTEXT.changedFiles, 'src/renamed.ts']),
+    diffFiles: new Map([...CONTEXT.diffFiles, ['src/renamed.ts', {
+      binary: false,
+      text: 'diff --git a/src/old.ts b/src/renamed.ts\nsimilarity index 100%\nrename from src/old.ts\nrename to src/renamed.ts\n',
+    }]]),
+  };
+  assert.throws(
+    () => validateDiagram({ ...architectureSpec(), nodes: [{ id: 'old', label: 'Old name', change: 'removed', evidence: { path: 'src/renamed.ts', baseLine: 1 } }] }, renameOnly, ''),
+    /src\/renamed\.ts 没有可核对的 diff/,
   );
 });
 
@@ -408,7 +434,7 @@ test('empty optional fields count as absent', () => {
     title: '时序',
     caption: '   ',
     groups: [],
-    nodes: [{ id: 'checkout', label: 'Checkout API', change: '', group: '' }],
+    nodes: [{ id: 'checkout', label: 'Checkout API', change: '', group: '   ' }],
     edges: [{ from: 'checkout', to: 'checkout', kind: '', change: 'modified', evidence: { path: 'src/checkout.ts', line: 11 } }],
   });
   assert.equal('caption' in spec, false);
@@ -515,6 +541,8 @@ test('diagramChanges skips malformed elements instead of throwing', () => {
   assert.deepEqual(diagramChanges({ nodes: {}, edges: [] }), []);
   assert.deepEqual(diagramChanges({ nodes: [null, { id: 'a', label: 'A', change: 'added', evidence: null }], edges: [null] }), []);
   assert.deepEqual(diagramChanges({ nodes: [], edges: [{ from: 'a', to: 'b', change: 'added' }] }), []);
+  // An element whose evidence has no usable line yields no row, not a row without a line.
+  assert.deepEqual(diagramChanges({ nodes: [{ id: 'a', label: 'A', change: 'added', evidence: { path: 'src/ledger.ts' } }], edges: [] }), []);
 });
 
 test('diagramSatisfied stays unmet for a malformed planned diagram', () => {
@@ -570,6 +598,12 @@ test('sanitizeDiagram keeps a sound diagram and turns the rest into explicit sta
   assert.deepEqual([sloppy.title, sloppy.summary, sloppy.reason, sloppy.updatedAt, sloppy.error], ['', '', '', 0, null]);
   assert.deepEqual(sanitizeDiagram({ ...stored, views: 'nope' }).views, []);
   assert.equal(sanitizeDiagram({ ...stored, views: 'nope' }).status, 'error');
+  assert.equal(sanitizeDiagram({ ...stored, status: 'error' }).error, '变更图生成失败，原因未记录');
+  // A sound view with a lost gate still satisfies the requirement once it was written for this head.
+  assert.equal(diagramSatisfied(sanitizeDiagram({ ...stored, gate: undefined }), 'abc'), true);
+  // A broken view does not reserve its id: a sound view with the same id later is kept.
+  const shadowed = sanitizeDiagram({ ...stored, views: [{ ...sound, spec: null }, sound] });
+  assert.deepEqual(shadowed.views.map((view) => view.id), ['flow']);
 });
 
 test('the diagram rules fragment ships three examples in canonical form', () => {

@@ -3406,7 +3406,7 @@ test('a persisted diagram is served with its derived change list', async () => {
       { subject: 'orders', nodeId: 'orders', change: 'modified', path: 'src/a.js', line: 1, side: 'head' },
     ]);
     // The historical round entry carries the stored data; the derived list lives on the top level.
-    assert.deepEqual(review.rounds[0].diagram.views[0].changes, undefined);
+    assert.equal(review.rounds[0].diagram, undefined, 'the round list carries no diagram; the top level does');
   } finally {
     await plugin.dispose();
   }
@@ -3454,6 +3454,108 @@ test('a written diagram reaches the cache with its round', async () => {
     assert.ok(persisted !== null, 'the diagram is written to the cache');
     assert.equal(persisted.views[0].spec.nodes.length, 3);
     assert.equal('changes' in persisted.views[0], false, 'the derived list is not persisted');
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('a same-head retry keeps the diagram the earlier attempt planned', async () => {
+  const workspace = await makeGitWorkspace();
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    fetch: diagramFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+    },
+  });
+  try {
+    await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
+    await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
+    const first = await plugin.waitFor(1, (review) => review.status !== 'reviewing', 8000);
+    await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: false });
+    const second = await plugin.waitFor(1, (review) => review.status !== 'reviewing' && review.startedAt !== first.startedAt, 8000);
+    assert.equal(second.diagram.updatedAt, first.diagram.updatedAt, 'the planned diagram is reused, not re-evaluated');
+    assert.equal(second.diagram.gate.forced, false);
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('a record restored from an older cache has no diagram', async () => {
+  const plugin = await setup({ reviews: { 1: newShapeRecord() } });
+  try {
+    const review = await plugin.review(1);
+    assert.equal(review.diagram, null);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('a restored diagram with a malformed element still serves a change list', async () => {
+  const diagram = plannedDiagram({
+    status: 'done',
+    views: [{
+      id: 'flow',
+      type: 'architecture',
+      title: 'T',
+      caption: '',
+      spec: {
+        type: 'architecture',
+        title: 'T',
+        nodes: [{ id: 'a', change: 'added', evidence: { path: 'src/a.js', line: 1 } }],
+        edges: [],
+      },
+    }],
+  });
+  const plugin = await setup({ reviews: { 1: newShapeRecord({ rounds: [diagramRound(diagram)] }) } });
+  try {
+    const review = await plugin.review(1);
+    assert.equal(review.diagram.status, 'done');
+    assert.deepEqual(review.diagram.views[0].changes, [
+      { subject: 'a', nodeId: 'a', change: 'added', path: 'src/a.js', line: 1, side: 'head' },
+    ]);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('diagram writes reject a verdict-worded reason, too many views, and a stale follow-up write', async () => {
+  const workspace = await makeGitWorkspace();
+  const verdict = {};
+  const many = {};
+  const stale = {};
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    fetch: diagramFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      const revision = revisionOf(await executeTool('review_get', {}, agent));
+      try {
+        await executeTool('review_update_diagram', { revision, applicable: false, reason: '可以合并' }, agent);
+      } catch (error) {
+        verdict.message = error.message;
+      }
+      try {
+        await executeTool('review_update_diagram', { revision, applicable: true, title: 't', views: [DIAGRAM_VIEWS[0], DIAGRAM_VIEWS[0], DIAGRAM_VIEWS[0], DIAGRAM_VIEWS[0], DIAGRAM_VIEWS[0]] }, agent);
+      } catch (error) {
+        many.message = error.message;
+      }
+      await executeTool('review_update_diagram', { revision, applicable: true, title: '账本接入', views: DIAGRAM_VIEWS }, agent);
+      try {
+        await executeTool('review_update_conclusion', { revision, summary: '太旧了', entries: [], nextSteps: [], resolutions: [] }, agent);
+      } catch (error) {
+        stale.message = error.message;
+      }
+    },
+  });
+  try {
+    const done = await runRound(plugin, workspace);
+    assert.match(String(verdict.message), /含有判定字样/);
+    assert.match(String(many.message), /须有 1–4 张视图/);
+    assert.match(String(stale.message), /审查数据已被更新/);
+    assert.equal(done.diagram.status, 'done');
   } finally {
     await plugin.dispose();
     await rm(workspace.dir, { recursive: true, force: true });

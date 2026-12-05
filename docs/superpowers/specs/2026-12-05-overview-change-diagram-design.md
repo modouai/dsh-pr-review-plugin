@@ -1,7 +1,7 @@
 # 总览变更图设计：自研窄口径的变更图
 
 日期：2026-12-05
-状态：设计草案，待评审
+状态：阶段 1 已实现，待实机探针
 关联：`2026-11-22-agent-driven-review-design.md`（只读 Agent 审查轮次）；`2026-11-30-findings-single-source-design.md`（finding 单一事实源）
 
 ## 1. 背景与问题
@@ -67,7 +67,7 @@ runAgentReview(record)
 | 类别 | 判定 |
 |---|---|
 | `lockfile` | `package-lock.json`、`npm-shrinkwrap.json`、`pnpm-lock.yaml`、`bun.lockb`、`go.sum`，以及任何 `*.lock` |
-| `test` | `test` / `tests` / `__tests__` / `spec` / `specs` 目录下的文件；`*.test.*`、`*.spec.*`、`*_test.*`、`*_spec.*`；仓库根的 `test_*` |
+| `test` | `test` / `tests` / `__tests__` / `spec` / `specs` 目录下的文件；`*.test.*`、`*.spec.*`、`*_test.*`、`*_spec.*`、`*_test_*`、`*_spec_*`；任意目录下的 `test_*` |
 | `schema` | `schema` / `schemas` 目录、`schema.sql` / `schema.rb` / `schema.prisma`、`*.schema.json` / `*.schema.sql`、`migrations/` 下的 `*.sql`、`*.proto`、`*.graphql`、`*.gql`、`*.prisma` |
 | `docs` | 仓库根的 `docs/` / `documentation/` 目录、`*.md` / `mdx` / `rst` / `txt` / `adoc`、`LICENSE*` / `NOTICE*` / `COPYING*` |
 | `config` | 仓库根的 `.github/` / `.gitlab/` / `config/` 目录、`*.json` / `yaml` / `yml` / `toml` / `ini` / `conf` / `config` / `properties`、常见点文件（`.gitignore`、`.editorconfig`、`.npmrc`、`.env*`、`.dockerignore`，以及 `.eslintrc.js` 这类 `.*rc` 文件）、`Dockerfile*`、`Makefile*` |
@@ -150,6 +150,7 @@ interface DiagramSpec {
 
 ```
 6. 调用 `review_update_conclusion`…
+
 {{diagramSection}}
 
 覆盖率要求：{{coverageRequirement}}
@@ -158,7 +159,7 @@ interface DiagramSpec {
 | 门槛 | `diagramSection` |
 |---|---|
 | `material` | 第 7 步「写完结论后产出变更图：门槛已判定本轮为实质改动，默认应当出图。按下面的出图规范选 1–3 张视图，基于已读代码（必要时补读调用方）用 `review_update_diagram` 提交。只有读完相关代码后确认调用关系、数据结构和流程顺序都没有结构性变化，才提交 `applicable: false`，并在理由里写明核对过哪些文件。」，后接规范片段全文；同轮重试且图已完成时换成一句「变更图已写回或已判定不适用，本轮不需要再调用 `review_update_diagram`。」 |
-| `immaterial` | 一句说明：本轮不产出变更图，改动不满足出图门槛（原因），不需要调用 `review_update_diagram` |
+| `immaterial` | 「本轮不产出变更图：改动不满足出图门槛（原因），不需要调用 `review_update_diagram`。」 |
 | 未启用（`diagram` 为 `null`） | 空 |
 
 `coverageRequirement` 在 `material` 时追加「本轮还要求 `review_update_diagram` 写回变更图」。同轮重试且图已存在时，重试说明追加「变更图已存在，不要重写」。
@@ -171,7 +172,7 @@ interface DiagramSpec {
 
 `prompts/fragments/diagram-rules.md` 的内容：
 
-- 目的：给看审查结果的人定向——改了什么、影响传到哪、邻居是谁。不是风险判定；`SAFE`、`LOW RISK`、`MERGEABLE`、`NO IMPACT`、`VERIFIED PR`（英文按大写原样匹配）、可以合并、可合并、无风险、没有影响，这些字样会被拒绝。
+- 目的：给看审查结果的人定向——改了什么、影响传到哪、邻居是谁。不是风险判定；`SAFE`、`LOW RISK`、`MERGEABLE`、`NO IMPACT`、`VERIFIED PR`、可以合并、可合并、无风险、没有影响，这些字样会被拒绝。
 - 选图，按依赖切片：迁移、表、列、索引 → `erd`；服务、模块、队列的增减与关系 → `architecture`；调用顺序或多了一跳 → `sequence`。一般 1–3 张。
 - 合并超集：一张图同时画改动前后。每个元素标一次 `change`，`removed` 留在原位；未改动的只画让改动可读的一跳邻居。
 - `emphasis` 标在最先要看的 1–2 个元素上，不叠在带 `change` 的元素上。
@@ -220,7 +221,7 @@ interface DiagramSpec {
 - 结构：类型与长度、数量上限、`id` 的格式与唯一、`from` / `to` / `group` 引用的 id 存在、`groups` 只用于 architecture、`kind` 只用于 sequence、sequence 之外不允许自环。
 - 至少一个元素带 `change`。只有上下文的图没有意义。
 - 证据：`path` 必须是变更文件，且该文件有可核对的 diff；`line` 必须落在该文件 diff 某个 hunk 的新侧行号范围内，`baseLine` 落在旧侧范围内。hunk 范围由 `diffHunkRanges` 从 `@@ -a,b +c,d @@` 解析。
-- 判定字样：任何文本字段命中即拒绝。
+- 判定字样：任何文本字段命中即拒绝。英文按大写原样匹配，中文按子串匹配。
 
 ## 8. 完成判定、重试与生命周期
 
@@ -360,7 +361,7 @@ interface DiagramChange {
 ## 14. 测试策略
 
 - `tests/diagram-model.test.js`（新）：路径归类与门槛规则的每一行；`diffHunkRanges` 的新侧与旧侧范围；`validateDiagram` 的每条约束，含证据落在 hunk 内与外、旧侧 `baseLine`、中英文判定字样；`diagramChanges` 的派生；`sanitizeDiagram`；出图规范片段里的示例全部通过校验。
-- `tests/review-runner.test.js`：两种门槛下的任务消息；`material` 时缺口含变更图，写回后不再缺；同轮重试沿用；次数用尽 → incomplete；`purpose: 'diagram'` 只要求变更图且不写 `record.run`。
+- `tests/review-runner.test.js`：material / immaterial / 未启用三种情况下的任务消息；`material` 时缺口含变更图，写回后不再缺；同轮重试沿用；次数用尽 → incomplete；`purpose: 'diagram'` 只要求变更图且不写 `record.run`。
 - `tests/index.test.js`：工具的权限与乐观锁；未计划时的拒绝；`applicable: false`；校验失败时记录不变；成功写入 `roundEntry.diagram` 并下发 `changes`；`diagram` 的持久化与恢复；`POST /diagram`。
 - `tests/client.test.js`：`layoutDiagram` 用假的 `measure`（architecture 的分层顺序、sequence 的行列、erd 的网格、节点不重叠）；`DiagramSection` 各状态的渲染；单击聚焦。
 - `tests/chunks.test.js`、`tests/prompts.test.js`：新 chunk 与新占位符的契约；`diagram-task` 与 `diagram-rules` 进名单。
@@ -380,6 +381,14 @@ interface DiagramChange {
 
 探针结论写回本节。
 
+门槛的已知局限，探针时留意误判率：
+
+- 仓库根 `config/` 目录下的源码（例如 `config/default.ts`）仍归为配置，只改它的 PR 不出图。
+- 非根目录的 `docs/`、`config/` 下扩展名不在清单里的文件归为 code，方向是多出图。
+- 图片等二进制资产没有行数，一律按实质改动处理。
+- Alembic、Rails 迁移这类用代码写的迁移不会被识别为 schema 改动。
+- GitHub 把复制文件报成 `copied`，没有行数时按纯重命名处理。
+
 ### 阶段 2：面板与文档
 
 `client.diagram.js`（布局、渲染、交互）、总览接入、i18n、`cordis.patch.yml`、README（中英）、版本 0.6.0。
@@ -392,7 +401,7 @@ interface DiagramChange {
 
 - **观感朴素**：没有图标、品牌标记、动画和预设，首版是干净的框和线。接受，换取零依赖和与面板的原生整合。
 - **布局质量**：分层布局在 15 个以上节点或边密集时会拥挤。节点上限 24、边上限 48，靠缩放和聚焦缓解；不够再迭代布局。
-- **轮次变长**：这是在同一会话里出图的直接后果。门槛挡住非实质改动，出图排在结论之后，阶段 0 记录耗时增量。增量不可接受时改成「轮次结束后另起会话出图」，写工具与面板可以原样复用。
+- **轮次变长**：这是在同一会话里出图的直接后果。门槛挡住非实质改动，出图排在结论之后，探针记录耗时增量。增量不可接受时改成「轮次结束后另起会话出图」，写工具与面板可以原样复用。
 - **出图失败拖成 incomplete**：与报告、结论同一规则。`applicable: false` 是合法出口，面板可手动重试。
 - **证据核对依赖 diff**：某文件没有可核对的 diff 时，引用它的证据会被拒绝，Agent 换一个文件。这是有意的。
 

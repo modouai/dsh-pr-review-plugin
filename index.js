@@ -56,6 +56,7 @@ import {
   verdictOf,
 } from './review-model.js';
 
+// The gate needs only assessMateriality; the diagram write tool and the restore path use the rest.
 import {
   DIAGRAM_LIMITS,
   DiagramError,
@@ -294,7 +295,8 @@ function serializeReview(record) {
       currentFindings: record.findings,
     }),
     stale: staleOf(record),
-    rounds: (Array.isArray(record.rounds) ? record.rounds : []).map((entry) => ({
+    // The round list carries no diagram: v1 shows only the current round, served at the top level.
+    rounds: (Array.isArray(record.rounds) ? record.rounds : []).map(({ diagram, ...entry }) => ({
       ...entry,
       snapshots: (Array.isArray(entry?.snapshots) ? entry.snapshots : []).map((snapshot) => ({
         ...snapshot,
@@ -1128,7 +1130,7 @@ export function apply(ctx, config) {
     if (round.diagram !== null && round.diagram !== undefined && round.diagram.headSha === headSha) return round.diagram;
     if (settings.autoDiagram === false) return null;
     round.diagram = {
-      gate: assessMateriality(record.files),
+      gate: { ...assessMateriality(record.files), forced: false },
       status: 'pending',
       error: null,
       headSha,

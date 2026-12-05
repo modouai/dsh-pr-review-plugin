@@ -176,7 +176,7 @@ function evidenceOf(raw, where, context) {
   const shown = ranges[side];
   if (!shown.some(([start, end]) => value >= start && value <= end)) {
     if (shown.length === 0 && ranges[hasLine ? 'base' : 'head'].length > 0) {
-      fail(`${filePath} 的 diff 只有${hasLine ? '旧' : '新'}侧的行；${hasLine ? '被删除的元素请改用 baseLine' : '新增或修改的元素请改用 line'}`, where);
+      fail(`${filePath} 的 diff 只有${hasLine ? '旧' : '新'}侧的行；请改用 ${hasLine ? 'baseLine（旧侧行号）' : 'line（新侧行号）'}`, where);
     }
     const listed = shown.map(([start, end]) => `${start}–${end}`).join('、');
     fail(listed === ''
@@ -301,7 +301,7 @@ export function validateDiagramInput(input, context) {
   const summary = textField(input?.summary, 'summary', 1200, 'summary');
   const views = input?.views;
   if (!Array.isArray(views) || views.length < 1 || views.length > DIAGRAM_LIMITS.maxViews) {
-    fail('须有 1–4 张视图', 'views');
+    fail(`须有 1–${DIAGRAM_LIMITS.maxViews} 张视图`, 'views');
   }
   const seen = new Set();
   const problems = [];
@@ -348,7 +348,9 @@ export function diagramChanges(spec) {
   const changed = (element) => element !== null && typeof element === 'object'
     && typeof element.change === 'string' && element.change !== ''
     && element.evidence !== null && typeof element.evidence === 'object'
-    && typeof element.evidence.path === 'string' && element.evidence.path !== '';
+    && typeof element.evidence.path === 'string' && element.evidence.path !== ''
+    && Number.isInteger(element.evidence.line ?? element.evidence.baseLine)
+    && (element.evidence.line ?? element.evidence.baseLine) >= 1;
   const row = (subject, nodeId, element) => ({
     subject,
     nodeId,
@@ -359,8 +361,8 @@ export function diagramChanges(spec) {
   });
   const rows = [];
   for (const node of nodes) {
-    if (!changed(node)) continue;
-    rows.push(row(node.label, node.id, node));
+    if (!changed(node) || typeof node.id !== 'string') continue;
+    rows.push(row(typeof node.label === 'string' && node.label !== '' ? node.label : node.id, node.id, node));
   }
   for (const edge of edges) {
     if (!changed(edge)) continue;
@@ -425,7 +427,9 @@ export function sanitizeDiagram(raw) {
   }
   const knownStatus = DIAGRAM_STATUSES.includes(raw.status);
   let status = knownStatus ? raw.status : 'error';
+  // An error state always carries something to show: the stored text, or a fallback line.
   let error = typeof raw.error === 'string' ? raw.error : (knownStatus ? null : '变更图状态未知');
+  if (status === 'error' && error === null) error = '变更图生成失败，原因未记录';
   if (status === 'running') {
     status = 'error';
     error = '应用重启，变更图生成中断。';

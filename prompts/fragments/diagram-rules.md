@@ -32,11 +32,11 @@
 | `sequence` | 参与者，按数组顺序从左到右 | 消息，按数组顺序自上而下；`from` 与 `to` 相同是自调用；`kind` 可写 `sync` / `async` / `return` | 不写 |
 | `erd` | 实体：表、模型；列的变化写进 `note` | 关系，`label` 写基数 | 不写 |
 
-`from` 和 `to` 都填节点的 `id`。表里写「不写」的图种不要带 `groups` 或节点的 `group`，带了会被拒绝。
+`from` 和 `to` 都填节点的 `id`。表里写「不写」的图种不要带 `groups` 或节点的 `group`，带了非空的值会被拒绝。
 
 ### 限制
 
-节点 1–24 个，边最多 48 条，分组最多 6 个。`id` 以字母开头，只含字母、数字、`_`、`-`，一张图内唯一。`label` 不超过 60 字，`sublabel` 80 字，边的 `label` 40 字，`title` 80 字，`note` 与 `caption` 300 字，分组的 `label` 40 字。
+节点 1–24 个，边最多 48 条，分组最多 6 个。`id` 以字母开头，只含字母、数字、`_`、`-`，不超过 40 字符，一张图内唯一。`label` 不超过 60 字，`sublabel` 80 字，边的 `label` 40 字，`title` 80 字，`note` 与 `caption` 300 字，分组的 `label` 40 字。
 
 ### 示例
 
@@ -104,4 +104,4 @@
 
 ### 提交
 
-用 `review_update_diagram` 一次整体替换：`{ number, revision, applicable: true, title, summary, views: [{ id, type, title, caption?, diagram }] }`，`diagram` 就是上面示例那样的结构，其中的 `type` 必须与视图的 `type` 相同。校验失败会以工具错误返回出错的位置和原因（几张视图都有问题时一次报全），改完整份重交。
+用 `review_update_diagram` 一次整体替换：`{ number, revision, applicable: true, title, summary, views: [{ id, type, title, caption?, diagram }] }`，`title` 必填，视图的 `id` 在一次提交内唯一；`diagram` 就是上面示例那样的结构，其中的 `type` 必须与视图的 `type` 相同。校验失败会以工具错误返回出错的位置和原因（几张视图都有问题时一次报全），改完整份重交。

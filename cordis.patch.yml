@@ -19,6 +19,8 @@
         # 每轮审查是否包含逐文件分析；关闭时 Agent 只写总体报告与结论。
         # 跨 PR 最多 2 个 Agent 会话。
         autoAnalyze: true
+        # 每轮审查是否在结论之后出变更图；门槛判定为非实质改动时不出图。
+        autoDiagram: true
         provider: ''
         model: ''
         reasoningEffort: 'off'
