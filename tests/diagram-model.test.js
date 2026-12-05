@@ -429,7 +429,7 @@ test('validateDiagramInput checks the submission around the views', () => {
     summary: '看这里',
     views: [{ id: 'flow', type: 'architecture', title: '结算链路', caption: '', spec: validate(architectureSpec()) }],
   });
-  assert.throws(() => validateDiagramInput({ title: 't', views: [] }, CONTEXT), /views 须有 1–4 张/);
+  assert.throws(() => validateDiagramInput({ title: 't', views: [] }, CONTEXT), /须有 1–4 张视图/);
   assert.throws(() => validateDiagramInput({ title: 't', views: [view(), view()] }, CONTEXT), /视图 id 重复：flow/);
   assert.throws(() => validateDiagramInput({ title: 't', views: [view({ type: 'sequence' })] }, CONTEXT), /不一致/);
   assert.throws(
@@ -488,4 +488,36 @@ test('diagramSatisfied follows the gate decision, the status and the head', () =
   assert.equal(diagramSatisfied(diagram({ status: 'not-applicable' }), 'abc'), true);
   assert.equal(diagramSatisfied(diagram({ status: 'done', headSha: 'old' }), 'abc'), false);
   assert.equal(diagramSatisfied(diagram({ status: 'error' }), 'abc'), false);
+});
+
+test('validateDiagramInput names the inner diagram.type when it is missing', () => {
+  const view = (overrides = {}) => (
+    { id: 'flow', type: 'architecture', title: '结算链路', diagram: architectureSpec(), ...overrides }
+  );
+  assert.throws(
+    () => validateDiagramInput({ title: 't', views: [view({ diagram: { ...architectureSpec(), type: undefined } })] }, CONTEXT),
+    /views\/flow\/diagram：diagram\.type 必须是/,
+  );
+  assert.throws(
+    () => validateDiagramInput({ title: 't', views: [view({ diagram: null })] }, CONTEXT),
+    /views\/flow\/diagram：diagram\.type 必须是/,
+  );
+});
+
+test('validateDiagramInput reports only DiagramError for malformed submissions', () => {
+  for (const input of [null, [], 'x', { title: 't', views: [null] }, { title: 't', views: [5] }]) {
+    assert.throws(() => validateDiagramInput(input, CONTEXT), DiagramError, JSON.stringify(input));
+  }
+});
+
+test('diagramChanges skips malformed elements instead of throwing', () => {
+  assert.deepEqual(diagramChanges({ nodes: {}, edges: [] }), []);
+  assert.deepEqual(diagramChanges({ nodes: [null, { id: 'a', label: 'A', change: 'added', evidence: null }], edges: [null] }), []);
+  assert.deepEqual(diagramChanges({ nodes: [], edges: [{ from: 'a', to: 'b', change: 'added' }] }), []);
+});
+
+test('diagramSatisfied stays unmet for a malformed planned diagram', () => {
+  assert.equal(diagramSatisfied({}, 'abc'), true, 'no gate means nothing was planned');
+  assert.equal(diagramSatisfied({ gate: { decision: 'material' }, status: 'weird' }, 'abc'), false);
+  assert.equal(diagramSatisfied({ gate: { decision: 'material' }, status: 'done' }, 'abc'), false);
 });

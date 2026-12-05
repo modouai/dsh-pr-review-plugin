@@ -1,6 +1,7 @@
 /**
- * Change-diagram model: the materiality gate, the DiagramSpec contract and its
- * validation, and the derived change list. Pure functions, no host imports.
+ * Change-diagram model: the materiality gate, the DiagramSpec contract and its validation,
+ * the submission-level validation around the views, the derived change list and the
+ * round-completion check. Pure functions, no host imports.
  *
  * A diagram orients the reviewer — what changed and where it propagates — and is never a
  * verdict. Every changed element cites a line the PR diff actually shows.
@@ -298,7 +299,7 @@ export function validateDiagramInput(input, context) {
   const summary = textField(input?.summary, 'summary', 1200, 'summary');
   const views = input?.views;
   if (!Array.isArray(views) || views.length < 1 || views.length > DIAGRAM_LIMITS.maxViews) {
-    fail(`views 须有 1–${DIAGRAM_LIMITS.maxViews} 张`, 'views');
+    fail('须有 1–4 张视图', 'views');
   }
   const seen = new Set();
   const problems = [];
@@ -311,12 +312,16 @@ export function validateDiagramInput(input, context) {
       const at = `views/${id}`;
       const viewTitle = textField(view.title, 'title', 80, `${at}/title`, { required: true });
       const caption = textField(view.caption, 'caption', 300, `${at}/caption`);
+      // Name the inner field first: a missing diagram.type would otherwise read as a wrong view.type.
+      if (!DIAGRAM_TYPES.includes(view.diagram?.type)) {
+        fail(`diagram.type 必须是 ${DIAGRAM_TYPES.join(' / ')}，与视图的 type 一致`, `${at}/diagram`);
+      }
       const spec = validateDiagram(view.diagram, context, at);
       if (spec.type !== view.type) fail(`diagram.type（${spec.type}）与视图 type（${view.type}）不一致`, `${at}/diagram`);
       return [{ id, type: view.type, title: viewTitle, caption, spec }];
     } catch (error) {
       if (!(error instanceof DiagramError)) throw error;
-      problems.push(error.where === '' ? error.message : `${error.where}：${error.message}`);
+      problems.push(`${error.where}：${error.message}`);
       return [];
     }
   });
@@ -331,10 +336,17 @@ export function diagramReasonOf(value) {
 
 /**
  * Flat list of the changed elements for the panel: nodes first, then edges, each in array
- * order, each with the diff line to open.
+ * order, each with the diff line to open. Tolerates restored specs with malformed elements:
+ * an element that is not an object, or whose change or evidence is incomplete, yields no row.
  */
 export function diagramChanges(spec) {
-  const labelOf = new Map((spec?.nodes ?? []).map((node) => [node.id, node.label]));
+  const nodes = Array.isArray(spec?.nodes) ? spec.nodes : [];
+  const edges = Array.isArray(spec?.edges) ? spec.edges : [];
+  const labelOf = new Map(nodes.filter((node) => typeof node?.id === 'string').map((node) => [node.id, node.label]));
+  const changed = (element) => element !== null && typeof element === 'object'
+    && typeof element.change === 'string' && element.change !== ''
+    && element.evidence !== null && typeof element.evidence === 'object'
+    && typeof element.evidence.path === 'string' && element.evidence.path !== '';
   const row = (subject, nodeId, element) => ({
     subject,
     nodeId,
@@ -344,12 +356,12 @@ export function diagramChanges(spec) {
     side: element.evidence.line === undefined ? 'base' : 'head',
   });
   const rows = [];
-  for (const node of spec?.nodes ?? []) {
-    if (node.change === undefined || node.evidence === undefined) continue;
+  for (const node of nodes) {
+    if (!changed(node)) continue;
     rows.push(row(node.label, node.id, node));
   }
-  for (const edge of spec?.edges ?? []) {
-    if (edge.change === undefined || edge.evidence === undefined) continue;
+  for (const edge of edges) {
+    if (!changed(edge)) continue;
     rows.push(row(`${labelOf.get(edge.from) ?? edge.from} → ${labelOf.get(edge.to) ?? edge.to}`, null, edge));
   }
   return rows;
