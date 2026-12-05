@@ -48,8 +48,9 @@ function textField(value, field, max, where, { required = false } = {}) {
   if (typeof value !== 'string') fail(`${field} 必须是字符串`, where);
   const trimmed = value.trim();
   if (required && trimmed === '') fail(`${field} 不能为空`, where);
-  if (trimmed.length > max) fail(`${field} 超过 ${max} 字`, where);
-  if (VERDICT.test(trimmed)) fail(`${field} 含有判定字样；变更图只做定向，不写可合并、无风险这类结论`, where);
+  if (trimmed.length > max) fail(`${field} 超过 ${max} 字（现在 ${trimmed.length} 字）`, where);
+  const hit = VERDICT.exec(trimmed);
+  if (hit !== null) fail(`${field} 含有判定字样「${hit[0]}」；变更图只做定向，不写可合并、无风险这类结论`, where);
   return trimmed;
 }
 
@@ -151,7 +152,10 @@ export function assessMateriality(files) {
 
 /** The evidence line must fall inside a hunk the PR diff shows for that file. */
 function evidenceOf(raw, where, context) {
-  const filePath = typeof raw?.path === 'string' ? raw.path.trim() : '';
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    fail('evidence 必须是对象 { path, line } 或 { path, baseLine }', where);
+  }
+  const filePath = typeof raw.path === 'string' ? raw.path.trim() : '';
   if (filePath === '') fail('evidence.path 不能为空', where);
   if (!context.changedFiles.has(filePath)) fail(`evidence.path 不是本次变更的文件：${filePath}`, where);
   const diff = context.diffFiles.get(filePath);
@@ -160,17 +164,35 @@ function evidenceOf(raw, where, context) {
   }
   const hasLine = raw.line !== undefined && raw.line !== null;
   const hasBaseLine = raw.baseLine !== undefined && raw.baseLine !== null;
-  if (hasLine === hasBaseLine) fail('evidence 的 line 与 baseLine 必须给且只给一个', where);
+  if (hasLine === hasBaseLine) fail('evidence 的 line 与 baseLine 必须给且只给一个（新增或修改用 line，删除用 baseLine）', where);
   const field = hasLine ? 'line' : 'baseLine';
   const side = hasLine ? 'head' : 'base';
   const value = raw[field];
   if (!Number.isInteger(value) || value < 1) fail(`evidence.${field} 必须是 ≥ 1 的整数`, where);
-  const ranges = diffHunkRanges(diff.text)[side];
-  if (!ranges.some(([start, end]) => value >= start && value <= end)) {
-    const shown = ranges.map(([start, end]) => `${start}–${end}`).join('、');
-    fail(`evidence.${field} ${value} 不在该文件 diff 的${hasLine ? '新侧' : '旧侧'} hunk 范围内（${shown || '无'}）`, where);
+  const ranges = diffHunkRanges(diff.text);
+  const shown = ranges[side];
+  if (!shown.some(([start, end]) => value >= start && value <= end)) {
+    if (shown.length === 0 && ranges[hasLine ? 'base' : 'head'].length > 0) {
+      fail(`${filePath} 的 diff 只有${hasLine ? '旧' : '新'}侧的行；${hasLine ? '被删除的元素请改用 baseLine' : '新增或修改的元素请改用 line'}`, where);
+    }
+    const listed = shown.map(([start, end]) => `${start}–${end}`).join('、');
+    fail(listed === ''
+      ? `${filePath} 没有可核对的 diff，换一个有 diff 的变更文件作证据`
+      : `evidence.${field} ${value} 不在该文件 diff 的${hasLine ? '新侧' : '旧侧'} hunk 范围内（${listed}）`, where);
   }
   return hasLine ? { path: filePath, line: value } : { path: filePath, baseLine: value };
+}
+
+/** The change mark and its evidence come together or not at all. `kind` names the element in errors. */
+function changeAndEvidenceOf(element, at, context, kind) {
+  const change = changeOf(element.change, at);
+  const hasEvidence = element.evidence !== undefined && element.evidence !== null;
+  if (change === undefined) {
+    if (hasEvidence) fail(`没有 change 的${kind}不写 evidence`, at);
+    return {};
+  }
+  if (!hasEvidence) fail(`带 change 的${kind}必须给 evidence，指向 PR diff 里可见的一行`, at);
+  return { change, evidence: evidenceOf(element.evidence, at, context) };
 }
 
 /**
@@ -192,9 +214,10 @@ export function validateDiagram(raw, context, where = '') {
   if (raw.edges.length > DIAGRAM_LIMITS.maxEdges) fail(`边不能超过 ${DIAGRAM_LIMITS.maxEdges} 条`, where);
 
   const groups = [];
-  if (raw.groups !== undefined && raw.groups !== null) {
+  // An empty list is what a model emits for "no groups"; it counts as absent.
+  if (raw.groups !== undefined && raw.groups !== null && raw.groups !== '') {
     if (!Array.isArray(raw.groups)) fail('groups 必须是数组', where);
-    if (type !== 'architecture') fail('只有 architecture 使用 groups', where);
+    if (raw.groups.length > 0 && type !== 'architecture') fail('只有 architecture 使用 groups', where);
     if (raw.groups.length > DIAGRAM_LIMITS.maxGroups) fail(`groups 不能超过 ${DIAGRAM_LIMITS.maxGroups} 个`, where);
     const seen = new Set();
     raw.groups.forEach((group, index) => {
@@ -218,19 +241,13 @@ export function validateDiagram(raw, context, where = '') {
     if (sublabel !== '') next.sublabel = sublabel;
     const note = textField(node.note, 'note', 300, at);
     if (note !== '') next.note = note;
-    const change = changeOf(node.change, at);
-    if (change !== undefined) {
-      next.change = change;
-      if (node.evidence === undefined || node.evidence === null) fail('带 change 的节点必须给 evidence，指向 PR diff 里可见的一行', at);
-      next.evidence = evidenceOf(node.evidence, at, context);
-    } else if (node.evidence !== undefined && node.evidence !== null) {
-      fail('没有 change 的节点不写 evidence', at);
-    }
+    Object.assign(next, changeAndEvidenceOf(node, at, context, '节点'));
     if (optionalFlag(node.emphasis, 'emphasis', at)) next.emphasis = true;
-    if (node.group !== undefined && node.group !== null && node.group !== '') {
+    if (node.group !== undefined && node.group !== null && typeof node.group !== 'string') fail('group 必须是字符串', at);
+    const group = typeof node.group === 'string' ? node.group.trim() : '';
+    if (group !== '') {
       if (type !== 'architecture') fail('只有 architecture 的节点使用 group', at);
-      const group = typeof node.group === 'string' ? node.group.trim() : '';
-      if (!groupIds.has(group)) fail(`group 引用了不存在的分组：${String(node.group)}`, at);
+      if (!groupIds.has(group)) fail(`group 引用了不存在的分组：${group}`, at);
       next.group = group;
     }
     return next;
@@ -249,19 +266,12 @@ export function validateDiagram(raw, context, where = '') {
     const next = { from, to };
     const label = textField(edge.label, 'label', 40, at);
     if (label !== '') next.label = label;
-    if (edge.kind !== undefined && edge.kind !== null) {
+    if (edge.kind !== undefined && edge.kind !== null && edge.kind !== '') {
       if (type !== 'sequence') fail('只有 sequence 的边使用 kind', at);
       if (!EDGE_KINDS.includes(edge.kind)) fail('kind 必须是 sync / async / return', at);
       next.kind = edge.kind;
     }
-    const change = changeOf(edge.change, at);
-    if (change !== undefined) {
-      next.change = change;
-      if (edge.evidence === undefined || edge.evidence === null) fail('带 change 的边必须给 evidence，指向 PR diff 里可见的一行', at);
-      next.evidence = evidenceOf(edge.evidence, at, context);
-    } else if (edge.evidence !== undefined && edge.evidence !== null) {
-      fail('没有 change 的边不写 evidence', at);
-    }
+    Object.assign(next, changeAndEvidenceOf(edge, at, context, '边'));
     return next;
   });
 

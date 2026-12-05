@@ -239,9 +239,9 @@ function architectureSpec() {
     caption: '结算从同步写审计改为追加账本',
     nodes: [
       { id: 'checkout', label: 'Checkout API', change: 'modified', evidence: { path: 'src/checkout.ts', line: 11 } },
-      { id: 'ledger', label: 'Ledger service', note: '新增的账本服务。', change: 'added', emphasis: true, evidence: { path: 'src/ledger.ts', line: 2 } },
+      { id: 'ledger', label: 'Ledger service', note: '新增的账本服务。', change: 'added', evidence: { path: 'src/ledger.ts', line: 2 } },
       { id: 'audit', label: 'Audit service', change: 'removed', evidence: { path: 'src/audit.ts', baseLine: 1 } },
-      { id: 'orders', label: 'Orders', sublabel: 'PostgreSQL' },
+      { id: 'orders', label: 'Orders', sublabel: 'PostgreSQL', emphasis: true },
     ],
     edges: [
       { from: 'checkout', to: 'orders', label: 'SQL tx' },
@@ -267,7 +267,7 @@ test('validateDiagram returns the normalized spec for a valid view', () => {
   assert.equal(spec.type, 'architecture');
   assert.deepEqual(spec.nodes.map((node) => node.id), ['checkout', 'ledger', 'audit', 'orders']);
   assert.deepEqual(spec.nodes[0], { id: 'checkout', label: 'Checkout API', change: 'modified', evidence: { path: 'src/checkout.ts', line: 11 } });
-  assert.equal(spec.nodes[1].emphasis, true);
+  assert.equal(spec.nodes[3].emphasis, true);
   assert.equal('change' in spec.nodes[3], false, 'an unchanged node carries no change field');
   assert.deepEqual(spec.nodes[3].evidence, undefined);
   assert.deepEqual(spec.edges[0], { from: 'checkout', to: 'orders', label: 'SQL tx' });
@@ -359,4 +359,57 @@ test('verdict words are rejected in any text', () => {
   invalid({ ...architectureSpec(), title: 'NO IMPACT' }, /title 含有判定字样/);
   // A lowercase word inside an ordinary label is not a verdict.
   assert.equal(validate({ ...architectureSpec(), nodes: [{ ...nodes[0], sublabel: 'fail-safe mode' }, ...nodes.slice(1)] }).nodes[0].sublabel, 'fail-safe mode');
+});
+
+test('malformed shapes are reported as DiagramError, never as crashes', () => {
+  const malformed = [
+    [],
+    null,
+    { ...architectureSpec(), nodes: [null] },
+    { ...architectureSpec(), edges: [{}] },
+    { ...architectureSpec(), groups: {} },
+    { ...architectureSpec(), nodes: [{ id: 'checkout', label: 'Checkout API', change: 'modified', evidence: 'src/checkout.ts:11' }] },
+  ];
+  for (const raw of malformed) {
+    assert.throws(() => validate(raw), DiagramError, JSON.stringify(raw));
+  }
+});
+
+test('the verdict message names the word that tripped', () => {
+  const nodes = architectureSpec().nodes;
+  assert.throws(
+    () => validate({ ...architectureSpec(), nodes: [{ ...nodes[0], note: '对调用方没有影响' }] }),
+    /note 含有判定字样「没有影响」/,
+  );
+  assert.throws(() => validate({ ...architectureSpec(), title: 'SAFE MODE' }), /title 含有判定字样「SAFE」/);
+});
+
+test('evidence on the wrong side of a new or deleted file says which side to use', () => {
+  assert.throws(
+    () => validate({ ...architectureSpec(), nodes: [{ id: 'audit', label: 'Audit service', change: 'removed', evidence: { path: 'src/audit.ts', line: 2 } }] }),
+    /src\/audit\.ts 的 diff 只有旧侧的行；被删除的元素请改用 baseLine/,
+  );
+  assert.throws(
+    () => validate({ ...architectureSpec(), nodes: [{ id: 'ledger', label: 'Ledger service', change: 'added', evidence: { path: 'src/ledger.ts', baseLine: 1 } }] }),
+    /src\/ledger\.ts 的 diff 只有新侧的行；新增或修改的元素请改用 line/,
+  );
+});
+
+test('empty optional fields count as absent', () => {
+  const nodes = architectureSpec().nodes;
+  const spec = validate({
+    type: 'sequence',
+    title: '时序',
+    caption: '   ',
+    groups: [],
+    nodes: [{ id: 'checkout', label: 'Checkout API', change: '', group: '' }],
+    edges: [{ from: 'checkout', to: 'checkout', kind: '', change: 'modified', evidence: { path: 'src/checkout.ts', line: 11 } }],
+  });
+  assert.equal('caption' in spec, false);
+  assert.equal('groups' in spec, false);
+  assert.equal('change' in spec.nodes[0], false);
+  assert.equal('group' in spec.nodes[0], false);
+  assert.equal('kind' in spec.edges[0], false);
+  // An id is trimmed before it is compared with the others.
+  assert.throws(() => validate({ ...architectureSpec(), nodes: [nodes[0], { ...nodes[3], id: ' checkout ' }] }), /节点 id 重复：checkout/);
 });
