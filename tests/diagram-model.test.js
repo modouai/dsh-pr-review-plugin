@@ -15,6 +15,7 @@ import {
   diagramChanges,
   diagramReasonOf,
   diagramSatisfied,
+  sanitizeDiagram,
   validateDiagram,
   validateDiagramInput,
 } from '../diagram-model.js';
@@ -520,4 +521,36 @@ test('diagramSatisfied stays unmet for a malformed planned diagram', () => {
   assert.equal(diagramSatisfied({}, 'abc'), true, 'no gate means nothing was planned');
   assert.equal(diagramSatisfied({ gate: { decision: 'material' }, status: 'weird' }, 'abc'), false);
   assert.equal(diagramSatisfied({ gate: { decision: 'material' }, status: 'done' }, 'abc'), false);
+});
+
+test('sanitizeDiagram keeps a sound diagram and turns the rest into explicit states', () => {
+  assert.equal(sanitizeDiagram(null), null);
+  const sound = { id: 'flow', type: 'architecture', title: 'Flow', caption: 'c', spec: { type: 'architecture', title: 'Flow', nodes: [], edges: [] } };
+  const stored = {
+    gate: { decision: 'material', reasons: ['material-change'], forced: false },
+    status: 'done',
+    error: null,
+    headSha: 'abc',
+    title: 'T',
+    summary: 'S',
+    reason: '',
+    views: [
+      sound,
+      { id: 'wrongtype', type: 'architecture', title: 'Wrong', spec: { type: 'erd', title: 'X', nodes: [], edges: [] } },
+      { id: 'noshape', type: 'erd', title: 'No shape' },
+      { id: 'badelement', type: 'erd', title: 'Bad element', spec: { type: 'erd', title: 'X', nodes: [null], edges: [] } },
+    ],
+    updatedAt: 5,
+    source: 'model',
+  };
+  const restored = sanitizeDiagram(stored);
+  assert.deepEqual(restored, { ...stored, views: [sound] });
+  const noViews = sanitizeDiagram({ ...stored, views: stored.views.slice(1) });
+  assert.equal(noViews.status, 'error');
+  assert.match(noViews.error, /没有可显示的视图/);
+  const interrupted = sanitizeDiagram({ ...stored, status: 'running' });
+  assert.equal(interrupted.status, 'error');
+  assert.match(interrupted.error, /应用重启/);
+  assert.equal(sanitizeDiagram({ ...stored, status: 'weird' }).status, 'error');
+  assert.deepEqual(sanitizeDiagram({ status: 'pending' }).gate, { decision: 'immaterial', reasons: [], forced: false });
 });

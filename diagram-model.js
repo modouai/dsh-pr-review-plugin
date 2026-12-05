@@ -23,6 +23,8 @@ export const DIAGRAM_LIMITS = Object.freeze({
   maxReasonChars: 600,
 });
 
+export const DIAGRAM_STATUSES = Object.freeze(['pending', 'running', 'done', 'not-applicable', 'error']);
+
 const NODE_ID = /^[a-zA-Z][a-zA-Z0-9_-]*$/;
 /** Verdict words, matched as written: English in capitals, Chinese as whole phrases. */
 const VERDICT = /\b(?:SAFE|LOW RISK|MERGEABLE|NO IMPACT|VERIFIED PR)\b|可以合并|可合并|无风险|没有影响/;
@@ -376,4 +378,56 @@ export function diagramSatisfied(diagram, headSha) {
   if (diagram.gate?.decision !== 'material') return true;
   if (diagram.status !== 'done' && diagram.status !== 'not-applicable') return false;
   return diagram.headSha === headSha;
+}
+
+/**
+ * One persisted diagram, tolerating missing or malformed fields. Views whose spec lost its
+ * shape are dropped. A status that no longer holds becomes an explicit error, never a silent pass.
+ * Evidence is not re-checked here: the diff is not available on restore, and a later tightening
+ * of the rules must not invalidate diagrams that were accepted when they were written.
+ */
+export function sanitizeDiagram(raw) {
+  if (raw === null || raw === undefined || typeof raw !== 'object') return null;
+  const gate = {
+    decision: raw.gate?.decision === 'material' ? 'material' : 'immaterial',
+    reasons: Array.isArray(raw.gate?.reasons) ? raw.gate.reasons.filter((reason) => typeof reason === 'string') : [],
+    forced: raw.gate?.forced === true,
+  };
+  const views = (Array.isArray(raw.views) ? raw.views : [])
+    .filter((view) => view !== null && typeof view === 'object'
+      && DIAGRAM_TYPES.includes(view.type)
+      && typeof view.id === 'string' && view.id !== ''
+      && typeof view.title === 'string'
+      && view.spec !== null && typeof view.spec === 'object'
+      && view.spec.type === view.type
+      && Array.isArray(view.spec.nodes) && Array.isArray(view.spec.edges)
+      && [...view.spec.nodes, ...view.spec.edges].every((element) => element !== null && typeof element === 'object'))
+    .map((view) => ({
+      id: view.id,
+      type: view.type,
+      title: view.title,
+      caption: typeof view.caption === 'string' ? view.caption : '',
+      spec: view.spec,
+    }));
+  let status = DIAGRAM_STATUSES.includes(raw.status) ? raw.status : 'error';
+  let error = typeof raw.error === 'string' ? raw.error : null;
+  if (status === 'running') {
+    status = 'error';
+    error = '应用重启，变更图生成中断';
+  } else if (status === 'done' && views.length === 0) {
+    status = 'error';
+    error = '变更图数据损坏，没有可显示的视图';
+  }
+  return {
+    gate,
+    status,
+    error,
+    headSha: typeof raw.headSha === 'string' ? raw.headSha : '',
+    title: typeof raw.title === 'string' ? raw.title : '',
+    summary: typeof raw.summary === 'string' ? raw.summary : '',
+    reason: typeof raw.reason === 'string' ? raw.reason : '',
+    views,
+    updatedAt: Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0,
+    source: 'model',
+  };
 }
