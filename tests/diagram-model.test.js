@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import { assessMateriality, classifyPath } from '../diagram-model.js';
+import { diffHunkRanges, parseDiff } from '../diff.js';
 
 test('the package ships the diagram model', () => {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
@@ -147,4 +148,47 @@ test('malformed entries never crash and never make a change look small', () => {
 test('a file that only moved is a pure rename even when the platform says modified', () => {
   const moved = { path: 'src/new.ts', previousPath: 'src/old.ts', status: 'modified', additions: 0, deletions: 0 };
   assert.deepEqual(assessMateriality([moved]), { decision: 'immaterial', reasons: ['rename-only'] });
+});
+
+/** One change set used across the diagram tests: checkout gains a ledger write, the ledger is new, the audit service is deleted. */
+const DIFF = [
+  'diff --git a/src/checkout.ts b/src/checkout.ts',
+  '--- a/src/checkout.ts',
+  '+++ b/src/checkout.ts',
+  '@@ -10,4 +10,5 @@ export async function checkout(order) {',
+  '   const total = sum(order);',
+  '+  const entry = await ledger.append(order);',
+  '+  order.ledgerRef = entry.id;',
+  '   await orders.update(order);',
+  '-  await audit.log(order);',
+  '   return order;',
+  'diff --git a/src/ledger.ts b/src/ledger.ts',
+  '--- /dev/null',
+  '+++ b/src/ledger.ts',
+  '@@ -0,0 +1,5 @@',
+  '+export const ledger = {',
+  '+  async append(order) {',
+  '+    return { id: 1 };',
+  '+  },',
+  '+};',
+  'diff --git a/src/audit.ts b/src/audit.ts',
+  '--- a/src/audit.ts',
+  '+++ /dev/null',
+  '@@ -1,3 +0,0 @@',
+  '-export const audit = {',
+  '-  log() {},',
+  '-};',
+].join('\n');
+
+test('diffHunkRanges lists the lines each hunk shows on both sides', () => {
+  const files = parseDiff(DIFF);
+  assert.deepEqual(diffHunkRanges(files.get('src/checkout.ts').text), { head: [[10, 14]], base: [[10, 13]] });
+  assert.deepEqual(diffHunkRanges(files.get('src/ledger.ts').text), { head: [[1, 5]], base: [] });
+  assert.deepEqual(diffHunkRanges(files.get('src/audit.ts').text), { head: [], base: [[1, 3]] });
+});
+
+test('diffHunkRanges reads several hunks and a count of one', () => {
+  const text = '@@ -1 +1 @@\n-a\n+b\n context\n@@ -40,6 +41,7 @@\n+x\n context\n';
+  assert.deepEqual(diffHunkRanges(text), { head: [[1, 1], [41, 47]], base: [[1, 1], [40, 45]] });
+  assert.deepEqual(diffHunkRanges(''), { head: [], base: [] });
 });
