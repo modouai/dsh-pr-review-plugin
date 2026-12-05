@@ -194,6 +194,19 @@ test('the task prompt asks for a per-hunk walkthrough on every file analysis', a
   assert.match(prompts[0], /logic 只写整体/);
 });
 
+test('the task prompt asks the reviewer to reproduce before reporting a block', async () => {
+  const record = fakeRecord(['src/a.js']);
+  const prompts = [];
+  const ctx = fakeCtx((message) => {
+    prompts.push(message.content[0].text);
+    record.analyses.set('src/a.js', { status: 'done', updatedAt: Date.now() });
+    completeReview(record);
+  });
+  await runnerFor(record, ctx).start();
+  assert.match(prompts[0], /报 block 前先复现/);
+  assert.match(prompts[0], /没读测试前不要断言「测试覆盖不到」/);
+});
+
 test('the task prompt asks for a readable logic narrative', async () => {
   const record = fakeRecord(['src/a.js']);
   const prompts = [];

@@ -4377,6 +4377,16 @@ git commit -m "fix(diagram): close the whole-branch review's loose ends" -m "Co-
 
 ---
 
+## 审查提示：先复现再下结论
+
+实机测试发现评审会凭代码形态给出与源码/测试不符的阻塞主张。提示侧加一条约束：
+
+- `prompts/fragments/review-framework.md` 新增「先复现再下结论」：报 block 前先读相关测试确认是否已覆盖；没有覆盖就沿真实调用链把触发条件走通，并把路径写进 `problem`；走不通的怀疑不写 block，最多写 suggest；没读测试前不断言「测试覆盖不到」。
+- `review-runner.js` 的逐文件分析规则同步这条（Agent 任务提示实际生效的位置）。
+- 测试：`tests/prompts.test.js` 断言片段含该节；`tests/review-runner.test.js` 断言任务提示含该规则。
+
+---
+
 ## 实机探针（人工，需要 DSH）
 
 这一步决定要不要进阶段 2，由人在 DSH 实机上做。
