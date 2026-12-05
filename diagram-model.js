@@ -172,7 +172,11 @@ function evidenceOf(raw, where, context) {
   const side = hasLine ? 'head' : 'base';
   const value = raw[field];
   if (!Number.isInteger(value) || value < 1) fail(`evidence.${field} 必须是 ≥ 1 的整数`, where);
-  const ranges = diffHunkRanges(diff.text);
+  let ranges = context.hunkCache?.get(filePath);
+  if (ranges === undefined) {
+    ranges = diffHunkRanges(diff.text);
+    context.hunkCache?.set(filePath, ranges);
+  }
   const shown = ranges[side];
   if (!shown.some(([start, end]) => value >= start && value <= end)) {
     if (shown.length === 0 && ranges[hasLine ? 'base' : 'head'].length > 0) {
@@ -305,6 +309,7 @@ export function validateDiagramInput(input, context) {
   }
   const seen = new Set();
   const problems = [];
+  const cached = { ...context, hunkCache: new Map() };
   const validated = views.flatMap((view, index) => {
     try {
       const id = idOf(view?.id, `views[${index}]/id`);
@@ -318,7 +323,7 @@ export function validateDiagramInput(input, context) {
       if (!DIAGRAM_TYPES.includes(view.diagram?.type)) {
         fail(`diagram.type 必须是 ${DIAGRAM_TYPES.join(' / ')}，与视图的 type 一致`, `${at}/diagram`);
       }
-      const spec = validateDiagram(view.diagram, context, at);
+      const spec = validateDiagram(view.diagram, cached, at);
       if (spec.type !== view.type) fail(`diagram.type（${spec.type}）与视图 type（${view.type}）不一致`, `${at}/diagram`);
       return [{ id, type: view.type, title: viewTitle, caption, spec }];
     } catch (error) {
@@ -345,20 +350,22 @@ export function diagramChanges(spec) {
   const nodes = Array.isArray(spec?.nodes) ? spec.nodes : [];
   const edges = Array.isArray(spec?.edges) ? spec.edges : [];
   const labelOf = new Map(nodes.filter((node) => typeof node?.id === 'string').map((node) => [node.id, node.label]));
+  // One rule for both the filter and the row: a usable integer line wins the head side,
+  // otherwise a usable baseLine. Restored specs may carry null or fractional values.
+  const lineOf = (evidence) => {
+    if (Number.isInteger(evidence.line) && evidence.line >= 1) return { line: evidence.line, side: 'head' };
+    if (Number.isInteger(evidence.baseLine) && evidence.baseLine >= 1) return { line: evidence.baseLine, side: 'base' };
+    return null;
+  };
   const changed = (element) => element !== null && typeof element === 'object'
     && typeof element.change === 'string' && element.change !== ''
     && element.evidence !== null && typeof element.evidence === 'object'
     && typeof element.evidence.path === 'string' && element.evidence.path !== ''
-    && Number.isInteger(element.evidence.line ?? element.evidence.baseLine)
-    && (element.evidence.line ?? element.evidence.baseLine) >= 1;
-  const row = (subject, nodeId, element) => ({
-    subject,
-    nodeId,
-    change: element.change,
-    path: element.evidence.path,
-    line: element.evidence.line ?? element.evidence.baseLine,
-    side: element.evidence.line === undefined ? 'base' : 'head',
-  });
+    && lineOf(element.evidence) !== null;
+  const row = (subject, nodeId, element) => {
+    const at = lineOf(element.evidence);
+    return { subject, nodeId, change: element.change, path: element.evidence.path, line: at.line, side: at.side };
+  };
   const rows = [];
   for (const node of nodes) {
     if (!changed(node) || typeof node.id !== 'string') continue;
@@ -366,6 +373,7 @@ export function diagramChanges(spec) {
   }
   for (const edge of edges) {
     if (!changed(edge)) continue;
+    if (typeof edge.from !== 'string' || edge.from === '' || typeof edge.to !== 'string' || edge.to === '') continue;
     rows.push(row(`${labelOf.get(edge.from) ?? edge.from} → ${labelOf.get(edge.to) ?? edge.to}`, null, edge));
   }
   return rows;
@@ -373,11 +381,13 @@ export function diagramChanges(spec) {
 
 /**
  * Whether the round's diagram requirement is met. Nothing planned counts as met; a planned
- * diagram is met once it was written, or judged not applicable, for this head.
+ * diagram is met once it was written, or judged not applicable, for this head. A diagram
+ * object without a gate is read as material, the same as `sanitizeDiagram`: "not enabled"
+ * is null, so a lost decision must not make the requirement disappear.
  */
 export function diagramSatisfied(diagram, headSha) {
   if (diagram === null || diagram === undefined) return true;
-  if (diagram.gate?.decision !== 'material') return true;
+  if (diagram.gate?.decision === 'immaterial') return true;
   if (diagram.status !== 'done' && diagram.status !== 'not-applicable') return false;
   return diagram.headSha === headSha;
 }

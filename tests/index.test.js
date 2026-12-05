@@ -2545,6 +2545,20 @@ test('serializeReview sends a null conclusionView until a snapshot is frozen', a
   }
 });
 
+test('a null round entry does not break the payload', async () => {
+  const plugin = await setup({
+    reviews: { 1: newShapeRecord({ rounds: [null] }) },
+  });
+  try {
+    const review = await plugin.review();
+    assert.equal(review.rounds.length, 1);
+    assert.deepEqual(review.rounds[0].snapshots, []);
+    assert.equal(review.diagram, null);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
 test('the PR-list verdict follows live findings, not the frozen snapshot', async () => {
   const liveFinding = { id: 'f-live', severity: 'suggest', file: 'src/a.js', line: 3, problem: '只是建议' };
   const frozenFinding = { id: 'f-frozen', severity: 'block', file: 'src/a.js', line: 3, problem: '冻结的阻塞' };
@@ -3201,7 +3215,7 @@ async function runRound(plugin, workspace, number = 1) {
   return plugin.waitFor(number, (review) => review.status !== 'reviewing', 8000);
 }
 
-test('the review agent writes the diagram and the payload carries derived changes', async () => {
+test('the review agent writes the diagram into the round', async () => {
   const workspace = await makeGitWorkspace();
   const plugin = await setup({
     reviewCoverageRetries: 0,
@@ -3226,7 +3240,7 @@ test('the review agent writes the diagram and the payload carries derived change
     assert.equal(done.diagram.summary, '结算改走账本');
     assert.equal(done.diagram.views[0].spec.nodes.length, 3);
     assert.equal(done.diagram.views[0].id, 'flow');
-    // The panel-side change list is derived at serialization; Task 10 wires it and asserts DIAGRAM_CHANGES.
+    // The derived change list is asserted where the payload is read; this test only covers the write.
     assert.ok(done.audit.some((entry) => entry.tool === 'review_update_diagram'));
   } finally {
     await plugin.dispose();
@@ -3312,6 +3326,39 @@ test('a stale revision and evidence outside the PR diff are both refused, then t
       outside.message,
       'views/flow/nodes[1]（ledger）：evidence.line 99 不在该文件 diff 的新侧 hunk 范围内（1–5）',
     );
+    assert.equal(done.diagram.status, 'done');
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('an oversized diagram submission is refused with a limit error, then a smaller one lands', async () => {
+  const workspace = await makeGitWorkspace();
+  const oversized = {};
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    fetch: diagramFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      const revision = revisionOf(await executeTool('review_get', {}, agent));
+      try {
+        await executeTool('review_update_diagram', {
+          revision,
+          applicable: true,
+          title: 't',
+          summary: 'x'.repeat(41000),
+          views: DIAGRAM_VIEWS,
+        }, agent);
+      } catch (error) {
+        oversized.message = error.message;
+      }
+      await executeTool('review_update_diagram', { revision, applicable: true, title: '账本接入', views: DIAGRAM_VIEWS }, agent);
+    },
+  });
+  try {
+    const done = await runRound(plugin, workspace);
+    assert.match(String(oversized.message), /变更图超过 40000 字符/);
     assert.equal(done.diagram.status, 'done');
   } finally {
     await plugin.dispose();

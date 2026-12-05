@@ -426,11 +426,14 @@ export function createReviewRunner({ ctx, settings, record, selection, cwd, anal
         sections = missingSectionsOf(record, beforeReportAt, beforeConclusionAt, headSha);
       }
       const complete = files.length === 0 && sections.length === 0;
+      const gaps = [];
+      if (files.length > 0) gaps.push(`${files.length} 个文件未写分析`);
+      if (sections.length > 0) gaps.push(`${sections.join('、')}未写回`);
       finish(
         complete ? 'done' : 'incomplete',
         files,
         sections,
-        complete ? null : `审查未完成：${files.length} 个文件、${sections.length} 个收口项缺失`,
+        complete ? null : `审查未完成：${gaps.join('，')}`,
       );
     } catch (error) {
       finish('error', activeRun?.missingFiles ?? [], activeRun?.missingSections ?? [], error instanceof Error ? error.message : String(error));

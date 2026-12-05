@@ -107,6 +107,7 @@ The file is a top-level YAML array. Keep one entry for this row; `dsh plugin add
     pollSeconds: 60
     autoReview: true
     autoAnalyze: true
+    autoDiagram: true
     commentLanguage: zh
     provider: ''
     model: ''
@@ -209,6 +210,7 @@ export CODEUP_TOKEN=...    # Codeup (YUNXIAO_TOKEN works too)
     pollSeconds: 60
     autoReview: true
     autoAnalyze: true
+    autoDiagram: true
     commentLanguage: zh
     provider: ''
     model: ''
@@ -229,6 +231,7 @@ export CODEUP_TOKEN=...    # Codeup (YUNXIAO_TOKEN works too)
     pollSeconds: 60
     autoReview: true
     autoAnalyze: true
+    autoDiagram: true
     commentLanguage: en
     provider: ''
     model: ''
@@ -249,6 +252,7 @@ export CODEUP_TOKEN=...    # Codeup (YUNXIAO_TOKEN works too)
     pollSeconds: 60
     autoReview: true
     autoAnalyze: true
+    autoDiagram: true
     commentLanguage: en
     provider: ''
     model: ''
@@ -273,6 +277,7 @@ This example targets `gitlab.com`; a self-hosted GitLab origin is not detected a
     pollSeconds: 60
     autoReview: true
     autoAnalyze: true
+    autoDiagram: true
     commentLanguage: zh
     provider: ''
     model: ''

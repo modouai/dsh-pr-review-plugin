@@ -107,6 +107,7 @@ dsh --profile <name>
     pollSeconds: 60
     autoReview: true
     autoAnalyze: true
+    autoDiagram: true
     commentLanguage: zh
     provider: ''
     model: ''
@@ -209,6 +210,7 @@ export CODEUP_TOKEN=...    # Codeup（也认 YUNXIAO_TOKEN）
     pollSeconds: 60
     autoReview: true
     autoAnalyze: true
+    autoDiagram: true
     commentLanguage: zh
     provider: ''
     model: ''
@@ -229,6 +231,7 @@ export CODEUP_TOKEN=...    # Codeup（也认 YUNXIAO_TOKEN）
     pollSeconds: 60
     autoReview: true
     autoAnalyze: true
+    autoDiagram: true
     commentLanguage: en
     provider: ''
     model: ''
@@ -249,6 +252,7 @@ export CODEUP_TOKEN=...    # Codeup（也认 YUNXIAO_TOKEN）
     pollSeconds: 60
     autoReview: true
     autoAnalyze: true
+    autoDiagram: true
     commentLanguage: en
     provider: ''
     model: ''
@@ -273,6 +277,7 @@ export CODEUP_TOKEN=...    # Codeup（也认 YUNXIAO_TOKEN）
     pollSeconds: 60
     autoReview: true
     autoAnalyze: true
+    autoDiagram: true
     commentLanguage: zh
     provider: ''
     model: ''

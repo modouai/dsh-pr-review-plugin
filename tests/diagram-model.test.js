@@ -314,6 +314,18 @@ test('validateDiagram rejects structural mistakes', () => {
   );
 });
 
+test('validateDiagram enforces the remaining shape limits', () => {
+  const spec = architectureSpec();
+  const node = spec.nodes[0];
+  invalid({ ...spec, edges: Array.from({ length: 49 }, () => ({ from: 'checkout', to: 'orders' })) }, /边不能超过 48 条/);
+  invalid({ ...spec, groups: Array.from({ length: 7 }, (_, index) => ({ id: `g${index}`, label: 'G' })) }, /groups 不能超过 6 个/);
+  invalid({ ...spec, groups: [{ id: 'prod', label: 'P' }, { id: 'prod', label: 'Q' }] }, /group id 重复：prod/);
+  invalid({ ...spec, nodes: [{ ...node, id: '1bad' }] }, /id 必须以字母开头/);
+  invalid({ ...spec, nodes: [{ ...node, label: 'x'.repeat(61) }] }, /label 超过 60 字/);
+  invalid({ ...spec, edges: [{ from: 'checkout', to: 'orders', label: 'x'.repeat(41) }] }, /label 超过 40 字/);
+  invalid({ ...spec, nodes: [{ ...node, note: 'x'.repeat(301) }] }, /note 超过 300 字/);
+});
+
 test('sequence allows self calls and kinds; other types allow no groups', () => {
   const sequence = {
     type: 'sequence',
@@ -545,8 +557,32 @@ test('diagramChanges skips malformed elements instead of throwing', () => {
   assert.deepEqual(diagramChanges({ nodes: [{ id: 'a', label: 'A', change: 'added', evidence: { path: 'src/ledger.ts' } }], edges: [] }), []);
 });
 
+test('diagramChanges reads the side from the evidence field that holds the usable line', () => {
+  const base = { id: 'a', label: 'A', change: 'added' };
+  const expected = [{ subject: 'A', nodeId: 'a', change: 'added', path: 'src/a.ts', line: 3, side: 'base' }];
+  assert.deepEqual(
+    diagramChanges({ nodes: [{ ...base, evidence: { path: 'src/a.ts', line: null, baseLine: 3 } }], edges: [] }),
+    expected,
+  );
+  assert.deepEqual(
+    diagramChanges({ nodes: [{ ...base, evidence: { path: 'src/a.ts', line: 0, baseLine: 3 } }], edges: [] }),
+    expected,
+  );
+});
+
+test('diagramChanges skips an edge whose endpoints are gone', () => {
+  assert.deepEqual(
+    diagramChanges({ nodes: [], edges: [{ change: 'added', evidence: { path: 'p', line: 1 } }] }),
+    [],
+  );
+  assert.deepEqual(
+    diagramChanges({ nodes: [], edges: [{ from: 'a', to: 7, change: 'added', evidence: { path: 'p', line: 1 } }] }),
+    [],
+  );
+});
+
 test('diagramSatisfied stays unmet for a malformed planned diagram', () => {
-  assert.equal(diagramSatisfied({}, 'abc'), true, 'no gate means nothing was planned');
+  assert.equal(diagramSatisfied({}, 'abc'), false, 'a missing gate reads as material');
   assert.equal(diagramSatisfied({ gate: { decision: 'material' }, status: 'weird' }, 'abc'), false);
   assert.equal(diagramSatisfied({ gate: { decision: 'material' }, status: 'done' }, 'abc'), false);
 });
