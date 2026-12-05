@@ -157,7 +157,7 @@ interface DiagramSpec {
 
 | 门槛 | `diagramSection` |
 |---|---|
-| `material` | 第 7 步「写完结论后产出变更图：按下面的出图规范选 1–3 张视图，基于已读代码（必要时补读调用方）用 `review_update_diagram` 提交。读完代码确实没有值得画的结构性变化，就提交 `applicable: false` 并写明理由。」，后接规范片段全文 |
+| `material` | 第 7 步「写完结论后产出变更图：门槛已判定本轮为实质改动，默认应当出图。按下面的出图规范选 1–3 张视图，基于已读代码（必要时补读调用方）用 `review_update_diagram` 提交。只有读完相关代码后确认调用关系、数据结构和流程顺序都没有结构性变化，才提交 `applicable: false`，并在理由里写明核对过哪些文件。」，后接规范片段全文；同轮重试且图已完成时换成一句「变更图已写回或已判定不适用，本轮不需要再调用 `review_update_diagram`。」 |
 | `immaterial` | 一句说明：本轮不产出变更图，改动不满足出图门槛（原因），不需要调用 `review_update_diagram` |
 | 未启用（`diagram` 为 `null`） | 空 |
 
@@ -226,7 +226,7 @@ interface DiagramSpec {
 
 - `missingSectionsOf` 在 `gate.decision === 'material'` 且未满足时加入「变更图（review_update_diagram）」。
 - 满足：`status` 是 `done` 或 `not-applicable`，且 `headSha` 等于本轮 head。
-- 缺口 follow-up 沿用现有循环与 `reviewCoverageRetries`；`gapPrompt` 对变更图追加一句：调用 `review_update_diagram` 提交，确实没有结构性变化就提交 `applicable: false` 并写理由。
+- 缺口 follow-up 沿用现有循环与 `reviewCoverageRetries`；`gapPrompt` 对变更图追加一段：调用 `review_update_diagram` 提交，确实没有结构性变化就提交 `applicable: false` 并写理由，并把出图规范片段重贴一次（规范在首条任务消息里，是最可能被上下文压缩掉的内容）。
 - 次数用完仍缺 → 本轮 `incomplete`，`run.missingSections` 含变更图，错误文案「审查未完成：…变更图未写回」。与报告、结论同一规则，不开例外。
 - 同轮重试：同一 head 已完成的图沿用，不重写。
 - 新 head：开新轮，重新过门槛。

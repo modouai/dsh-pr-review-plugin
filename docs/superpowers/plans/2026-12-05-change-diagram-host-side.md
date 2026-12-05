@@ -2970,6 +2970,177 @@ git commit -m "feat(runner): make the planned diagram part of round completion" 
 
 ---
 
+### Task 8 修订：质量审查后的修正
+
+质量审查确认完成判定没有静默放行的路径、取消和同轮重试的语义都对。要修的是变更图缺口 follow-up 的健壮性，以及同轮重试消息里的一处自相矛盾。
+
+**Files:**
+- Modify: `review-runner.js`
+- Modify: `tests/review-runner.test.js`
+
+改了什么：
+
+- 缺口 follow-up 在缺变更图时重贴出图规范。原来只给了一个指针，而规范在首条任务消息里，是整个上下文里最可能被压缩的部分；follow-up 是最近的内容，重贴一次最稳。`!analyze` 分支的 follow-up 同样处理。
+- 同轮重试且图已完成时，第 7 步改成「变更图已写回或已判定不适用，本轮不需要再调用 `review_update_diagram`。」，覆盖率要求也不再加出图那句；原来那条「变更图已存在，不要重写。」的重试说明去掉——两句话相隔五千字符并存，模型最后读到的是「要求写回」。
+- 第 7 步主体措辞收紧：门槛已判定实质改动，默认应当出图；`applicable: false` 只留给读码后确认没有结构性变化的情况，并要求理由里写明核对过哪些文件。
+- 重试说明的「上次未完成」补上上次缺的收口项（原来只列文件，上次缺的是变更图时会显示「无」）。
+- `diagramPending(record)` 提取成小函数，任务消息、覆盖率要求和缺口提示共用。
+
+- [ ] **Step 1: 改测试**
+
+(a)「a planned diagram that is never written leaves the round incomplete」里，`assert.match(prompts[1], /review_update_diagram/);` 后面加一行：
+
+```js
+  assert.match(prompts[1], /## 出图规范/);
+```
+
+(b)「a same-round retry keeps an existing diagram and says so」的两条断言换成：
+
+```js
+  assert.match(prompt, /变更图已写回或已判定不适用/);
+  assert.doesNotMatch(prompt, /## 出图规范/);
+```
+
+(c) 文件末尾追加两个测试：
+
+```js
+test('a diagram-only gap gets follow-ups in the sections-only branch too', async () => {
+  const record = fakeRecord(['src/a.js']);
+  planDiagram(record);
+  const prompts = [];
+  const ctx = fakeCtx((message) => { prompts.push(message.content[0].text); completeReview(record); });
+  await runnerFor(record, ctx, { reviewCoverageRetries: 1 }, { analyze: false }).start();
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1], /## 出图规范/);
+  assert.equal(record.run.status, 'incomplete');
+  assert.deepEqual(record.run.missingSections, ['变更图（review_update_diagram）']);
+  assert.match(record.run.error, /变更图（review_update_diagram）未写回/);
+});
+
+test('a diagram written during a gap follow-up completes the round', async () => {
+  const record = fakeRecord(['src/a.js']);
+  planDiagram(record);
+  let calls = 0;
+  const ctx = fakeCtx(() => {
+    calls += 1;
+    record.analyses.set('src/a.js', { status: 'done', updatedAt: Date.now() });
+    if (calls > 1) record.rounds[0].diagram.status = 'done';
+    completeReview(record);
+  });
+  await runnerFor(record, ctx, { reviewCoverageRetries: 1 }).start();
+  assert.equal(record.run.status, 'done');
+  assert.deepEqual(record.run.missingSections, []);
+});
+```
+
+- [ ] **Step 2: 跑测试，确认失败**
+
+Run: `node --test tests/review-runner.test.js`
+Expected: FAIL。(a) 的规范断言与 (c) 的两个测试失败；同轮重试那条现在的消息里还没有「变更图已写回或已判定不适用」。
+
+- [ ] **Step 3: 改 runner**
+
+把 `currentDiagram`、`diagramSectionOf` 这一块整体换成：
+
+```js
+function currentDiagram(record) {
+  const diagram = record.rounds?.[record.rounds.length - 1]?.diagram;
+  return diagram === null || diagram === undefined ? null : diagram;
+}
+
+/** Whether this round still owes a diagram: planned, material, and not written for this head. */
+function diagramPending(record) {
+  const diagram = currentDiagram(record);
+  if (diagram === null || diagram.gate?.decision !== 'material') return false;
+  return !diagramSatisfied(diagram, record.headSha ?? record.pull?.headSha ?? '');
+}
+
+/** The diagram part of the task message: step 7 plus the rules, or why there is no diagram. */
+function diagramSectionOf(record) {
+  const diagram = currentDiagram(record);
+  if (diagram === null) return '';
+  if (diagram.gate?.decision !== 'material') {
+    const reasons = (diagram.gate?.reasons ?? []).join('、');
+    return `本轮不产出变更图：改动不满足出图门槛（${reasons}），不需要调用 \`review_update_diagram\`。`;
+  }
+  if (!diagramPending(record)) {
+    return '7. 变更图已写回或已判定不适用，本轮不需要再调用 `review_update_diagram`。';
+  }
+  return [
+    '7. 写完结论后产出变更图：门槛已判定本轮为实质改动，默认应当出图。按下面的出图规范选 1–3 张视图，基于已读代码（必要时补读调用方）用 `review_update_diagram` 提交。只有读完相关代码后确认调用关系、数据结构和流程顺序都没有结构性变化，才提交 `applicable: false`，并在理由里写明核对过哪些文件。',
+    '',
+    fragment('diagram-rules'),
+  ].join('\n');
+}
+```
+
+把 `taskPrompt` 里 `coverageRequirement` 数组的第二项：
+
+```js
+      currentDiagram(record)?.gate?.decision === 'material' ? '本轮还要求 `review_update_diagram` 写回变更图。' : '',
+```
+
+改成：
+
+```js
+      diagramPending(record) ? '本轮还要求 `review_update_diagram` 写回变更图。' : '',
+```
+
+`gapPrompt` 的签名和变更图那一段换成：
+
+```js
+function gapPrompt(files, sections, failed = [], diagramRules = '') {
+```
+
+```js
+  if (sections.length > 0) {
+    lines.push('本轮终稿还缺少：');
+    for (const item of sections) lines.push(`- ${item}`);
+    if (sections.some((item) => item.startsWith('变更图'))) {
+      lines.push('变更图：按下面的出图规范，用 `review_update_diagram` 提交；确实没有结构性变化就提交 `applicable: false` 并写理由。');
+      if (diagramRules !== '') lines.push('', diagramRules);
+    }
+```
+
+两处 `gapPrompt` 调用改成：
+
+```js
+          agent.followup(userMessage(gapPrompt([], sections, [], diagramPending(record) ? fragment('diagram-rules') : '')));
+```
+
+```js
+        agent.followup(userMessage(gapPrompt(files, sections, failedFilesOf(record), diagramPending(record) ? fragment('diagram-rules') : '')));
+```
+
+`start()` 里同轮重试说明那一段换成：
+
+```js
+        const previousMissing = Array.isArray(previousRun.missingFiles) ? previousRun.missingFiles : [];
+        const previousSections = Array.isArray(previousRun.missingSections) ? previousRun.missingSections : [];
+        retryNote = [
+          `本轮是同一轮重试：以下 ${reusedFiles.length} 个文件的分析会沿用，不要重复分析：${reusedFiles.length > 0 ? reusedFiles.join('、') : '无'}。`,
+          `上次未完成：${[...previousMissing, ...previousSections].join('、') || '无'}。只补缺口，并重新写 report/conclusion（本轮必须重新写，不能沿用上次时间戳）。`,
+        ].join('\n');
+```
+
+（原来紧跟的 `const planned = currentDiagram(record); if (…) retryNote += '\n变更图已存在，不要重写。';` 两行连同 `planned` 变量一起删掉。）
+
+- [ ] **Step 4: 跑测试，确认通过**
+
+Run: `node --test tests/review-runner.test.js`
+Expected: PASS，33 个测试。
+
+再跑全量：`node scripts/stamp.js --check && node --test tests/*.test.js`，Expected: 全部通过，298 个。
+
+- [ ] **Step 5: Commit**
+
+```sh
+git add review-runner.js tests/review-runner.test.js
+git commit -m "fix(runner): keep the diagram rules in reach when a round retries" -m "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
+```
+
+---
+
 ### Task 9: 工具 `review_update_diagram`
 
 **Files:**
