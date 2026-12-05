@@ -3552,6 +3552,35 @@ Task 3 复核留下的三条，也顺手收掉。
   assert.deepEqual(diagramChanges({ nodes: [{ id: 'a', label: 'A', change: 'added', evidence: { path: 'src/ledger.ts' } }], edges: [] }), []);
 ```
 
+`diagram-model.js` 的 `sanitizeDiagram` 里，状态是 `error` 却没有字符串 `error` 时给一句兜底文案（面板显示的是 `error` 的摘要）。把：
+
+```js
+  const knownStatus = DIAGRAM_STATUSES.includes(raw.status);
+  let status = knownStatus ? raw.status : 'error';
+  let error = typeof raw.error === 'string' ? raw.error : (knownStatus ? null : '变更图状态未知');
+```
+
+改成：
+
+```js
+  const knownStatus = DIAGRAM_STATUSES.includes(raw.status);
+  let status = knownStatus ? raw.status : 'error';
+  // An error state always carries something to show: the stored text, or a fallback line.
+  let error = typeof raw.error === 'string' ? raw.error : (knownStatus ? null : '变更图状态未知');
+  if (status === 'error' && error === null) error = '变更图生成失败，原因未记录';
+```
+
+`tests/diagram-model.test.js` 的「sanitizeDiagram keeps a sound diagram…」末尾（最后的 `});` 之前）补三条：
+
+```js
+  assert.equal(sanitizeDiagram({ ...stored, status: 'error' }).error, '变更图生成失败，原因未记录');
+  // A sound view with a lost gate still satisfies the requirement once it was written for this head.
+  assert.equal(diagramSatisfied(sanitizeDiagram({ ...stored, gate: undefined }), 'abc'), true);
+  // A broken view does not reserve its id: a sound view with the same id later is kept.
+  const shadowed = sanitizeDiagram({ ...stored, views: [{ ...sound, spec: null }, sound] });
+  assert.deepEqual(shadowed.views.map((view) => view.id), ['flow']);
+```
+
 Run: `node --test tests/diagram-model.test.js`
 Expected: PASS，仍是 37 个测试（用例加在已有测试里）。
 
