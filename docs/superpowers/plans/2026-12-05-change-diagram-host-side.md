@@ -3313,7 +3313,7 @@ test('a stale revision and evidence outside the PR diff are both refused, then t
 
 test('only the running review agent may write the diagram, and only when planned', async () => {
   const workspace = await makeGitWorkspace();
-  let unplanned = null;
+  const unplanned = {};
   const plugin = await setup({
     reviewCoverageRetries: 0,
     fetch: agentFetch(workspace.headSha),
@@ -3364,7 +3364,7 @@ Expected: FAIL。新测试里 `review_update_diagram` 报 `tool review_update_di
     if (sessionId !== '' && agentReviewBinding.has(sessionId)) {
       throw toolError(TOOL_ERROR.conflict, '该审查会话已被新一轮替换或已结束，不能再写入；请使用当前审查会话。');
     }
-    throw toolError(TOOL_ERROR.conflict, '变更图只能在审查轮次内由审查 Agent 写入。');
+    throw toolError(TOOL_ERROR.conflict, '变更图只能由审查 Agent 写入，且须在本轮审查轮次内。');
   }
 
 ```
