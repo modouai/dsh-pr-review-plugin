@@ -3698,13 +3698,15 @@ git commit -m "feat(review): persist and serve the round's change diagram" -m "C
 **Files:**
 - Modify: `README.md`、`README.zh-CN.md`（只在「对话工具」清单里加一行）
 - Modify: `docs/superpowers/specs/2026-12-05-overview-change-diagram-design.md`（措辞、已知局限、状态行）
-- Modify: `diagram-model.js`（一处报错文案）
-- Modify: `tests/diagram-model.test.js`（补归类和证据的用例，改两条断言）
+- Modify: `diagram-model.js`、`tests/diagram-model.test.js`（报错文案与用例）
+- Modify: `prompts/fragments/diagram-rules.md`（三处措辞）
+- Modify: `index.js`、`tests/index.test.js`（`gate.forced`、import 注释、两个测试）
+- Modify: `review-runner.js`（`gapPrompt` 的排序与一处注释）
 
 - [ ] **Step 1: 全量测试**
 
 Run: `node scripts/stamp.js --check && node --test tests/*.test.js`
-Expected: 全部 PASS，`fail 0`。测试数应是基线的 248 加上新增的 37 + 8 + 11 个，共 304 个。
+Expected: 全部 PASS，`fail 0`，当前 306 个；本任务补充完之后是 308 个。
 
 - [ ] **Step 2: README 的工具清单**
 
@@ -3785,7 +3787,7 @@ Task 1 复核留下的几条小的，顺手收掉。
 ```
 
 Run: `node --test tests/diagram-model.test.js`
-Expected: PASS，仍是 10 个测试（用例加在已有测试里）。
+Expected: PASS，仍是 37 个测试（用例加在已有测试里）。
 
 设计文档 §5 的类别表，「仓库根的 `test_*`」改成「任意目录下的 `test_*`」；`*_test.*` / `*_spec.*` 改成 `*_test.*` / `*_spec.*` / `*_test_*` / `*_spec_*`，与实现一致。
 
@@ -4059,6 +4061,8 @@ test('diagram writes reject a verdict-worded reason, too many views, and a stale
 Run: `node --test tests/index.test.js`
 Expected: PASS，80 个测试。
 
+`review-runner.js` 的 `gapPrompt` 里，把 revision 提醒挪到规范块之前，让规范块收尾（模型对结尾的指令最敏感）。把：
+
 ```js
     if (sections.some((item) => item.startsWith('变更图'))) {
       lines.push('变更图：按下面的出图规范，用 `review_update_diagram` 提交；确实没有结构性变化就提交 `applicable: false` 并写理由。');
@@ -4085,6 +4089,9 @@ Expected: PASS，80 个测试。
 
 Run: `node --test tests/review-runner.test.js`
 Expected: PASS，33 个测试。
+
+Run: `node scripts/stamp.js --check && node --test tests/*.test.js`
+Expected: 全部通过，308 个。
 
 Run: `node --test tests/diagram-model.test.js`
 Expected: PASS，仍是 37 个测试（用例加在已有测试里）。
