@@ -1688,6 +1688,7 @@ Expected: FAIL。runner 的新测试里，「step 7」「incomplete」「retry k
 
 ```
 6. 调用 `review_update_conclusion`（`number: {{pullNumber}}`）写最终判断（summary / nextSteps / 可选 entries / resolutions）。首次写结论必须带 summary。
+
 {{diagramSection}}
 
 覆盖率要求：{{coverageRequirement}}
@@ -2450,11 +2451,67 @@ Expected: 全部 PASS，`fail 0`。测试数应是基线的 248 加上新增的 
 The change diagram (`review_update_diagram`) is written only when the review agent's task asks for one: only material changes get a diagram, and every changed element must point at a line the PR diff actually shows. The overview's diagram section arrives in phase 2; this phase only serves the data.
 ```
 
-- [ ] **Step 3: spec 的状态行**
+- [ ] **Step 3: spec 的几处措辞**
+
+Task 0 的质量审查指出的几处，顺手改掉。都在 `docs/superpowers/specs/2026-12-05-overview-change-diagram-design.md`。
+
+§7.1 的代码示意里，`6. 调用 \`review_update_conclusion\`…` 和 `{{diagramSection}}` 之间加一个空行（和 Task 8 实际写进模板的一致）。
+
+§7.1 表格的 `immaterial` 行，把转述改成原样引用：
+
+```
+| `immaterial` | 一句说明：本轮不产出变更图，改动不满足出图门槛（原因），不需要调用 `review_update_diagram` |
+```
+
+改成：
+
+```
+| `immaterial` | 「本轮不产出变更图：改动不满足出图门槛（原因），不需要调用 `review_update_diagram`。」 |
+```
+
+§7.2 第一条，把「（英文按大写原样匹配）」从提示词内容的列表里拿掉，因为那句是规则而不是要写进提示词的文字：
+
+```
+不是风险判定；`SAFE`、`LOW RISK`、`MERGEABLE`、`NO IMPACT`、`VERIFIED PR`（英文按大写原样匹配）、可以合并、可合并、无风险、没有影响，这些字样会被拒绝。
+```
+
+改成：
+
+```
+不是风险判定；`SAFE`、`LOW RISK`、`MERGEABLE`、`NO IMPACT`、`VERIFIED PR`、可以合并、可合并、无风险、没有影响，这些字样会被拒绝。
+```
+
+匹配规则挪到 §7.4 的校验内容里，把：
+
+```
+- 判定字样：任何文本字段命中即拒绝。
+```
+
+改成：
+
+```
+- 判定字样：任何文本字段命中即拒绝。英文按大写原样匹配，中文按子串匹配。
+```
+
+§14 的测试策略，把：
+
+```
+- `tests/review-runner.test.js`：两种门槛下的任务消息；
+```
+
+改成：
+
+```
+- `tests/review-runner.test.js`：material / immaterial / 未启用三种情况下的任务消息；
+```
+
+§16「轮次变长」那一条里的「阶段 0 记录耗时增量」改成「探针记录耗时增量」。
+
+- [ ] **Step 4: spec 的状态行**
 
 把 `状态：设计草案，待评审` 改成 `状态：阶段 1 已实现，待实机探针`。
 
-- [ ] **Step 4: Commit**
+- [ ] **Step 5: Commit**
 
 ```sh
 git add README.md README.zh-CN.md docs/superpowers/specs/2026-12-05-overview-change-diagram-design.md
