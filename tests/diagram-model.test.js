@@ -9,6 +9,7 @@ import { readFileSync } from 'node:fs';
 
 import { assessMateriality, classifyPath } from '../diagram-model.js';
 import { diffHunkRanges, parseDiff } from '../diff.js';
+import { unifiedDiffFromFiles } from '../provider-common.js';
 
 test('the package ships the diagram model', () => {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
@@ -191,4 +192,31 @@ test('diffHunkRanges reads several hunks and a count of one', () => {
   const text = '@@ -1 +1 @@\n-a\n+b\n context\n@@ -40,6 +41,7 @@\n+x\n context\n';
   assert.deepEqual(diffHunkRanges(text), { head: [[1, 1], [41, 47]], base: [[1, 1], [40, 45]] });
   assert.deepEqual(diffHunkRanges(''), { head: [], base: [] });
+});
+
+test('diffHunkRanges ignores body lines that only look like a hunk header', () => {
+  const text = '@@ -1,3 +1,4 @@\n+@@ -9,9 +9,9 @@\n-@@ -8,8 +8,8 @@\n @@ -7,7 +7,7 @@\n';
+  assert.deepEqual(diffHunkRanges(text), { head: [[1, 4]], base: [[1, 3]] });
+});
+
+test('diffHunkRanges yields nothing for combined diffs and malformed headers', () => {
+  assert.deepEqual(diffHunkRanges('@@@ -1,2 -1,2 +1,3 @@@\n'), { head: [], base: [] });
+  assert.deepEqual(diffHunkRanges('@@ -a,b +c,d @@\n@@ -1,2 +1,2 @@\n'), { head: [[1, 2]], base: [[1, 2]] });
+  assert.deepEqual(diffHunkRanges(null), { head: [], base: [] });
+  // An omitted count means 1, on either side; a CRLF header still parses.
+  assert.deepEqual(diffHunkRanges('@@ -5 +5,2 @@\n'), { head: [[5, 6]], base: [[5, 5]] });
+  assert.deepEqual(diffHunkRanges('@@ -10,4 +10,5 @@\r\n+a\r\n'), { head: [[10, 14]], base: [[10, 13]] });
+});
+
+test('diffHunkRanges reads a diff rebuilt from per-file patches', () => {
+  // GitLab, Gitee and Codeup deliver per-file patches; the host rebuilds one unified diff.
+  const files = parseDiff(unifiedDiffFromFiles([
+    {
+      path: 'src/checkout.ts',
+      previousPath: '',
+      status: 'modified',
+      patch: '@@ -10,4 +10,5 @@ export async function checkout(order) {\n   const total = sum(order);\n+  const entry = await ledger.append(order);\n',
+    },
+  ]));
+  assert.deepEqual(diffHunkRanges(files.get('src/checkout.ts').text), { head: [[10, 14]], base: [[10, 13]] });
 });

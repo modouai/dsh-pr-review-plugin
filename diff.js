@@ -92,7 +92,9 @@ export function diffExcerpts(diffFiles, order, maxCharsPerFile, totalBudget) {
 
 /**
  * New-side (`head`) and old-side (`base`) line ranges a unified diff shows, one range per
- * hunk. A side with zero lines in a hunk yields no range for it.
+ * hunk. Ranges are inclusive `[first, last]`; an omitted count means 1. A side with zero
+ * lines in a hunk yields no range for it, and lines that only start like a hunk header
+ * (combined diffs, malformed counts) yield nothing rather than a wrong range.
  */
 export function diffHunkRanges(diffText) {
   const head = [];
