@@ -204,7 +204,8 @@ test('the task prompt asks the reviewer to reproduce before reporting a block', 
   });
   await runnerFor(record, ctx).start();
   assert.match(prompts[0], /报 block 前先复现/);
-  assert.match(prompts[0], /没读测试前不要断言「测试覆盖不到」/);
+  assert.match(prompts[0], /review_run_tests/);
+  assert.match(prompts[0], /不要声称「测试覆盖不到」/);
 });
 
 test('the task prompt asks for a readable logic narrative', async () => {
