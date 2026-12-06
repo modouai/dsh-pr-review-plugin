@@ -26,6 +26,7 @@ const EXPORT_MARKER = "    return {\n      inject: ['slots'],\n      apply(ctx) 
 const EXPOSED = [
   'DICT',
   'layoutDiagram',
+  'DiagramCanvas',
   'CSS',
   'api',
   'OverviewPage',
@@ -3443,6 +3444,7 @@ test('layoutDiagram layers architecture nodes and keeps them apart', () => {
   }
   assert.equal(layout.edges.length, 2);
   assert.ok(layout.edges.every((edge) => edge.path.startsWith('M ')));
+  assert.match(layout.edges[0].path, / C /, 'a forward edge is a bezier');
 });
 
 test('layoutDiagram lays sequence participants in a row and messages top-down', () => {
@@ -3472,6 +3474,34 @@ test('layoutDiagram grids erd cards to the container width', () => {
   assert.match(layout.edges[0].path, /L /);
 });
 
+test('layoutDiagram ignores dangling edges and survives a cycle', () => {
+  const { parts } = loadClient();
+  const measure = (value) => String(value).length * 8;
+  const dangling = plain(parts.layoutDiagram('architecture', {
+    nodes: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }],
+    edges: [{ from: 'a', to: 'nope' }, { from: 'a', to: 'b' }],
+  }, measure));
+  assert.equal(dangling.edges.length, 1);
+  const cycle = plain(parts.layoutDiagram('architecture', {
+    nodes: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }],
+    edges: [{ from: 'a', to: 'b' }, { from: 'b', to: 'a' }],
+  }, measure));
+  assert.equal(cycle.nodes.length, 2);
+  assert.equal(cycle.edges.length, 2);
+});
+
+test('layoutDiagram attaches erd edges to the card border', () => {
+  const { parts } = loadClient();
+  const layout = plain(parts.layoutDiagram('erd', {
+    nodes: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }],
+    edges: [{ from: 'a', to: 'b' }],
+  }, (value) => String(value).length * 8, 640));
+  const from = layout.nodes[0];
+  const edge = layout.edges[0];
+  assert.equal(edge.x1, from.x + from.width, 'the line leaves the right border');
+  assert.equal(edge.y1, from.y + from.height / 2, 'at the vertical centre');
+});
+
 test('layoutDiagram tolerates malformed specs', () => {
   const { parts } = loadClient();
   for (const type of ['architecture', 'sequence', 'erd']) {
@@ -3480,4 +3510,45 @@ test('layoutDiagram tolerates malformed specs', () => {
     assert.equal(layout.edges.length, 0);
     assert.ok(layout.width > 0 && layout.height > 0);
   }
+});
+
+test('DiagramCanvas dims everything but the focused node and its neighbours', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  const spec = {
+    nodes: [
+      { id: 'a', label: 'A', note: '改了入口', evidence: { path: 'src/a.ts', line: 3 } },
+      { id: 'b', label: 'B' },
+      { id: 'c', label: 'C' },
+    ],
+    edges: [{ from: 'a', to: 'b' }, { from: 'b', to: 'c' }],
+  };
+  const layout = plain(parts.layoutDiagram('architecture', spec, (value) => String(value).length * 8));
+  const opened = [];
+  const rendered = fake.render(fake.React.createElement(parts.DiagramCanvas, {
+    layout, focusedId: 'a', onFocus: () => {}, onOpenFile: (path, line) => opened.push([path, line]), t,
+  }));
+  const node = (id) => rendered.elements.find((element) => element.type === 'g' && element.props['data-node-id'] === id);
+  assert.equal(node('a').props['data-focused'], 'true');
+  assert.equal(node('b').props.className.includes('prr-dg-dim'), false);
+  assert.equal(node('c').props.className.includes('prr-dg-dim'), true);
+  assert.match(rendered.textOnly, /改了入口/);
+  rendered.elements.find((element) => element.type === 'button' && fake.textOf(element) === '打开 diff').props.onClick();
+  assert.deepEqual(opened, [['src/a.ts', 3]]);
+});
+
+test('DiagramCanvas opens base-side evidence without a line', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  const spec = {
+    nodes: [{ id: 'a', label: 'A', evidence: { path: 'src/a.ts', baseLine: 7 } }],
+    edges: [],
+  };
+  const layout = plain(parts.layoutDiagram('architecture', spec, (value) => String(value).length * 8));
+  const opened = [];
+  const rendered = fake.render(fake.React.createElement(parts.DiagramCanvas, {
+    layout, focusedId: 'a', onFocus: () => {}, onOpenFile: (path, line) => opened.push([path, line]), t,
+  }));
+  rendered.elements.find((element) => element.type === 'button' && fake.textOf(element) === '打开 diff').props.onClick();
+  assert.deepEqual(opened, [['src/a.ts', 0]]);
 });

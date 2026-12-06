@@ -94,7 +94,7 @@ window.__ModuleLoader__.load({
         const bend = Math.max(24, gapX / 2);
         const path = x2 >= x1 + 8
           ? `M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`
-          : `M ${x1} ${y1} C ${x1 + bend} ${Math.min(y1, y2) - 36}, ${x2 - bend} ${Math.min(y1, y2) - 36}, ${x2} ${y2}`;
+          : `M ${x1} ${y1} C ${x1 + bend} ${Math.min(y1, y2) - 60}, ${x2 - bend} ${Math.min(y1, y2) - 60}, ${x2} ${y2}`;
         return { ...edge, id: edgeId(edge, index), path, labelX: (x1 + x2) / 2, labelY: (y1 + y2) / 2 - 6 };
       }).filter(Boolean);
       const groups = (Array.isArray(spec?.groups) ? spec.groups : []).map((group) => {
@@ -121,22 +121,38 @@ window.__ModuleLoader__.load({
         ...node, x: margin + index * (nodeW + gapX), y: headY, width: nodeW, height: headH,
       }));
       const byId = new Map(nodes.map((node) => [node.id, node]));
-      const edges = (Array.isArray(spec?.edges) ? spec.edges : []).map((edge, index) => {
+      const sourceEdges = Array.isArray(spec?.edges) ? spec.edges : [];
+      const edges = [];
+      for (const [index, edge] of sourceEdges.entries()) {
         const from = byId.get(edge.from);
         const to = byId.get(edge.to);
-        if (from === undefined || to === undefined) return null;
-        const y = headY + headH + 30 + index * rowH;
+        if (from === undefined || to === undefined) continue;
+        const row = edges.length;
+        const y = headY + headH + 30 + row * rowH;
         if (from === to) {
           const x = from.x + from.width / 2;
-          return { ...edge, id: edgeId(edge, index), path: `M ${x} ${y} c 20 -24, 40 -24, 0 0`, labelX: x + 24, labelY: y - 12, y };
+          edges.push({ ...edge, id: edgeId(edge, index), path: `M ${x} ${y} c 20 -24, 40 -24, 0 0`, labelX: x + 24, labelY: y - 12, y });
+          continue;
         }
         const x1 = from.x + from.width / 2;
         const x2 = to.x + to.width / 2;
-        return { ...edge, id: edgeId(edge, index), path: `M ${x1} ${y} L ${x2} ${y}`, labelX: (x1 + x2) / 2, labelY: y - 6, y };
-      }).filter(Boolean);
+        edges.push({ ...edge, id: edgeId(edge, index), path: `M ${x1} ${y} L ${x2} ${y}`, labelX: (x1 + x2) / 2, labelY: y - 6, y });
+      }
       const width = margin * 2 + Math.max(0, nodes.length * nodeW + (nodes.length - 1) * gapX);
       const height = headY + headH + 30 + edges.length * rowH + margin;
       return { type: 'sequence', width, height, nodes, edges, groups: [] };
+    }
+
+    /** Where a centre-to-centre line leaves the card rectangle. */
+    function edgeAnchor(node, towardX, towardY) {
+      const cx = node.x + node.width / 2;
+      const cy = node.y + node.height / 2;
+      const dx = towardX - cx;
+      const dy = towardY - cy;
+      const sx = dx === 0 ? Infinity : (node.width / 2) / Math.abs(dx);
+      const sy = dy === 0 ? Infinity : (node.height / 2) / Math.abs(dy);
+      const scale = Math.min(sx, sy);
+      return [cx + dx * scale, cy + dy * scale];
     }
 
     /** ERD: entity cards on a grid whose column count follows the container width. */
@@ -162,12 +178,17 @@ window.__ModuleLoader__.load({
       const edges = (Array.isArray(spec?.edges) ? spec.edges : []).map((edge, index) => {
         const from = byId.get(edge.from);
         const to = byId.get(edge.to);
-        if (from === undefined || to === undefined) return null;
-        const x1 = from.x + from.width / 2;
-        const y1 = from.y + from.height / 2;
-        const x2 = to.x + to.width / 2;
-        const y2 = to.y + to.height / 2;
-        return { ...edge, id: edgeId(edge, index), path: `M ${x1} ${y1} L ${x2} ${y2}`, labelX: (x1 + x2) / 2, labelY: (y1 + y2) / 2 - 6 };
+        if (from === undefined || to === undefined || from === to) return null;
+        const [x1, y1] = edgeAnchor(from, to.x + to.width / 2, to.y + to.height / 2);
+        const [x2, y2] = edgeAnchor(to, from.x + from.width / 2, from.y + from.height / 2);
+        return {
+          ...edge,
+          id: edgeId(edge, index),
+          path: `M ${x1} ${y1} L ${x2} ${y2}`,
+          labelX: (x1 + x2) / 2,
+          labelY: (y1 + y2) / 2 - 6,
+          x1, y1, x2, y2,
+        };
       }).filter(Boolean);
       const rows = Math.ceil(Math.max(1, nodes.length) / columns);
       return {
@@ -187,6 +208,80 @@ window.__ModuleLoader__.load({
       return layoutArchitecture(spec, measure);
     }
 
-    return { layoutDiagram };
+    /** The SVG for one laid-out view. Focus dims everything but the node and its neighbours. */
+    function DiagramCanvas({ layout, focusedId = null, onFocus, onOpenFile, t, zoom = 1, pan = { x: 0, y: 0 } }) {
+      if (layout === null || layout === undefined) return null;
+      const focus = focusedId === null || focusedId === undefined ? null : focusedId;
+      const neighbour = new Set();
+      if (focus !== null) {
+        neighbour.add(focus);
+        for (const edge of layout.edges) {
+          if (edge.from === focus) neighbour.add(edge.to);
+          if (edge.to === focus) neighbour.add(edge.from);
+        }
+      }
+      const focusedNode = focus === null ? null : layout.nodes.find((node) => node.id === focus) ?? null;
+      return h('div', { className: 'prr-dg-canvas' },
+        h('svg', {
+          className: 'prr-dg-svg',
+          viewBox: `0 0 ${layout.width} ${layout.height}`,
+          width: '100%',
+          role: 'img',
+          'aria-label': t('diagramTitle'),
+        },
+        h('defs', null,
+          h('marker', {
+            id: 'prr-dg-arrow', viewBox: '0 0 10 10', refX: 9, refY: 5,
+            markerWidth: 6, markerHeight: 6, orient: 'auto-start-reverse',
+          }, h('path', { d: 'M 0 0 L 10 5 L 0 10 z', className: 'prr-dg-arrow' }))),
+        h('g', { transform: `translate(${pan.x} ${pan.y}) scale(${zoom})` },
+          layout.groups.map((group) => h('g', { key: `g:${group.id}`, className: 'prr-dg-group' },
+            h('rect', { x: group.x, y: group.y, width: group.width, height: group.height, rx: 10 }),
+            h('text', { x: group.x + 8, y: group.y + 14, className: 'prr-dg-group-label' }, group.label))),
+          layout.edges.map((edge) => h('g', {
+            key: `e:${edge.id}`,
+            className: `prr-dg-edge${focus !== null && edge.from !== focus && edge.to !== focus ? ' prr-dg-dim' : ''}`,
+            'data-change': edge.change ?? '',
+            'data-kind': edge.kind ?? '',
+          },
+          h('path', { d: edge.path, markerEnd: 'url(#prr-dg-arrow)' }),
+          edge.label ? h('text', { x: edge.labelX, y: edge.labelY, className: 'prr-dg-edge-label' }, edge.label) : null)),
+          layout.nodes.map((node) => h('g', {
+            key: `n:${node.id}`,
+            className: `prr-dg-node${focus !== null && !neighbour.has(node.id) ? ' prr-dg-dim' : ''}`,
+            'data-node-id': node.id,
+            'data-change': node.change ?? '',
+            'data-emphasis': node.emphasis === true ? 'true' : 'false',
+            'data-focused': node.id === focus ? 'true' : 'false',
+            role: 'button',
+            tabIndex: 0,
+            onClick: (event) => {
+              event.stopPropagation();
+              onFocus(node.id);
+            },
+          },
+          h('rect', { x: node.x, y: node.y, width: node.width, height: node.height, rx: 8 }),
+          h('text', { x: node.x + 10, y: node.y + 17, className: 'prr-dg-label' }, nodeLabel(node)),
+          node.sublabel ? h('text', { x: node.x + 10, y: node.y + 33, className: 'prr-dg-sublabel' }, node.sublabel) : null)),
+        ),
+      ),
+      focusedNode ? h('div', { className: 'prr-dg-detail' },
+          h('div', { className: 'prr-dg-detail-title' }, nodeLabel(focusedNode)),
+          focusedNode.note ? h('div', { className: 'prr-text' }, focusedNode.note) : null,
+          focusedNode.evidence
+            ? h('button', {
+                type: 'button',
+                className: 'prr-linklike prr-dg-open',
+                onClick: () => onOpenFile(focusedNode.evidence.path, focusedNode.evidence.line ?? 0),
+              }, t('diagramOpenDiff'))
+            : null,
+        ) : null,
+      );
+    }
+
+    return {
+      layoutDiagram,
+      DiagramCanvas,
+    };
   },
 });
