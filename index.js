@@ -2653,7 +2653,8 @@ export function apply(ctx, config) {
             exec.signal?.removeEventListener('abort', onExecAbort);
             activeTestRuns.delete(record.number);
           }
-          const label = `${resolved.source === 'config' ? '配置' : '探测'}：${resolved.command.join(' ')}${filter === '' ? '' : ` ${filter}`} → ${result.timedOut ? '超时' : `exit ${result.exitCode ?? result.signal ?? '?'}`}`;
+          const outcome = result.timedOut ? '超时' : result.aborted ? '取消' : `exit ${result.exitCode ?? result.signal ?? '?'}`;
+          const label = `${resolved.source === 'config' ? '配置' : '探测'}：${resolved.command.join(' ')}${filter === '' ? '' : ` ${filter}`} → ${outcome}`;
           recordToolAudit(record, exec, 'review_run_tests', label, { bumpRevision: false });
           scheduleSave();
           return toolText([formatTestResult(result)]);

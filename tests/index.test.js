@@ -3699,6 +3699,62 @@ test('review_run_tests refuses callers outside the running review session', asyn
   }
 });
 
+test('review_run_tests refuses a request for another PR from a bound runner', async () => {
+  const workspace = await makeGitWorkspace();
+  const plugin = await setup({
+    reviews: { 1: legacyReview(), 2: legacyReview({ number: 2 }) },
+    reviewCoverageRetries: 0,
+    testCommand: ['fake', 'test'],
+    testSpawn: fakeTestSpawn(({ child }) => {
+      child.exitCode = 0;
+      child.emit('close', 0, null);
+    }),
+    fetch: agentFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      await assert.rejects(
+        () => executeTool('review_run_tests', { number: 2 }, agent),
+        /绑定的是其他 PR/,
+      );
+    },
+  });
+  try {
+    const done = await runRound(plugin, workspace);
+    assert.equal(done.status, 'done');
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('review_run_tests refuses a session from a finished round', async () => {
+  const workspace = await makeGitWorkspace();
+  let agentId = '';
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    testCommand: ['fake', 'test'],
+    testSpawn: fakeTestSpawn(({ child }) => {
+      child.exitCode = 0;
+      child.emit('close', 0, null);
+    }),
+    fetch: agentFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      agentId = agent.id;
+      await writeReportAndConclusion(executeTool, agent);
+    },
+  });
+  try {
+    await runRound(plugin, workspace);
+    await assert.rejects(
+      () => plugin.runTool('review_run_tests', {}, { session: { id: agentId } }),
+      /已被新一轮替换或已结束/,
+    );
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
 test('review_run_tests refuses when disabled, with an invalid filter, or without a command', async () => {
   const workspace = await makeGitWorkspace();
   const messages = [];

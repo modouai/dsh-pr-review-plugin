@@ -208,6 +208,19 @@ test('the task prompt asks the reviewer to reproduce before reporting a block', 
   assert.match(prompts[0], /不要声称「测试覆盖不到」/);
 });
 
+test('the task prompt does not ask for a test run when tests are disabled', async () => {
+  const record = fakeRecord(['src/a.js']);
+  const prompts = [];
+  const ctx = fakeCtx((message) => {
+    prompts.push(message.content[0].text);
+    record.analyses.set('src/a.js', { status: 'done', updatedAt: Date.now() });
+    completeReview(record);
+  });
+  await runnerFor(record, ctx, { reviewCoverageRetries: 0, runTests: false }).start();
+  assert.doesNotMatch(prompts[0], /review_run_tests/);
+  assert.match(prompts[0], /报 block 前先复现/);
+});
+
 test('the task prompt asks for a readable logic narrative', async () => {
   const record = fakeRecord(['src/a.js']);
   const prompts = [];

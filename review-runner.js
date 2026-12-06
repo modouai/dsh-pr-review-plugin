@@ -98,7 +98,7 @@ function diagramSectionOf(record) {
   ].join('\n');
 }
 
-function taskPrompt(record, cwd, analyzeFiles, cwdNote, retryNote = '') {
+function taskPrompt(record, cwd, analyzeFiles, cwdNote, retryNote = '', runTests = true) {
   const files = allFiles(record);
   const scope = `全部变更文件（${files.length} 个）`;
   const baseline = currentBaseline(record);
@@ -130,7 +130,9 @@ function taskPrompt(record, cwd, analyzeFiles, cwdNote, retryNote = '') {
           '   - `logic` 里每个标识符第一次出现时说清它是什么（例如「Xxx：读取配置并合并默认值」），不要把多个函数名塞进一句、用分号串成一段；「短路 / 透传 / 兜底 / 三支」这类代码腔换成直白说法。',
           '   - logic 只写整体链路，walkthrough 只写局部改动，两者不要互相复述；审查意见只写进 findings。',
           '   - findings 每条只写一个核心问题：severity 必填（block / suggest），problem 写触发条件与影响，fix 写修法。',
-          '   - 报 block 前先复现：先调用 `review_run_tests` 跑相关测试（可带 filter），并读相关测试确认覆盖面；没有覆盖就沿真实调用链把触发条件走通，并把触发路径（什么输入/状态、经过哪些变更行、得到什么错误结果）写进 problem。没跑成（报错、超时、未配置或已关闭）时，不要声称「测试覆盖不到」或「测试会红」；只凭代码形态推断、走不通触发路径的怀疑不写 block，最多写 suggest。',
+          runTests
+            ? '   - 报 block 前先复现：先调用 `review_run_tests` 跑相关测试（可带 filter），并读相关测试确认覆盖面；没有覆盖就沿真实调用链把触发条件走通，并把触发路径（什么输入/状态、经过哪些变更行、得到什么错误结果）写进 problem。没跑成（报错、超时、未配置或已关闭）时，不要声称「测试覆盖不到」或「测试会红」；只凭代码形态推断、走不通触发路径的怀疑不写 block，最多写 suggest。'
+            : '   - 报 block 前先复现：先读相关测试确认覆盖面；没有覆盖就沿真实调用链把触发条件走通，并把触发路径（什么输入/状态、经过哪些变更行、得到什么错误结果）写进 problem。走不通触发路径的怀疑不写 block，最多写 suggest。',
           '   - 没有发现问题时 findings 写空数组，并在 summary 里说明依据。',
         ].join('\n')
       : '   - 本轮跳过逐文件分析，不需要调用 `review_update_analysis`。',
@@ -391,7 +393,7 @@ export function createReviewRunner({ ctx, settings, record, selection, cwd, anal
           `上次未完成：${[...previousMissing, ...previousSections].join('、') || '无'}。只补缺口，并重新写 report/conclusion（本轮必须重新写，不能沿用上次时间戳）。`,
         ].join('\n');
       }
-      agent.followup(userMessage(taskPrompt(record, cwd, analyze, cwdNote, retryNote)));
+      agent.followup(userMessage(taskPrompt(record, cwd, analyze, cwdNote, retryNote, settings.runTests !== false)));
       await waitIdle(agent);
       if (cancelled) return;
 

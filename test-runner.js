@@ -11,7 +11,7 @@ export const TEST_LIMITS = Object.freeze({
   minOutputChars: 1000,
 });
 
-const FILTER_PATTERN = /^[A-Za-z0-9_./:\\-]+$/;
+const FILTER_PATTERN = /^[A-Za-z0-9_./:-]+$/;
 const SECRET_NAME = /(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|CREDENTIAL|AUTH|SESSION|COOKIE)/i;
 const SECRET_PREFIX = /^(AWS_|GITHUB_|GITLAB_|GH_)/i;
 
@@ -53,7 +53,7 @@ export function detectTestCommand(cwd) {
       if (typeof test === 'string' && test.trim() !== '') {
         if (existsSync(path.join(cwd, 'pnpm-lock.yaml'))) return ['pnpm', 'test'];
         if (existsSync(path.join(cwd, 'yarn.lock'))) return ['yarn', 'test'];
-        if (existsSync(path.join(cwd, 'bun.lockb')) || existsSync(path.join(cwd, 'bun.lock'))) return ['bun', 'test'];
+        if (existsSync(path.join(cwd, 'bun.lockb')) || existsSync(path.join(cwd, 'bun.lock'))) return ['bun', 'run', 'test'];
         return ['npm', 'test'];
       }
     } catch {
@@ -68,10 +68,11 @@ export function detectTestCommand(cwd) {
 
 /** The configured argv wins; otherwise the detected command; otherwise nothing. */
 export function resolveTestCommand(settings, cwd) {
-  const configured = Array.isArray(settings?.testCommand)
-    ? settings.testCommand.filter((part) => typeof part === 'string' && part.trim() !== '')
-    : [];
+  const raw = Array.isArray(settings?.testCommand) ? settings.testCommand : [];
+  const configured = raw.filter((part) => typeof part === 'string' && part.trim() !== '');
   if (configured.length > 0) return { command: configured, source: 'config' };
+  // An explicitly configured but unusable command is a configuration error, not a reason to guess.
+  if (raw.length > 0) return null;
   const detected = detectTestCommand(cwd);
   return detected === null ? null : { command: detected, source: 'detect' };
 }

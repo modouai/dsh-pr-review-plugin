@@ -24,6 +24,7 @@ test('validateTestFilter accepts a safe filter and rejects the rest', () => {
   assert.equal(validateTestFilter('ui::palette::test'), 'ui::palette::test');
   assert.throws(() => validateTestFilter('a b'), /filter 只允许/);
   assert.throws(() => validateTestFilter('a;rm -rf /'), /filter 只允许/);
+  assert.throws(() => validateTestFilter('a\\b'), /filter 只允许/);
   assert.throws(() => validateTestFilter('x'.repeat(TEST_LIMITS.maxFilterChars + 1)), /filter 只允许/);
   assert.throws(() => validateTestFilter(42), /filter 必须是字符串/);
 });
@@ -68,6 +69,17 @@ test('detectTestCommand reads the repository manifests in order', async () => {
   }
 });
 
+test('detectTestCommand runs the package script through bun when bun.lock exists', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'prr-test-detect-'));
+  try {
+    await writeFile(path.join(dir, 'package.json'), JSON.stringify({ scripts: { test: 'vitest' } }));
+    await writeFile(path.join(dir, 'bun.lock'), '');
+    assert.deepEqual(detectTestCommand(dir), ['bun', 'run', 'test']);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('detectTestCommand skips a package.json without a test script and reads the python fallbacks', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'prr-test-detect-'));
   try {
@@ -93,6 +105,7 @@ test('resolveTestCommand prefers the configured command over detection', async (
       source: 'detect',
     });
     assert.equal(resolveTestCommand({ testCommand: [] }, path.join(dir, 'nope')), null);
+    assert.equal(resolveTestCommand({ testCommand: ['', '  '] }, dir), null, 'an explicit but empty command is an error');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

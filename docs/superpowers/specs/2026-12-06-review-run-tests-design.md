@@ -91,7 +91,7 @@
 - `testTimeoutMs` 到点或 `exec.signal` 中止时杀进程组，结果标记 `timedOut` / `signal`。
 - 同一 PR 同时只允许一个测试进程；`activeTestRuns` 按 PR 编号登记。
 - `runAgentReview` 的 `finally` 在清理 worktree 前先 `stopTestRun(record.number)`，避免清理时仍有子进程占用目录。
-- 进程退出码、`signal`、`durationMs` 一并返回；`spawn` 失败（命令不存在）作为正常结果返回（`exitCode: null`、`error` 文本），不抛异常。
+- 进程退出码、`signal`、`durationMs` 一并返回；`spawn` 失败（命令不存在）作为正常结果返回（`exitCode: null`，错误文本在 `stderr`），不抛异常。
 
 ## 9. 环境变量清洗
 
@@ -122,7 +122,7 @@
 ## 12. 测试策略
 
 - `tests/test-runner.test.js`（新）：`validateTestFilter`、`sanitizeTestEnv`、`detectTestCommand`（各 manifest 与锁文件组合）、`resolveTestCommand`（配置优先）、`runTestCommand`（成功、超时杀进程、输出截断、spawn 失败、signal 中止）用 fake spawn。
-- `tests/index.test.js`：工具注册；非 runner / 轮次外 / 关闭 / 非法 filter / 未配置的拒绝；成功写入审计但不 bump revision；并发拒绝；取消轮次杀进程（fake executor 记录 abort）。
+- `tests/index.test.js`：工具注册；非 runner / 轮次外 / 关闭 / 非法 filter / 未配置的拒绝；成功写入审计但不 bump revision；并发拒绝；取消轮次杀进程（宿主 dispose → runner.cancel → finally → stopTestRun，fake child 记录 kill）。
 - `tests/review-runner.test.js`：任务提示含「先调用 review_run_tests」与失败时不断言测试结论。
 - `tests/prompts.test.js`：框架片段含更新后的「先复现」规则。
 - 全量 `node scripts/stamp.js --check && node --test tests/*.test.js`。
