@@ -163,7 +163,7 @@ test('runTestCommand truncates output and reports it', async () => {
   assert.equal(result.stdout.length, 1000);
 });
 
-test('runTestCommand kills the process group on timeout', async () => {
+test('runTestCommand kills the fake child on timeout', async () => {
   const child = fakeChild();
   const spawn = () => {
     queueMicrotask(() => {
@@ -212,6 +212,46 @@ test('runTestCommand reports a spawn failure instead of throwing', async () => {
   });
   assert.equal(result.exitCode, null);
   assert.match(result.stderr, /ENOENT/);
+});
+
+test('validateTestFilter rejects a leading dash', () => {
+  assert.throws(() => validateTestFilter('--help'), /filter 只允许/);
+  assert.throws(() => validateTestFilter('-v'), /filter 只允许/);
+});
+
+test('runTestCommand reports an async spawn error once', async () => {
+  const child = fakeChild();
+  const spawn = () => {
+    queueMicrotask(() => {
+      child.emit('error', new Error('spawn fake ENOENT'));
+      child.emit('close', null, null);
+    });
+    return child;
+  };
+  const result = await runTestCommand({ command: ['fake', 'test'], cwd: '/repo', env: {}, spawn });
+  assert.equal(result.exitCode, null);
+  assert.match(result.stderr, /ENOENT/);
+});
+
+test('runTestCommand reports a real ENOENT without throwing', async () => {
+  const result = await runTestCommand({
+    command: ['definitely-not-a-real-binary-xyz'],
+    cwd: process.cwd(),
+    env: {},
+  });
+  assert.equal(result.exitCode, null);
+  assert.match(result.stderr, /ENOENT/);
+});
+
+test('runTestCommand kills a real child on timeout', async () => {
+  const result = await runTestCommand({
+    command: [process.execPath, '-e', 'setTimeout(() => {}, 10000)'],
+    cwd: process.cwd(),
+    env: {},
+    timeoutMs: 100,
+  });
+  assert.equal(result.timedOut, true);
+  assert.equal(result.exitCode, null);
 });
 
 test('formatTestResult names the command, cwd, exit and tails', () => {

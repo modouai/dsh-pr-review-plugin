@@ -1,12 +1,14 @@
 import { spawn as defaultSpawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 
 export const TEST_LIMITS = Object.freeze({
   maxFilterChars: 120,
   minTimeoutMs: 1000,
   defaultTimeoutMs: 300000,
   defaultOutputChars: 20000,
+  minOutputChars: 1000,
 });
 
 const FILTER_PATTERN = /^[A-Za-z0-9_./:\\-]+$/;
@@ -19,6 +21,9 @@ export function validateTestFilter(value) {
   if (typeof value !== 'string') throw new Error('filter 必须是字符串');
   const filter = value.trim();
   if (filter === '') return '';
+  if (filter.startsWith('-')) {
+    throw new Error(`filter 只允许字母、数字、_ . / : -，且不超过 ${TEST_LIMITS.maxFilterChars} 字符`);
+  }
   if (filter.length > TEST_LIMITS.maxFilterChars || !FILTER_PATTERN.test(filter)) {
     throw new Error(`filter 只允许字母、数字、_ . / : -，且不超过 ${TEST_LIMITS.maxFilterChars} 字符`);
   }
@@ -95,7 +100,7 @@ export function killTestProcess(child) {
 /** The tool result text: command, cwd, exit, duration, then the output tails. */
 export function formatTestResult(result) {
   const command = [...result.command, ...(result.filter === '' ? [] : [result.filter])].join(' ');
-  const exit = result.exitCode === null ? '无（未启动或被中止）' : String(result.exitCode);
+  const exit = result.exitCode === null ? '无（未启动或被信号终止）' : String(result.exitCode);
   const signal = result.signal ? `（signal ${result.signal}）` : '';
   const flags = `${result.timedOut ? '（已超时）' : ''}${result.aborted ? '（已取消）' : ''}${result.truncated ? '（输出已截断）' : ''}`;
   return [
@@ -128,7 +133,7 @@ export function runTestCommand({
 }) {
   const args = [...command.slice(1), ...(filter === '' ? [] : [filter])];
   const startedAt = Date.now();
-  const limit = Math.max(1000, Number(outputChars) || TEST_LIMITS.defaultOutputChars);
+  const limit = Math.max(TEST_LIMITS.minOutputChars, Number(outputChars) || TEST_LIMITS.defaultOutputChars);
   return new Promise((resolve) => {
     let child;
     try {
@@ -153,37 +158,53 @@ export function runTestCommand({
     let timedOut = false;
     let aborted = false;
     let settled = false;
-    const append = (which, chunk) => {
-      const text = chunk.toString();
+    let timer = null;
+    let forceTimer = null;
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
+    const appendText = (which, text) => {
       const next = (which === 'out' ? stdout : stderr) + text;
       if (next.length > limit) truncated = true;
       if (which === 'out') stdout = next.slice(-limit);
       else stderr = next.slice(-limit);
     };
-    const finish = (exitCode, sig) => {
+    function finish(exitCode, sig) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(forceTimer);
+      appendText('out', stdoutDecoder.end());
+      appendText('err', stderrDecoder.end());
       signal?.removeEventListener('abort', onAbort);
       resolve({
         command, filter, cwd, exitCode, signal: sig ?? null, timedOut, aborted,
         durationMs: Date.now() - startedAt, stdout, stderr, truncated,
       });
-    };
-    const onAbort = () => {
+    }
+    // A descendant may keep the stdio pipes open long after the group is killed; force-settle.
+    function forceClose() {
+      if (settled) return;
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      forceTimer = setTimeout(() => finish(null, 'SIGKILL'), 1000);
+    }
+    function onAbort() {
       aborted = true;
       killTestProcess(child);
-    };
-    const timer = setTimeout(() => {
+      forceClose();
+    }
+    // 配置层（Task 2 的 schema）把 timeoutMs 限制到最小 minTimeoutMs；这里允许更小值仅供测试。
+    timer = setTimeout(() => {
       timedOut = true;
       killTestProcess(child);
+      forceClose();
     }, Math.max(1, Number(timeoutMs) || TEST_LIMITS.defaultTimeoutMs));
     signal?.addEventListener('abort', onAbort, { once: true });
     if (signal?.aborted === true) onAbort();
-    child.stdout?.on('data', (chunk) => append('out', chunk));
-    child.stderr?.on('data', (chunk) => append('err', chunk));
+    child.stdout?.on('data', (chunk) => appendText('out', stdoutDecoder.write(chunk)));
+    child.stderr?.on('data', (chunk) => appendText('err', stderrDecoder.write(chunk)));
     child.on('error', (error) => {
-      append('err', Buffer.from(`${error.message}\n`));
+      appendText('err', `${error.message}\n`);
       finish(null, null);
     });
     child.on('close', (code, sig) => finish(code, sig));
