@@ -21,6 +21,11 @@
         autoAnalyze: true
         # 每轮审查是否在结论之后出变更图；门槛判定为非实质改动时不出图。
         autoDiagram: true
+        # 审查 Agent 是否可以运行项目测试；testCommand 为空时按仓库 manifest 探测。
+        runTests: true
+        testCommand: []
+        testTimeoutMs: 300000
+        testOutputChars: 20000
         provider: ''
         model: ''
         reasoningEffort: 'off'

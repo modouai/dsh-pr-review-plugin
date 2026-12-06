@@ -1,7 +1,7 @@
 # 审查 Agent 跑测试：`review_run_tests`
 
 日期：2026-12-06
-状态：已批准，待实现
+状态：已实现，待实机验证
 关联：`2026-11-22-agent-driven-review-design.md`（只读审查 Agent 与工具面边界）；`2026-12-05-overview-change-diagram-design.md`（同一分支的变更图 host 侧）
 
 ## 1. 背景与问题
@@ -153,3 +153,9 @@
 | `prompts/fragments/review-framework.md` | 「先复现」规则更新 |
 | `README.md`、`README.zh-CN.md`、`cordis.patch.yml`、`package.json` | 配置、工具清单、安全说明、文件清单 |
 | `tests/test-runner.test.js`（新）、`tests/index.test.js`、`tests/review-runner.test.js`、`tests/prompts.test.js` | 覆盖上述行为 |
+
+## 16. 已知局限
+
+- 没有 OS 级沙箱：PR 测试代码可以访问当前用户可访问的文件和网络；`runTests: false` 是唯一的不执行保证。
+- Node/Python 临时 worktree 不安装依赖，自动探测的 `npm test` / `pytest` 可能因缺依赖失败；工具原样返回失败，Agent 不得据此下结论。
+- 测试结果不缓存，也不进入发布评论；同一轮重复调用会重新运行。

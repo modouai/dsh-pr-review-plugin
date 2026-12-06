@@ -63,6 +63,7 @@
     "llm.js",
     "review-model.js",
     "diagram-model.js",
+    "test-runner.js",
     "prompts.js",
     "prompts/**/*.md",
     "cordis.patch.yml",
