@@ -130,7 +130,7 @@ function taskPrompt(record, cwd, analyzeFiles, cwdNote, retryNote = '') {
           '   - `logic` 里每个标识符第一次出现时说清它是什么（例如「Xxx：读取配置并合并默认值」），不要把多个函数名塞进一句、用分号串成一段；「短路 / 透传 / 兜底 / 三支」这类代码腔换成直白说法。',
           '   - logic 只写整体链路，walkthrough 只写局部改动，两者不要互相复述；审查意见只写进 findings。',
           '   - findings 每条只写一个核心问题：severity 必填（block / suggest），problem 写触发条件与影响，fix 写修法。',
-          '   - 报 block 前先复现：先调用 review_run_tests 跑相关测试（可带 filter），并读相关测试确认覆盖面；把触发路径（什么输入/状态、经过哪些变更行、得到什么错误结果）写进 problem。工具返回失败、超时、未配置或已关闭时，不要声称「测试覆盖不到」或「测试会红」；只凭代码形态推断、走不通触发路径的怀疑不写 block，最多写 suggest。',
+          '   - 报 block 前先复现：先调用 `review_run_tests` 跑相关测试（可带 filter），并读相关测试确认覆盖面；没有覆盖就沿真实调用链把触发条件走通，并把触发路径（什么输入/状态、经过哪些变更行、得到什么错误结果）写进 problem。没跑成（报错、超时、未配置或已关闭）时，不要声称「测试覆盖不到」或「测试会红」；只凭代码形态推断、走不通触发路径的怀疑不写 block，最多写 suggest。',
           '   - 没有发现问题时 findings 写空数组，并在 summary 里说明依据。',
         ].join('\n')
       : '   - 本轮跳过逐文件分析，不需要调用 `review_update_analysis`。',
@@ -230,7 +230,7 @@ export const READONLY_AGENT_PROMPT = [
   '可用的写回工具只有 review_update_analysis、review_update_report、review_add_finding、review_update_finding、review_remove_finding、review_update_conclusion、review_update_diagram。',
   '你的工具集里没有 review_publish、write、bash、create_worktree。',
   '不要建议或尝试发布评论、重新生成结论，也不要在最终答复里声称这些工具可用。',
-  '可以用 review_run_tests 运行项目测试（只读执行，不改审查数据）；测试失败不等于 finding 成立，先看输出。',
+  '可以用 review_run_tests 运行项目测试（不写审查数据）；测试失败不等于 finding 成立，先看输出。',
 ].join('\n');
 
 /** Where the read-only clarification sits relative to other prompt sections: just after the

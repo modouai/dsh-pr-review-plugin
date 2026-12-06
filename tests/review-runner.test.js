@@ -654,11 +654,13 @@ test('a same-round retry keeps an existing diagram and says so', async () => {
   assert.equal(record.run.status, 'done');
 });
 
-test('the read-only prompt lists the diagram write tool', async () => {
+test('the read-only prompt lists the write and test tools', async () => {
   const record = fakeRecord(['src/a.js']);
   const ctx = fakeCtx(() => { completeReview(record); });
   await runnerFor(record, ctx, { reviewCoverageRetries: 0 }).start();
   assert.match(ctx.promptSections[0].text, /review_update_diagram/);
+  assert.match(ctx.promptSections[0].text, /review_run_tests/);
+  assert.match(ctx.promptSections[0].text, /不写审查数据/);
 });
 
 test('a diagram-only gap gets follow-ups in the sections-only branch too', async () => {
