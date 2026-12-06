@@ -3250,10 +3250,10 @@ function fakeTestSpawn(onSpawn) {
 }
 
 /** Start one review round on a git workspace and wait until it stops reviewing. */
-async function runRound(plugin, workspace, number = 1) {
+async function runRound(plugin, workspace, number = 1, timeout = 8000) {
   await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
   await plugin.call('/pr-review-api/review', 'POST', { number, force: true });
-  return plugin.waitFor(number, (review) => review.status !== 'reviewing', 8000);
+  return plugin.waitFor(number, (review) => review.status !== 'reviewing', timeout);
 }
 
 test('the review agent writes the diagram into the round', async () => {
@@ -3779,5 +3779,101 @@ test('review_run_tests refuses when disabled, with an invalid filter, or without
   } finally {
     await barePlugin.dispose();
     await rm(bareWorkspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('review_run_tests refuses a second run while one is in flight', async () => {
+  const workspace = await makeGitWorkspace();
+  let pending = null;
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    testCommand: ['fake', 'test'],
+    testSpawn: fakeTestSpawn(({ child }) => {
+      pending = child;
+    }),
+    fetch: agentFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      const first = executeTool('review_run_tests', {}, agent);
+      await delay(20);
+      let message = '';
+      try {
+        await executeTool('review_run_tests', {}, agent);
+      } catch (error) {
+        message = error.message;
+      }
+      assert.match(String(message), /已有测试在运行/);
+      pending.exitCode = 0;
+      pending.emit('close', 0, null);
+      await first;
+    },
+  });
+  try {
+    const done = await runRound(plugin, workspace);
+    assert.equal(done.status, 'done');
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('review_run_tests reports a timeout and keeps the round running', async () => {
+  const workspace = await makeGitWorkspace();
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    testCommand: ['fake', 'test'],
+    testTimeoutMs: 1000,
+    testSpawn: fakeTestSpawn(() => {}),
+    fetch: agentFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      const text = await executeTool('review_run_tests', {}, agent);
+      assert.match(text, /已超时/);
+    },
+  });
+  try {
+    const done = await runRound(plugin, workspace, 1, 12000);
+    assert.equal(done.status, 'done');
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('cancelling the round kills a running test process', async () => {
+  const workspace = await makeGitWorkspace();
+  let pendingChild = null;
+  let firstRun = null;
+  let calls = 0;
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    testCommand: ['fake', 'test'],
+    testSpawn: fakeTestSpawn(({ child }) => {
+      pendingChild = child;
+    }),
+    fetch: agentFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      calls += 1;
+      await writeReportAndConclusion(executeTool, agent);
+      if (calls === 1) {
+        firstRun = executeTool('review_run_tests', {}, agent);
+        // Keep the first round alive until the cancel aborts the test process.
+        await firstRun;
+      }
+    },
+  });
+  try {
+    await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
+    await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
+    for (let attempt = 0; attempt < 100 && pendingChild === null; attempt += 1) await delay(10);
+    assert.ok(pendingChild !== null, 'the test process started');
+    await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
+    const text = await firstRun;
+    assert.equal(pendingChild.killed, true, 'the round cancel killed the test process');
+    assert.match(text, /已取消|无（未启动或被信号终止）/);
+    await plugin.waitFor(1, (review) => review.status !== 'reviewing', 12000);
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
   }
 });
