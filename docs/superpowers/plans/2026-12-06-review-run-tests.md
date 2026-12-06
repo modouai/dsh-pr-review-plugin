@@ -1159,6 +1159,17 @@ git commit -m "docs: document the review test runner and its boundary" -m "Co-Au
 
 ---
 
+## 实现记录（审查后）
+
+- Task 1：补强制收尾（逃逸后代持管道也能 resolve）、UTF-8 分块解码、拒绝前导 `-`、真实 ENOENT/超时测试。
+- Task 2：接入 `exec.signal`、`reviewCwd` 只清自己的 worktree、审计后 `scheduleSave`、`stopTestRun` 定时器清理、跨 PR 文案。
+- Task 3：取消用例改用宿主 dispose 触发真实 `runner.cancel → finally → stopTestRun`；超时用例断言进程被杀；轮询上限放宽。
+- Task 4：任务提示与只读 Agent 说明精确化（反引号、「走通」、「没跑成」、不写审查数据）；补系统段断言。
+- Task 5：`package.json` 的 `files` 补上运行时必需的 `review-runner.js`（此前遗漏）与 `test-runner.js`；README 写明 `≥ 1000` 下限与单并发措辞。
+- 最终审查后：补跨 PR / 陈旧会话两个权限测试；过滤串去掉反斜杠；bun 改 `bun run test`；显式全空命令不回退探测；审计标签标「超时/取消」；`runTests:false` 时任务提示不要求调用工具；设计文档 §6/§8/§12 措辞同步。
+
+---
+
 ## 自检清单
 
 - [ ] `testCommand` 配置优先，空时探测；探测不到明确拒绝。

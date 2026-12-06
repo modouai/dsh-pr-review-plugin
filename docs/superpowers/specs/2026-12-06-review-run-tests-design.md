@@ -57,7 +57,7 @@
 |---|---|
 | `Cargo.toml` | `cargo test` |
 | `go.mod` | `go test ./...` |
-| `package.json` 且 `scripts.test` 非空 | 按锁文件选包管理器：`pnpm-lock.yaml` → `pnpm test`；`yarn.lock` → `yarn test`；`bun.lockb` / `bun.lock` → `bun test`；否则 `npm test` |
+| `package.json` 且 `scripts.test` 非空 | 按锁文件选包管理器：`pnpm-lock.yaml` → `pnpm test`；`yarn.lock` → `yarn test`；`bun.lockb` / `bun.lock` → `bun run test`；否则 `npm test` |
 | `pyproject.toml` / `pytest.ini` / `setup.cfg` | `python3 -m pytest` |
 | 都没有 | 返回「未配置测试命令，且无法从仓库 manifest 探测」 |
 
