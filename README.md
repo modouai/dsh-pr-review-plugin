@@ -160,11 +160,11 @@ A workspace that is not a git repository activates no repository: the panel show
 | `autoDiagram` | boolean | `true` | Whether a review round asks the agent for a change diagram. When off, rounds that start afterwards neither ask for one nor serve diagram data. |
 | `runTests` | boolean | `true` | Whether the review agent may run tests. When off, `review_run_tests` refuses immediately. |
 | `testCommand` | string[] | `[]` | Explicit test command as an argv array (no shell), e.g. `["cargo", "test"]`. Empty means detect from the repository manifest. |
-| `testTimeoutMs` | number | `300000` | Timeout for one test run in milliseconds; the whole process group is killed. |
-| `testOutputChars` | number | `20000` | Characters kept from the tail of stdout and stderr. |
+| `testTimeoutMs` | number ≥ 1000 | `300000` | Timeout for one test run in milliseconds; the whole process group is killed. |
+| `testOutputChars` | number ≥ 1000 | `20000` | Characters kept from the tail of each of stdout and stderr. |
 | `commentLanguage` | `zh`, `en` | `zh` | Language of the published comment (labels, headings, appendix, footer) and the language the built-in prompts ask the model to write in: per-file analysis, conclusion, discussion answers and feedback parsing. It defaults to `zh`, so an English repository needs `commentLanguage: en` explicitly. The setting applies when text is generated; content generated earlier is not rewritten. |
 
-Running tests executes the PR's test code with your user privileges. v1 isolates it only by the disposable worktree, no shell, sanitized environment variables, a timeout and one run per PR; there is no network or filesystem sandbox. Set `runTests: false` for repositories that must not run tests. Node and Python worktrees do not have dependencies installed; point `testCommand` at a wrapper script inside the repository when installation is needed.
+Running tests executes the PR's test code with your user privileges. v1 isolates it only by the disposable worktree, no shell, sanitized environment variables, a timeout and one run at a time per PR; there is no network or filesystem sandbox. Set `runTests: false` for repositories that must not run tests. Node and Python worktrees do not have dependencies installed; point `testCommand` at a wrapper script inside the repository when installation is needed.
 
 ### Model and limits
 

@@ -160,8 +160,8 @@ dsh --profile <name> --dump-config
 | `autoDiagram` | 布尔 | `true` | 审查轮次是否自动出变更图。关闭之后开始的轮次既不要求审查 Agent 出图，也不下发变更图数据。 |
 | `runTests` | 布尔 | `true` | 是否允许审查 Agent 跑测试；关闭后 `review_run_tests` 直接拒绝。 |
 | `testCommand` | 字符串数组 | `[]` | 显式测试命令（argv 数组，不经 shell），如 `["cargo", "test"]`；为空时按仓库 manifest 探测。 |
-| `testTimeoutMs` | 数字 | `300000` | 单次测试超时毫秒数；超时杀整个进程组。 |
-| `testOutputChars` | 数字 | `20000` | stdout、stderr 各保留尾部这么多字符。 |
+| `testTimeoutMs` | 数字，≥ 1000 | `300000` | 单次测试超时毫秒数；超时杀整个进程组。 |
+| `testOutputChars` | 数字，≥ 1000 | `20000` | stdout、stderr 各保留尾部这么多字符。 |
 | `commentLanguage` | `zh`、`en` | `zh` | 发布评论的语言（固定标签、标题、附录、署名行），也是内置提示词要求模型使用的输出语言：逐文件分析、最终结论、讨论回答、反馈解析。默认 `zh`，英文仓库需要显式设置 `commentLanguage: en`。语言只在生成时生效，已生成的内容不会被重写。 |
 
 运行测试会以当前用户权限执行 PR 的测试代码。v1 的边界只有临时 worktree、无 shell、环境变量清洗、超时和单并发，没有网络/文件系统沙箱；不想跑测试的仓库设 `runTests: false`。Node/Python 仓库的临时 worktree 没有安装依赖，需要时把 `testCommand` 指向仓库内的 wrapper 脚本。

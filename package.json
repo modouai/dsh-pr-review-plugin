@@ -62,6 +62,7 @@
     "diff.js",
     "llm.js",
     "review-model.js",
+    "review-runner.js",
     "diagram-model.js",
     "test-runner.js",
     "prompts.js",
