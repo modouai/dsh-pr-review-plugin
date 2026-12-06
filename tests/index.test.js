@@ -3679,7 +3679,7 @@ test('review_run_tests runs the configured command and audits without bumping re
     assert.equal(done.status, 'done');
     assert.deepEqual(spawned.command, 'fake');
     assert.deepEqual(spawned.args, ['test', 'ime_']);
-    assert.equal(spawned.options.cwd.includes('pr-review'), true);
+    assert.equal(spawned.options.cwd.includes('dsh-pr-review-head-'), true);
     assert.ok(done.audit.some((entry) => entry.tool === 'review_run_tests'));
   } finally {
     await plugin.dispose();

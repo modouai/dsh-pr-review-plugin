@@ -1394,7 +1394,7 @@ export function apply(ctx, config) {
         } finally {
           if (runner !== undefined && agentRuns.get(record.number) === runner) agentRuns.delete(record.number);
           await stopTestRun(record.number);
-          record.reviewCwd = null;
+          if (record.reviewCwd === worktree.cwd) record.reviewCwd = null;
           await worktree.cleanup();
         }
       });
@@ -1435,10 +1435,17 @@ export function apply(ctx, config) {
     } catch {
       // Already aborted.
     }
-    await Promise.race([
-      entry.done.catch(() => {}),
-      new Promise((resolve) => setTimeout(resolve, 2000)),
-    ]);
+    let timer;
+    try {
+      await Promise.race([
+        entry.done.catch(() => {}),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, 2000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
   // Cross-PR agent sessions are capped so a poll cannot start one per listed PR at once.
   const AGENT_CONCURRENCY = 2;
@@ -2115,6 +2122,10 @@ export function apply(ctx, config) {
     const sessionId = agentSessionId(agent);
     if (sessionId !== '' && record.run?.status === 'running' && record.run.agentSessionId === sessionId) return;
     if (sessionId !== '' && agentReviewBinding.has(sessionId)) {
+      const bound = agentReviewBinding.get(sessionId);
+      if (bound !== record.number) {
+        throw toolError(TOOL_ERROR.conflict, '该审查会话绑定的是其他 PR，不能运行本 PR 的测试；请使用绑定本 PR 的审查会话。');
+      }
       throw toolError(TOOL_ERROR.conflict, '该审查会话已被新一轮替换或已结束，不能再运行测试；请使用当前审查会话。');
     }
     throw toolError(TOOL_ERROR.conflict, '测试只能由审查 Agent 在本轮审查轮次内运行。');
@@ -2621,6 +2632,9 @@ export function apply(ctx, config) {
             throw toolError(TOOL_ERROR.conflict, '已有测试在运行，等它结束再试。');
           }
           const controller = new AbortController();
+          const onExecAbort = () => controller.abort();
+          exec.signal?.addEventListener('abort', onExecAbort, { once: true });
+          if (exec.signal?.aborted === true) controller.abort();
           const run = runTestCommand({
             command: resolved.command,
             filter,
@@ -2636,10 +2650,12 @@ export function apply(ctx, config) {
           try {
             result = await run;
           } finally {
+            exec.signal?.removeEventListener('abort', onExecAbort);
             activeTestRuns.delete(record.number);
           }
           const label = `${resolved.source === 'config' ? '配置' : '探测'}：${resolved.command.join(' ')}${filter === '' ? '' : ` ${filter}`} → ${result.timedOut ? '超时' : `exit ${result.exitCode ?? result.signal ?? '?'}`}`;
           recordToolAudit(record, exec, 'review_run_tests', label, { bumpRevision: false });
+          scheduleSave();
           return toolText([formatTestResult(result)]);
         },
       },
