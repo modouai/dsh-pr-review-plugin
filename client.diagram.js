@@ -152,6 +152,7 @@ window.__ModuleLoader__.load({
       const sx = dx === 0 ? Infinity : (node.width / 2) / Math.abs(dx);
       const sy = dy === 0 ? Infinity : (node.height / 2) / Math.abs(dy);
       const scale = Math.min(sx, sy);
+      if (!Number.isFinite(scale)) return [cx, cy];
       return [cx + dx * scale, cy + dy * scale];
     }
 
@@ -241,6 +242,7 @@ window.__ModuleLoader__.load({
           layout.edges.map((edge) => h('g', {
             key: `e:${edge.id}`,
             className: `prr-dg-edge${focus !== null && edge.from !== focus && edge.to !== focus ? ' prr-dg-dim' : ''}`,
+            'data-edge-id': edge.id,
             'data-change': edge.change ?? '',
             'data-kind': edge.kind ?? '',
           },
@@ -259,13 +261,19 @@ window.__ModuleLoader__.load({
               event.stopPropagation();
               onFocus(node.id);
             },
+            onKeyDown: (event) => {
+              if (event.key !== 'Enter' && event.key !== ' ') return;
+              event.preventDefault();
+              event.stopPropagation();
+              onFocus(node.id);
+            },
           },
           h('rect', { x: node.x, y: node.y, width: node.width, height: node.height, rx: 8 }),
           h('text', { x: node.x + 10, y: node.y + 17, className: 'prr-dg-label' }, nodeLabel(node)),
           node.sublabel ? h('text', { x: node.x + 10, y: node.y + 33, className: 'prr-dg-sublabel' }, node.sublabel) : null)),
         ),
-      ),
-      focusedNode ? h('div', { className: 'prr-dg-detail' },
+        ),
+        focusedNode ? h('div', { className: 'prr-dg-detail' },
           h('div', { className: 'prr-dg-detail-title' }, nodeLabel(focusedNode)),
           focusedNode.note ? h('div', { className: 'prr-text' }, focusedNode.note) : null,
           focusedNode.evidence

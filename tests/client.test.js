@@ -3498,8 +3498,28 @@ test('layoutDiagram attaches erd edges to the card border', () => {
   }, (value) => String(value).length * 8, 640));
   const from = layout.nodes[0];
   const edge = layout.edges[0];
-  assert.equal(edge.x1, from.x + from.width, 'the line leaves the right border');
-  assert.equal(edge.y1, from.y + from.height / 2, 'at the vertical centre');
+  assert.ok(Math.abs(edge.x1 - (from.x + from.width)) < 1e-9, 'the line leaves the right border');
+  assert.ok(Math.abs(edge.y1 - (from.y + from.height / 2)) < 1e-9, 'at the vertical centre');
+});
+
+test('layoutDiagram compacts sequence rows after dropping a dangling edge', () => {
+  const { parts } = loadClient();
+  const measure = (value) => String(value).length * 8;
+  const layout = plain(parts.layoutDiagram('sequence', {
+    nodes: [{ id: 'ui', label: 'UI' }, { id: 'daemon', label: 'Daemon' }],
+    edges: [{ from: 'ui', to: 'nope' }, { from: 'ui', to: 'daemon' }, { from: 'daemon', to: 'ui' }],
+  }, measure));
+  assert.equal(layout.edges.length, 2, 'the dangling edge is dropped');
+  assert.equal(layout.edges[1].y - layout.edges[0].y, 34, 'remaining rows are consecutive');
+});
+
+test('layoutDiagram drops an erd self edge instead of drawing a zero-length line', () => {
+  const { parts } = loadClient();
+  const layout = plain(parts.layoutDiagram('erd', {
+    nodes: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }],
+    edges: [{ from: 'a', to: 'a' }],
+  }, (value) => String(value).length * 8, 640));
+  assert.equal(layout.edges.length, 0);
 });
 
 test('layoutDiagram tolerates malformed specs', () => {
@@ -3525,14 +3545,22 @@ test('DiagramCanvas dims everything but the focused node and its neighbours', ()
   };
   const layout = plain(parts.layoutDiagram('architecture', spec, (value) => String(value).length * 8));
   const opened = [];
+  const focused = [];
   const rendered = fake.render(fake.React.createElement(parts.DiagramCanvas, {
-    layout, focusedId: 'a', onFocus: () => {}, onOpenFile: (path, line) => opened.push([path, line]), t,
+    layout, focusedId: 'a', onFocus: (id) => focused.push(id), onOpenFile: (path, line) => opened.push([path, line]), t,
   }));
   const node = (id) => rendered.elements.find((element) => element.type === 'g' && element.props['data-node-id'] === id);
   assert.equal(node('a').props['data-focused'], 'true');
   assert.equal(node('b').props.className.includes('prr-dg-dim'), false);
   assert.equal(node('c').props.className.includes('prr-dg-dim'), true);
+  const edge = (id) => rendered.elements.find((element) => element.type === 'g' && element.props['data-edge-id'] === id);
+  assert.equal(edge('a->b#0').props.className.includes('prr-dg-dim'), false);
+  assert.equal(edge('b->c#1').props.className.includes('prr-dg-dim'), true);
+  const stage = rendered.elements.find((element) => element.type === 'g' && typeof element.props.transform === 'string');
+  assert.match(stage.props.transform, /scale\(1\)/);
   assert.match(rendered.textOnly, /改了入口/);
+  node('a').props.onKeyDown({ key: 'Enter', preventDefault: () => {}, stopPropagation: () => {} });
+  assert.deepEqual(focused, ['a']);
   rendered.elements.find((element) => element.type === 'button' && fake.textOf(element) === '打开 diff').props.onClick();
   assert.deepEqual(opened, [['src/a.ts', 3]]);
 });
