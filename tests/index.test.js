@@ -3840,7 +3840,7 @@ test('review_run_tests reports a timeout and keeps the round running', async () 
   }
 });
 
-test('cancelling the round kills a running test process', async () => {
+test('cancelling the review kills a running test process', async () => {
   const workspace = await makeGitWorkspace();
   let pendingChild = null;
   let firstRun = null;
@@ -3857,23 +3857,26 @@ test('cancelling the round kills a running test process', async () => {
       await writeReportAndConclusion(executeTool, agent);
       if (calls === 1) {
         firstRun = executeTool('review_run_tests', {}, agent);
-        // Keep the first round alive until the cancel aborts the test process.
+        // Keep the first round alive until the host cancel aborts the test process.
         await firstRun;
       }
     },
   });
+  let disposed = false;
   try {
     await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
     await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
     for (let attempt = 0; attempt < 100 && pendingChild === null; attempt += 1) await delay(10);
     assert.ok(pendingChild !== null, 'the test process started');
-    await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
-    const text = await firstRun;
-    assert.equal(pendingChild.killed, true, 'the round cancel killed the test process');
-    assert.match(text, /已取消|无（未启动或被信号终止）/);
-    await plugin.waitFor(1, (review) => review.status !== 'reviewing', 12000);
-  } finally {
+    // Host disposal cancels the runner; its finally must stop the test before cleanup.
     await plugin.dispose();
+    disposed = true;
+    for (let attempt = 0; attempt < 200 && pendingChild.killed === false; attempt += 1) await delay(10);
+    assert.equal(pendingChild.killed, true, 'the round cancel killed the test process');
+    const text = await firstRun;
+    assert.match(text, /已取消|无（未启动或被信号终止）/);
+  } finally {
+    if (!disposed) await plugin.dispose();
     await rm(workspace.dir, { recursive: true, force: true });
   }
 });
