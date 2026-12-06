@@ -1,0 +1,237 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
+
+import {
+  TEST_LIMITS,
+  detectTestCommand,
+  formatTestResult,
+  resolveTestCommand,
+  runTestCommand,
+  sanitizeTestEnv,
+  validateTestFilter,
+} from '../test-runner.js';
+
+test('validateTestFilter accepts a safe filter and rejects the rest', () => {
+  assert.equal(validateTestFilter(undefined), '');
+  assert.equal(validateTestFilter(null), '');
+  assert.equal(validateTestFilter('  '), '');
+  assert.equal(validateTestFilter(' ime_preedit '), 'ime_preedit');
+  assert.equal(validateTestFilter('ui::palette::test'), 'ui::palette::test');
+  assert.throws(() => validateTestFilter('a b'), /filter 只允许/);
+  assert.throws(() => validateTestFilter('a;rm -rf /'), /filter 只允许/);
+  assert.throws(() => validateTestFilter('x'.repeat(TEST_LIMITS.maxFilterChars + 1)), /filter 只允许/);
+  assert.throws(() => validateTestFilter(42), /filter 必须是字符串/);
+});
+
+test('sanitizeTestEnv drops secrets and keeps the toolchain variables', () => {
+  const clean = sanitizeTestEnv({
+    PATH: '/usr/bin',
+    HOME: '/home/dev',
+    CARGO_HOME: '/home/dev/.cargo',
+    GITHUB_TOKEN: 'ghp_x',
+    AWS_SECRET_ACCESS_KEY: 'aws',
+    GITLAB_TOKEN: 'gl',
+    GH_TOKEN: 'gh',
+    npm_config_session: 'cookie',
+    MY_API_KEY: 'k',
+    MY_AUTH_HEADER: 'bearer',
+  });
+  assert.equal(clean.PATH, '/usr/bin');
+  assert.equal(clean.HOME, '/home/dev');
+  assert.equal(clean.CARGO_HOME, '/home/dev/.cargo');
+  assert.equal('GITHUB_TOKEN' in clean, false);
+  assert.equal('AWS_SECRET_ACCESS_KEY' in clean, false);
+  assert.equal('GITLAB_TOKEN' in clean, false);
+  assert.equal('GH_TOKEN' in clean, false);
+  assert.equal('npm_config_session' in clean, false);
+  assert.equal('MY_API_KEY' in clean, false);
+  assert.equal('MY_AUTH_HEADER' in clean, false);
+});
+
+test('detectTestCommand reads the repository manifests in order', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'prr-test-detect-'));
+  try {
+    assert.equal(detectTestCommand(dir), null, 'no manifest');
+    await writeFile(path.join(dir, 'package.json'), JSON.stringify({ scripts: { test: 'node --test' } }));
+    assert.deepEqual(detectTestCommand(dir), ['npm', 'test']);
+    await writeFile(path.join(dir, 'pnpm-lock.yaml'), '');
+    assert.deepEqual(detectTestCommand(dir), ['pnpm', 'test']);
+    await writeFile(path.join(dir, 'Cargo.toml'), '[package]\nname = "x"');
+    assert.deepEqual(detectTestCommand(dir), ['cargo', 'test'], 'Cargo wins over package.json');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('detectTestCommand skips a package.json without a test script and reads the python fallbacks', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'prr-test-detect-'));
+  try {
+    await writeFile(path.join(dir, 'package.json'), JSON.stringify({ scripts: {} }));
+    assert.equal(detectTestCommand(dir), null, 'no test script');
+    await writeFile(path.join(dir, 'pytest.ini'), '');
+    assert.deepEqual(detectTestCommand(dir), ['python3', '-m', 'pytest']);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('resolveTestCommand prefers the configured command over detection', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'prr-test-resolve-'));
+  try {
+    await writeFile(path.join(dir, 'Cargo.toml'), '');
+    assert.deepEqual(resolveTestCommand({ testCommand: ['node', '--test'] }, dir), {
+      command: ['node', '--test'],
+      source: 'config',
+    });
+    assert.deepEqual(resolveTestCommand({ testCommand: [] }, dir), {
+      command: ['cargo', 'test'],
+      source: 'detect',
+    });
+    assert.equal(resolveTestCommand({ testCommand: [] }, path.join(dir, 'nope')), null);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+/** A fake child process with the surface runTestCommand uses. */
+function fakeChild() {
+  const child = new EventEmitter();
+  child.pid = undefined;
+  child.exitCode = null;
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.killed = false;
+  child.kill = () => {
+    child.killed = true;
+    queueMicrotask(() => child.emit('close', null, 'SIGKILL'));
+    return true;
+  };
+  return child;
+}
+
+test('runTestCommand returns the exit code, duration and output tails', async () => {
+  const child = fakeChild();
+  const spawn = (command, args, options) => {
+    assert.deepEqual(command, 'fake');
+    assert.deepEqual(args, ['test', 'ime_']);
+    assert.equal(options.cwd, '/repo');
+    queueMicrotask(() => {
+      child.stdout.write('1 passed\n');
+      child.stderr.write('');
+      child.exitCode = 0;
+      child.emit('close', 0, null);
+    });
+    return child;
+  };
+  const result = await runTestCommand({
+    command: ['fake', 'test'],
+    filter: 'ime_',
+    cwd: '/repo',
+    env: { PATH: '/usr/bin' },
+    spawn,
+  });
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.timedOut, false);
+  assert.equal(result.aborted, false);
+  assert.equal(result.stdout, '1 passed\n');
+  assert.equal(typeof result.durationMs, 'number');
+});
+
+test('runTestCommand truncates output and reports it', async () => {
+  const child = fakeChild();
+  const spawn = () => {
+    queueMicrotask(() => {
+      child.stdout.write('x'.repeat(1500));
+      child.exitCode = 0;
+      child.emit('close', 0, null);
+    });
+    return child;
+  };
+  const result = await runTestCommand({
+    command: ['fake', 'test'],
+    cwd: '/repo',
+    env: {},
+    outputChars: 1000,
+    spawn,
+  });
+  assert.equal(result.truncated, true);
+  assert.equal(result.stdout.length, 1000);
+});
+
+test('runTestCommand kills the process group on timeout', async () => {
+  const child = fakeChild();
+  const spawn = () => {
+    queueMicrotask(() => {
+      // The fake child stays open until the timeout kills it.
+    });
+    return child;
+  };
+  const result = await runTestCommand({
+    command: ['fake', 'test'],
+    cwd: '/repo',
+    env: {},
+    timeoutMs: 20,
+    spawn,
+  });
+  assert.equal(result.timedOut, true);
+  assert.equal(result.exitCode, null);
+  assert.equal(child.killed, true);
+});
+
+test('runTestCommand aborts when the signal fires', async () => {
+  const child = fakeChild();
+  const spawn = () => child;
+  const controller = new AbortController();
+  const run = runTestCommand({
+    command: ['fake', 'test'],
+    cwd: '/repo',
+    env: {},
+    signal: controller.signal,
+    spawn,
+  });
+  controller.abort();
+  const result = await run;
+  assert.equal(result.aborted, true);
+  assert.equal(child.killed, true);
+});
+
+test('runTestCommand reports a spawn failure instead of throwing', async () => {
+  const spawn = () => {
+    throw new Error('spawn fake ENOENT');
+  };
+  const result = await runTestCommand({
+    command: ['fake', 'test'],
+    cwd: '/repo',
+    env: {},
+    spawn,
+  });
+  assert.equal(result.exitCode, null);
+  assert.match(result.stderr, /ENOENT/);
+});
+
+test('formatTestResult names the command, cwd, exit and tails', () => {
+  const text = formatTestResult({
+    command: ['cargo', 'test'],
+    filter: 'ime_',
+    cwd: '/repo',
+    exitCode: 0,
+    signal: null,
+    timedOut: false,
+    aborted: false,
+    durationMs: 12,
+    stdout: 'ok',
+    stderr: '',
+    truncated: false,
+  });
+  assert.match(text, /命令：cargo test ime_/);
+  assert.match(text, /目录：\/repo/);
+  assert.match(text, /退出码：0/);
+  assert.match(text, /耗时：12ms/);
+  assert.match(text, /--- stdout 尾部 ---\nok/);
+  assert.match(text, /--- stderr 尾部 ---\n（空）/);
+});
