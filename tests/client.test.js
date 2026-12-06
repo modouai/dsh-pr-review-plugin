@@ -27,6 +27,7 @@ const EXPOSED = [
   'DICT',
   'layoutDiagram',
   'DiagramCanvas',
+  'DiagramSection',
   'CSS',
   'api',
   'OverviewPage',
@@ -3581,4 +3582,74 @@ test('DiagramCanvas opens base-side evidence without a line', () => {
   }));
   rendered.elements.find((element) => element.type === 'button' && fake.textOf(element) === '打开 diff').props.onClick();
   assert.deepEqual(opened, [['src/a.ts', 0]]);
+});
+
+function diagramReview(overrides = {}) {
+  return {
+    status: 'done',
+    pull: { headSha: 'abc' },
+    diagram: {
+      gate: { decision: 'material', reasons: ['material-change'], forced: false },
+      status: 'done',
+      error: null,
+      headSha: 'abc',
+      title: '命令路径上下文',
+      summary: '判定侧拆成三个模块',
+      reason: '',
+      views: [{
+        id: 'modules', type: 'architecture', title: '模块变化', caption: '看模块层',
+        spec: {
+          type: 'architecture', title: '模块变化', nodes: [{ id: 'a', label: 'A', change: 'added' }],
+          edges: [], groups: [],
+        },
+        changes: [{ subject: 'A', change: 'added', path: 'src/a.ts', line: 3, side: 'head', nodeId: 'a' }],
+      }],
+      ...overrides,
+    },
+  };
+}
+
+test('DiagramSection renders the done state with tabs, summary and changes', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  const opened = [];
+  const rendered = fake.render(fake.React.createElement(parts.DiagramSection, {
+    review: diagramReview(), t, onOpenFile: (path, line) => opened.push([path, line]),
+  }));
+  const text = rendered.textOnly;
+  assert.match(text, /变更图/);
+  assert.match(text, /命令路径上下文/);
+  assert.match(text, /判定侧拆成三个模块/);
+  assert.match(text, /变更清单/);
+  assert.match(text, /src\/a\.ts:3/);
+  const change = rendered.elements.find((element) => element.type === 'button' && element.props.className === 'prr-dg-change');
+  change.props.onClick();
+  assert.deepEqual(opened, [['src/a.ts', 3]]);
+});
+
+test('DiagramSection explains each non-done state', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  const render = (diagram) => fake.render(fake.React.createElement(parts.DiagramSection, {
+    review: { status: 'done', pull: { headSha: 'abc' }, diagram }, t, onOpenFile: () => {},
+  })).textOnly;
+  assert.match(render({ gate: { decision: 'immaterial', reasons: ['small-change'] }, status: 'pending' }), /改动不涉及架构、流程或数据结构/);
+  assert.match(render({ gate: { decision: 'material' }, status: 'running' }), /正在生成变更图/);
+  assert.match(render({ gate: { decision: 'material' }, status: 'error', error: '生成失败' }), /生成失败/);
+  assert.match(render({ gate: { decision: 'material' }, status: 'not-applicable', reason: '没有结构性变化' }), /没有结构性变化/);
+  assert.match(render({ gate: { decision: 'material' }, status: 'pending' }), /本轮没有变更图/);
+  assert.equal(fake.render(fake.React.createElement(parts.DiagramSection, {
+    review: { status: 'done', pull: { headSha: 'abc' }, diagram: null }, t, onOpenFile: () => {},
+  })).tree, null);
+});
+
+test('DiagramSection flags a diagram from an earlier head', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  const review = diagramReview();
+  review.diagram.headSha = 'old';
+  const rendered = fake.render(fake.React.createElement(parts.DiagramSection, {
+    review, t, onOpenFile: () => {},
+  }));
+  assert.match(rendered.textOnly, /这张图对应较早的提交/);
 });

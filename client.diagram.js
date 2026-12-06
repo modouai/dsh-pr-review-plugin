@@ -287,9 +287,140 @@ window.__ModuleLoader__.load({
       );
     }
 
+    /** One view: toolbar, canvas, legend, caption and the server-derived change list. */
+    function DiagramView({ view, t, onOpenFile }) {
+      const [zoom, setZoom] = React.useState(1);
+      const [pan, setPan] = React.useState({ x: 0, y: 0 });
+      const [focusedId, setFocusedId] = React.useState(null);
+      const [containerWidth, setContainerWidth] = React.useState(640);
+      const containerRef = React.useRef(null);
+      const dragRef = React.useRef(null);
+      const measure = React.useMemo(() => defaultMeasure(), []);
+      React.useEffect(() => {
+        const element = containerRef.current;
+        if (element === null || typeof ResizeObserver === 'undefined') return undefined;
+        const observer = new ResizeObserver((entries) => {
+          const width = entries[0]?.contentRect?.width;
+          if (Number.isFinite(width) && width > 0) setContainerWidth(width);
+        });
+        observer.observe(element);
+        return () => observer.disconnect();
+      }, []);
+      const layout = React.useMemo(
+        () => layoutDiagram(view.type, view.spec, measure, containerWidth),
+        [view, measure, containerWidth],
+      );
+      const zoomBy = (factor) => setZoom((value) => Math.min(3, Math.max(0.4, Math.round(value * factor * 10) / 10)));
+      const onPointerDown = (event) => {
+        dragRef.current = { x: event.clientX, y: event.clientY, pan: { ...pan } };
+        event.currentTarget.setPointerCapture?.(event.pointerId);
+      };
+      const onPointerMove = (event) => {
+        const start = dragRef.current;
+        if (start === null) return;
+        setPan({ x: start.pan.x + event.clientX - start.x, y: start.pan.y + event.clientY - start.y });
+      };
+      const onPointerUp = () => { dragRef.current = null; };
+      const changes = Array.isArray(view.changes) ? view.changes : [];
+      return h('div', { className: 'prr-dg' },
+        h('div', { className: 'prr-dg-toolbar' },
+          h('button', { type: 'button', className: 'prr-btn prr-btn-sm', onClick: () => zoomBy(0.8) }, t('diagramZoomOut')),
+          h('button', { type: 'button', className: 'prr-btn prr-btn-sm', onClick: () => zoomBy(1.25) }, t('diagramZoomIn')),
+          h('button', {
+            type: 'button',
+            className: 'prr-btn prr-btn-sm',
+            onClick: () => { setZoom(1); setPan({ x: 0, y: 0 }); },
+          }, t('diagramZoomReset')),
+          h('span', { className: 'prr-subtle' }, `${Math.round(zoom * 100)}%`),
+        ),
+        h('div', {
+          ref: containerRef,
+          className: 'prr-dg-stage',
+          onPointerDown,
+          onPointerMove,
+          onPointerUp,
+          onClick: () => setFocusedId(null),
+        }, h(DiagramCanvas, { layout, focusedId, onFocus: setFocusedId, onOpenFile, t, zoom, pan })),
+        h('div', { className: 'prr-dg-legend' },
+          h('span', null, h('i', { 'data-change': 'added' }), t('diagramLegendAdded')),
+          h('span', null, h('i', { 'data-change': 'modified' }), t('diagramLegendModified')),
+          h('span', null, h('i', { 'data-change': 'removed' }), t('diagramLegendRemoved')),
+          h('span', null, h('i', { 'data-change': 'context' }), t('diagramLegendContext')),
+        ),
+        view.caption ? h('div', { className: 'prr-subtle' }, view.caption) : null,
+        changes.length > 0
+          ? h('div', null,
+              h('div', { className: 'prr-h2' }, t('diagramChanges')),
+              h('div', { className: 'prr-card' }, changes.map((change, index) => h('button', {
+                key: index,
+                type: 'button',
+                className: 'prr-dg-change',
+                onClick: () => onOpenFile(change.path, change.side === 'head' ? change.line : 0),
+              },
+              h('span', { className: 'prr-tag' }, t(`diagramChange_${change.change}`)),
+              h('span', { className: 'prr-dg-change-subject' }, change.subject),
+              h('span', { className: 'prr-filetag' }, change.side === 'head' ? `${change.path}:${change.line}` : `${change.path} (base ${change.line})`),
+              ))),
+            )
+          : null,
+      );
+    }
+
+    /** The overview section: gate/status text, then tabs and the active view. */
+    function DiagramSection({ review, t, onOpenFile }) {
+      const [activeId, setActiveId] = React.useState('');
+      const diagram = review?.diagram ?? null;
+      if (diagram === null) return null;
+      const views = Array.isArray(diagram.views) ? diagram.views : [];
+      const active = views.find((view) => view.id === activeId) ?? views[0] ?? null;
+      const staleHead = typeof diagram.headSha === 'string' && diagram.headSha !== ''
+        && typeof review?.pull?.headSha === 'string' && review.pull.headSha !== ''
+        && diagram.headSha !== review.pull.headSha;
+      const reasons = Array.isArray(diagram.gate?.reasons) ? diagram.gate.reasons.join('、') : '';
+      let body;
+      if (diagram.gate?.decision === 'immaterial') {
+        body = h('div', { className: 'prr-card' }, h('div', { className: 'prr-text' }, `${t('diagramImmaterial')}${reasons === '' ? '' : `（${reasons}）`}`));
+      } else if (diagram.status === 'done') {
+        body = active === null
+          ? h('div', { className: 'prr-card' }, h('div', { className: 'prr-subtle' }, t('diagramNoViews')))
+          : h('div', null,
+              views.length > 1
+                ? h('div', { className: 'prr-dg-tabs' }, views.map((view) => h('button', {
+                    key: view.id,
+                    type: 'button',
+                    className: 'prr-dg-tab',
+                    'data-active': view.id === active.id ? 'true' : 'false',
+                    onClick: () => setActiveId(view.id),
+                  }, view.title)))
+                : null,
+              h('div', { className: 'prr-card' },
+                h('div', { className: 'prr-text' }, diagram.title ?? ''),
+                diagram.summary ? h('div', { className: 'prr-text prr-subtle' }, diagram.summary) : null,
+              ),
+              h(DiagramView, { view: active, t, onOpenFile }),
+            );
+      } else if (diagram.status === 'running') {
+        body = h('div', { className: 'prr-card' }, h('div', { className: 'prr-subtle' }, t('diagramRunning')));
+      } else if (diagram.status === 'error') {
+        body = h('div', { className: 'prr-card' }, h('div', { className: 'prr-text' }, diagram.error || t('diagramError')));
+      } else if (diagram.status === 'not-applicable') {
+        body = h('div', { className: 'prr-card' }, h('div', { className: 'prr-text' }, diagram.reason || t('diagramNotApplicable')));
+      } else if (diagram.status === 'pending') {
+        body = h('div', { className: 'prr-card' }, h('div', { className: 'prr-subtle' }, review?.status === 'reviewing' ? t('diagramPending') : t('diagramMissing')));
+      } else {
+        body = h('div', { className: 'prr-card' }, h('div', { className: 'prr-subtle' }, t('diagramMissing')));
+      }
+      return h('div', { className: 'prr-dg-section' },
+        h('div', { className: 'prr-h2' }, t('diagramTitle')),
+        staleHead ? h('div', { className: 'prr-notice' }, t('diagramOlderHead')) : null,
+        body,
+      );
+    }
+
     return {
       layoutDiagram,
       DiagramCanvas,
+      DiagramSection,
     };
   },
 });

@@ -918,6 +918,23 @@ window.__ModuleLoader__.load({
 .prr-dg-detail{display:flex;flex-direction:column;gap:6px;padding:8px 10px;border-top:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1)}
 .prr-dg-detail-title{font-size:12.5px;font-weight:600}
 .prr-dg-open{width:auto;display:inline-block}
+.prr-dg{display:flex;flex-direction:column;gap:8px}
+.prr-dg-section{display:flex;flex-direction:column;gap:8px;margin-bottom:4px}
+.prr-dg-toolbar{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.prr-dg-stage{cursor:grab}
+.prr-dg-stage:active{cursor:grabbing}
+.prr-dg-legend{display:flex;gap:10px;flex-wrap:wrap;font-size:11px;color:var(--dsw-alias-label-secondary)}
+.prr-dg-legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px;border:1.6px solid var(--dsw-alias-label-secondary)}
+.prr-dg-legend i[data-change="added"]{border-color:var(--dsw-alias-brand-primary)}
+.prr-dg-legend i[data-change="modified"]{border-color:var(--dsw-alias-brand-primary);border-width:2.4px}
+.prr-dg-legend i[data-change="removed"]{border-style:dashed;opacity:.65}
+.prr-dg-tabs{display:flex;gap:4px;flex-wrap:wrap;margin-bottom:6px}
+.prr-dg-tab{height:24px;padding:0 8px;border:1px solid var(--dsw-alias-border-l1);border-radius:7px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-secondary);font-size:12px;font-family:inherit;cursor:pointer}
+.prr-dg-tab[data-active="true"]{border-color:var(--dsw-alias-brand-primary);color:var(--dsw-alias-brand-primary);font-weight:600}
+.prr-dg-change{display:flex;align-items:center;gap:6px;width:100%;padding:5px 0;border:0;border-bottom:1px dashed var(--dsw-alias-border-l1);background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.prr-dg-change:last-child{border-bottom:0}
+.prr-dg-change:hover{text-decoration:underline}
+.prr-dg-change-subject{font-weight:600}
 .prr-md{display:flex;flex-direction:column;gap:6px;white-space:normal}
 .prr-md p,.prr-md blockquote,.prr-md ul,.prr-md ol,.prr-md pre,.prr-md hr{margin:0}
 .prr-md .prr-md-h{font-size:12.5px;font-weight:600;color:var(--dsw-alias-label-primary)}
