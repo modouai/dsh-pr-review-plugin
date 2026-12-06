@@ -3699,3 +3699,21 @@ test('DiagramSection says the diagram arrives when the round finishes', () => {
   }));
   assert.match(rendered.textOnly, /本轮审查收尾时生成/);
 });
+
+test('OverviewPage renders the diagram between the digest and the findings', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  const review = diagramReview();
+  review.report = { summary: '改动概述正文', order: [] };
+  review.findings = [];
+  review.coverage = { analyzed: 1, total: 1, unanalyzed: [] };
+  const rendered = fake.render(fake.React.createElement(parts.OverviewPage, {
+    review, t, phase: 'done', onOpenFile: () => {}, feedbackBusy: false, onCheckFeedback: () => {},
+  }));
+  const text = rendered.textOnly;
+  const digestAt = text.indexOf('改动概述正文');
+  const diagramAt = text.indexOf('命令路径上下文');
+  const findingsAt = text.indexOf('审查发现');
+  assert.ok(digestAt >= 0 && diagramAt > digestAt, 'diagram follows the digest');
+  assert.ok(findingsAt > diagramAt, 'findings follow the diagram');
+});

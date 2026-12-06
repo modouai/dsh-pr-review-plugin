@@ -9,7 +9,7 @@ window.__ModuleLoader__.load({
 
     /** Pane content: file list, diff and full-file views, overview and the diff column. */
     return function createViews({
-      core, components, conclusion,
+      core, components, conclusion, diagram,
     }) {
       const {
         Btn, FileRow, VerdictPill, isAnalyzing, fill, text, cleanStepTitle,
@@ -25,6 +25,7 @@ window.__ModuleLoader__.load({
         ConclusionBlock, FeedbackBlock, PublishedBlock,
         conclusionMetaLine, overviewFooter,
       } = conclusion;
+      const { DiagramSection } = diagram;
 
       /**
        * Left column: the overview entry, the changed-file header, the file list, and — on the
@@ -594,6 +595,7 @@ window.__ModuleLoader__.load({
           ),
           h('div', { className: 'prr-h2' }, t('digestTitle')),
           h('div', { className: 'prr-card' }, h('div', { className: 'prr-text' }, review.report?.summary ?? '')),
+          h(DiagramSection, { review, t, onOpenFile: props.onOpenFile }),
           h('div', { className: 'prr-h2' }, `${t('findingList')} · ${findings.length}`),
           h(FindingList, { findings, t, onOpenFile: props.onOpenFile }),
           h('div', { className: 'prr-h2' }, t('completenessTitle')),
