@@ -3817,13 +3817,16 @@ test('review_run_tests refuses a second run while one is in flight', async () =>
   }
 });
 
-test('review_run_tests reports a timeout and keeps the round running', async () => {
+test('review_run_tests reports a timeout and kills the process', async () => {
   const workspace = await makeGitWorkspace();
+  let timeoutChild = null;
   const plugin = await setup({
     reviewCoverageRetries: 0,
     testCommand: ['fake', 'test'],
     testTimeoutMs: 1000,
-    testSpawn: fakeTestSpawn(() => {}),
+    testSpawn: fakeTestSpawn(({ child }) => {
+      timeoutChild = child;
+    }),
     fetch: agentFetch(workspace.headSha),
     onAgentFollowup: async ({ agent, executeTool }) => {
       await writeReportAndConclusion(executeTool, agent);
@@ -3834,6 +3837,7 @@ test('review_run_tests reports a timeout and keeps the round running', async () 
   try {
     const done = await runRound(plugin, workspace, 1, 12000);
     assert.equal(done.status, 'done');
+    assert.equal(timeoutChild.killed, true, 'the timeout killed the process');
   } finally {
     await plugin.dispose();
     await rm(workspace.dir, { recursive: true, force: true });
@@ -3866,7 +3870,7 @@ test('cancelling the review kills a running test process', async () => {
   try {
     await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
     await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
-    for (let attempt = 0; attempt < 100 && pendingChild === null; attempt += 1) await delay(10);
+    for (let attempt = 0; attempt < 500 && pendingChild === null; attempt += 1) await delay(10);
     assert.ok(pendingChild !== null, 'the test process started');
     // Host disposal cancels the runner; its finally must stop the test before cleanup.
     await plugin.dispose();
@@ -3874,7 +3878,7 @@ test('cancelling the review kills a running test process', async () => {
     for (let attempt = 0; attempt < 200 && pendingChild.killed === false; attempt += 1) await delay(10);
     assert.equal(pendingChild.killed, true, 'the round cancel killed the test process');
     const text = await firstRun;
-    assert.match(text, /已取消|无（未启动或被信号终止）/);
+    assert.match(text, /已取消/);
   } finally {
     if (!disposed) await plugin.dispose();
     await rm(workspace.dir, { recursive: true, force: true });
