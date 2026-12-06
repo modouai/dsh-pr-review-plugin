@@ -11,8 +11,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { mkdtemp, mkdir, writeFile, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { PassThrough } from 'node:stream';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
@@ -382,6 +384,11 @@ async function setup(options = {}) {
     ...(options.useDefaultAutoAnalyze === true ? {} : { autoAnalyze: options.autoAnalyze === true }),
     ...(options.reviewCoverageRetries === undefined ? {} : { reviewCoverageRetries: options.reviewCoverageRetries }),
     ...(options.autoDiagram === undefined ? {} : { autoDiagram: options.autoDiagram }),
+    ...(options.runTests === undefined ? {} : { runTests: options.runTests }),
+    ...(options.testCommand === undefined ? {} : { testCommand: options.testCommand }),
+    ...(options.testTimeoutMs === undefined ? {} : { testTimeoutMs: options.testTimeoutMs }),
+    ...(options.testOutputChars === undefined ? {} : { testOutputChars: options.testOutputChars }),
+    ...(options.testSpawn === undefined ? {} : { testSpawn: options.testSpawn }),
   });
 
   async function call(pathname, method = 'GET', body) {
@@ -3218,6 +3225,30 @@ test('autoDiagram off leaves the round without a diagram and refuses a write', a
   }
 });
 
+/** A fake child process with the surface runTestCommand uses. */
+function fakeTestChild() {
+  const child = new EventEmitter();
+  child.pid = undefined;
+  child.exitCode = null;
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.killed = false;
+  child.kill = () => {
+    child.killed = true;
+    queueMicrotask(() => child.emit('close', null, 'SIGKILL'));
+    return true;
+  };
+  return child;
+}
+
+function fakeTestSpawn(onSpawn) {
+  return (command, args, options) => {
+    const child = fakeTestChild();
+    queueMicrotask(() => onSpawn({ child, command, args, options }));
+    return child;
+  };
+}
+
 /** Start one review round on a git workspace and wait until it stops reviewing. */
 async function runRound(plugin, workspace, number = 1) {
   await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
@@ -3616,5 +3647,137 @@ test('diagram writes reject a verdict-worded reason, too many views, and a stale
   } finally {
     await plugin.dispose();
     await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('review_run_tests runs the configured command and audits without bumping revision', async () => {
+  const workspace = await makeGitWorkspace();
+  let spawned = null;
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    testCommand: ['fake', 'test'],
+    testSpawn: fakeTestSpawn(({ child, command, args, options }) => {
+      spawned = { command, args, options };
+      child.stdout.write('1 passed\n');
+      child.exitCode = 0;
+      child.emit('close', 0, null);
+    }),
+    fetch: agentFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      const before = revisionOf(await executeTool('review_get', {}, agent));
+      const text = await executeTool('review_run_tests', { filter: 'ime_' }, agent);
+      const after = revisionOf(await executeTool('review_get', {}, agent));
+      assert.match(text, /命令：fake test ime_/);
+      assert.match(text, /退出码：0/);
+      assert.match(text, /1 passed/);
+      assert.equal(after, before, 'a test run must not bump the revision');
+    },
+  });
+  try {
+    const done = await runRound(plugin, workspace);
+    assert.equal(done.status, 'done');
+    assert.deepEqual(spawned.command, 'fake');
+    assert.deepEqual(spawned.args, ['test', 'ime_']);
+    assert.equal(spawned.options.cwd.includes('pr-review'), true);
+    assert.ok(done.audit.some((entry) => entry.tool === 'review_run_tests'));
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('review_run_tests refuses callers outside the running review session', async () => {
+  const plugin = await setup();
+  try {
+    await assert.rejects(
+      () => plugin.runTool('review_run_tests', {}, { session: { id: 'session-main' } }),
+      /只能由审查 Agent 在本轮审查轮次内运行/,
+    );
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('review_run_tests refuses when disabled, with an invalid filter, or without a command', async () => {
+  const workspace = await makeGitWorkspace();
+  const messages = [];
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    runTests: true,
+    testSpawn: fakeTestSpawn(({ child }) => {
+      child.exitCode = 0;
+      child.emit('close', 0, null);
+    }),
+    fetch: agentFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      try {
+        await executeTool('review_run_tests', { filter: 'bad; rm -rf /' }, agent);
+      } catch (error) {
+        messages.push(error.message);
+      }
+    },
+  });
+  try {
+    await runRound(plugin, workspace);
+    assert.match(String(messages[0]), /filter 只允许/);
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+
+  const offWorkspace = await makeGitWorkspace();
+  const offMessages = [];
+  const offPlugin = await setup({
+    reviewCoverageRetries: 0,
+    runTests: false,
+    testCommand: ['fake', 'test'],
+    testSpawn: fakeTestSpawn(({ child }) => {
+      child.exitCode = 0;
+      child.emit('close', 0, null);
+    }),
+    fetch: agentFetch(offWorkspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      try {
+        await executeTool('review_run_tests', {}, agent);
+      } catch (error) {
+        offMessages.push(error.message);
+      }
+    },
+  });
+  try {
+    await runRound(offPlugin, offWorkspace);
+    assert.match(String(offMessages[0]), /测试执行已关闭/);
+  } finally {
+    await offPlugin.dispose();
+    await rm(offWorkspace.dir, { recursive: true, force: true });
+  }
+
+  const bareWorkspace = await makeGitWorkspace();
+  const bareMessages = [];
+  const barePlugin = await setup({
+    reviewCoverageRetries: 0,
+    testSpawn: fakeTestSpawn(({ child }) => {
+      child.exitCode = 0;
+      child.emit('close', 0, null);
+    }),
+    fetch: agentFetch(bareWorkspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      try {
+        await executeTool('review_run_tests', {}, agent);
+      } catch (error) {
+        bareMessages.push(error.message);
+      }
+    },
+  });
+  try {
+    await runRound(barePlugin, bareWorkspace);
+    assert.match(String(bareMessages[0]), /未配置测试命令/);
+  } finally {
+    await barePlugin.dispose();
+    await rm(bareWorkspace.dir, { recursive: true, force: true });
   }
 });

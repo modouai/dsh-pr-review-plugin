@@ -66,6 +66,14 @@ import {
   sanitizeDiagram,
   validateDiagramInput,
 } from './diagram-model.js';
+import {
+  TEST_LIMITS,
+  formatTestResult,
+  resolveTestCommand,
+  runTestCommand,
+  sanitizeTestEnv,
+  validateTestFilter,
+} from './test-runner.js';
 
 /** Cordis function-plugin name. */
 export const name = 'pr-review';
@@ -104,6 +112,10 @@ const DEFAULTS = {
   reviewCoverageRetries: 2,
   reviewAgentMaxTokens: 8000,
   autoDiagram: true,
+  runTests: true,
+  testCommand: [],
+  testTimeoutMs: 300000,
+  testOutputChars: 20000,
 };
 
 /** GUI launches can have a minimal PATH; try the common absolute locations too. */
@@ -140,6 +152,10 @@ export const Config = Schema.object({
   reviewCoverageRetries: Schema.number().min(0).max(5).default(DEFAULTS.reviewCoverageRetries),
   reviewAgentMaxTokens: Schema.number().min(1000).default(DEFAULTS.reviewAgentMaxTokens),
   autoDiagram: Schema.boolean().default(DEFAULTS.autoDiagram),
+  runTests: Schema.boolean().default(DEFAULTS.runTests),
+  testCommand: Schema.array(Schema.string()).default(DEFAULTS.testCommand),
+  testTimeoutMs: Schema.number().min(TEST_LIMITS.minTimeoutMs).default(DEFAULTS.testTimeoutMs),
+  testOutputChars: Schema.number().min(TEST_LIMITS.minOutputChars).default(DEFAULTS.testOutputChars),
 });
 
 /** Stable tool failure codes: the tool registry keeps `error.code` for HarnessError only. */
@@ -1377,6 +1393,7 @@ export function apply(ctx, config) {
           await runner.start();
         } finally {
           if (runner !== undefined && agentRuns.get(record.number) === runner) agentRuns.delete(record.number);
+          await stopTestRun(record.number);
           record.reviewCwd = null;
           await worktree.cleanup();
         }
@@ -1404,6 +1421,25 @@ export function apply(ctx, config) {
   const agentRuns = new Map();
   /** Agent session id → PR number, so review_* calls from a runner cannot resolve another PR. */
   const agentReviewBinding = new Map();
+
+  /** PR number → the test process currently running for it; one at a time per PR. */
+  const activeTestRuns = new Map();
+
+  /** Stop the PR's running test process and wait briefly for it to release the worktree. */
+  async function stopTestRun(number) {
+    const entry = activeTestRuns.get(number);
+    if (entry === undefined) return;
+    activeTestRuns.delete(number);
+    try {
+      entry.abort();
+    } catch {
+      // Already aborted.
+    }
+    await Promise.race([
+      entry.done.catch(() => {}),
+      new Promise((resolve) => setTimeout(resolve, 2000)),
+    ]);
+  }
   // Cross-PR agent sessions are capped so a poll cannot start one per listed PR at once.
   const AGENT_CONCURRENCY = 2;
   let agentActive = 0;
@@ -2074,6 +2110,16 @@ export function apply(ctx, config) {
     throw toolError(TOOL_ERROR.conflict, '变更图只能由审查 Agent 写入，且须在本轮审查轮次内。');
   }
 
+  /** Only the session running this record's review may execute tests for it. */
+  function assertTestRunner(record, agent) {
+    const sessionId = agentSessionId(agent);
+    if (sessionId !== '' && record.run?.status === 'running' && record.run.agentSessionId === sessionId) return;
+    if (sessionId !== '' && agentReviewBinding.has(sessionId)) {
+      throw toolError(TOOL_ERROR.conflict, '该审查会话已被新一轮替换或已结束，不能再运行测试；请使用当前审查会话。');
+    }
+    throw toolError(TOOL_ERROR.conflict, '测试只能由审查 Agent 在本轮审查轮次内运行。');
+  }
+
   /** Reject a write whose revision is stale: the model re-reads and retries. */
   function assertToolRevision(record, revision) {
     const current = record.revision ?? 0;
@@ -2082,8 +2128,8 @@ export function apply(ctx, config) {
     }
   }
 
-  /** Append one audit entry and bump the record revision a write just produced. */
-  function recordToolAudit(record, exec, tool, summary) {
+  /** Append one audit entry; a test run passes bumpRevision: false so it never dirties review data. */
+  function recordToolAudit(record, exec, tool, summary, { bumpRevision = true } = {}) {
     const audit = Array.isArray(record.audit) ? record.audit : [];
     audit.push({
       at: Date.now(),
@@ -2093,7 +2139,7 @@ export function apply(ctx, config) {
     });
     if (audit.length > 100) audit.splice(0, audit.length - 100);
     record.audit = audit;
-    record.revision = (record.revision ?? 0) + 1;
+    if (bumpRevision) record.revision = (record.revision ?? 0) + 1;
   }
 
   /** One write's before/after summary for the audit trail. */
@@ -2528,6 +2574,73 @@ export function apply(ctx, config) {
             '引擎：独立只读 Agent',
             '进度用 review_get 查看；不会覆盖原轮的分析。',
           ]);
+        },
+      },
+    ];
+  }
+
+  /** The bounded test runner: one command from config or detection, one safe filter. */
+  function testToolDefinitions(numberProperty, textOutput) {
+    return [
+      {
+        name: 'review_run_tests',
+        description: '在 PR head 的临时 worktree 里运行项目测试（profile 配置的 testCommand，或按仓库 manifest 探测），返回退出码、耗时和输出尾部；只用于核实 finding，不写审查数据。',
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            number: numberProperty,
+            filter: {
+              type: 'string',
+              description: `可选的测试过滤串，作为单个参数追加到命令末尾；只允许字母、数字、_ . / : -，不超过 ${TEST_LIMITS.maxFilterChars} 字符。`,
+            },
+          },
+        },
+        output: textOutput,
+        async execute(args, exec) {
+          const record = requireToolReview(exec.agent, args.number);
+          assertTestRunner(record, exec.agent);
+          if (settings.runTests === false) {
+            throw toolError(TOOL_ERROR.conflict, '测试执行已关闭（runTests: false）。');
+          }
+          const cwd = record.reviewCwd;
+          if (typeof cwd !== 'string' || cwd === '') {
+            throw toolError(TOOL_ERROR.conflict, '测试只能在审查轮次内运行（当前没有 PR head 工作区）。');
+          }
+          let filter;
+          try {
+            filter = validateTestFilter(args.filter);
+          } catch (error) {
+            throw toolError(TOOL_ERROR.invalidArgs, error instanceof Error ? error.message : String(error));
+          }
+          const resolved = resolveTestCommand(settings, cwd);
+          if (resolved === null) {
+            throw toolError(TOOL_ERROR.invalidArgs, '未配置测试命令，且无法从仓库 manifest 探测；请在 cordis.patch.yml 配置 testCommand。');
+          }
+          if (activeTestRuns.has(record.number)) {
+            throw toolError(TOOL_ERROR.conflict, '已有测试在运行，等它结束再试。');
+          }
+          const controller = new AbortController();
+          const run = runTestCommand({
+            command: resolved.command,
+            filter,
+            cwd,
+            env: sanitizeTestEnv(),
+            timeoutMs: settings.testTimeoutMs,
+            outputChars: settings.testOutputChars,
+            signal: controller.signal,
+            spawn: typeof settings.testSpawn === 'function' ? settings.testSpawn : undefined,
+          });
+          activeTestRuns.set(record.number, { abort: () => controller.abort(), done: run });
+          let result;
+          try {
+            result = await run;
+          } finally {
+            activeTestRuns.delete(record.number);
+          }
+          const label = `${resolved.source === 'config' ? '配置' : '探测'}：${resolved.command.join(' ')}${filter === '' ? '' : ` ${filter}`} → ${result.timedOut ? '超时' : `exit ${result.exitCode ?? result.signal ?? '?'}`}`;
+          recordToolAudit(record, exec, 'review_run_tests', label, { bumpRevision: false });
+          return toolText([formatTestResult(result)]);
         },
       },
     ];
@@ -3096,6 +3209,7 @@ export function apply(ctx, config) {
     const definitions = [
       ...readOnlyToolDefinitions(numberProperty, textOutput),
       ...agentReviewToolDefinitions(numberProperty, textOutput),
+      ...testToolDefinitions(numberProperty, textOutput),
       ...writeToolDefinitions(numberProperty, textOutput),
       ...actionToolDefinitions(numberProperty, textOutput),
     ];
