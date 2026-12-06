@@ -3701,19 +3701,26 @@ test('DiagramSection says the diagram arrives when the round finishes', () => {
 });
 
 test('OverviewPage renders the diagram between the digest and the findings', () => {
-  const { parts, fake } = loadClient();
-  const t = translator(parts);
+  const client = loadClient();
   const review = diagramReview();
   review.report = { summary: '改动概述正文', order: [] };
   review.findings = [];
   review.coverage = { analyzed: 1, total: 1, unanalyzed: [] };
-  const rendered = fake.render(fake.React.createElement(parts.OverviewPage, {
-    review, t, phase: 'done', onOpenFile: () => {}, feedbackBusy: false, onCheckFeedback: () => {},
-  }));
-  const text = rendered.textOnly;
+  const text = renderOverview(client, review).textOnly;
   const digestAt = text.indexOf('改动概述正文');
   const diagramAt = text.indexOf('命令路径上下文');
   const findingsAt = text.indexOf('审查发现');
   assert.ok(digestAt >= 0 && diagramAt > digestAt, 'diagram follows the digest');
   assert.ok(findingsAt > diagramAt, 'findings follow the diagram');
+});
+
+test('OverviewPage omits the diagram section when the review has none', () => {
+  const client = loadClient();
+  const review = diagramReview();
+  review.diagram = null;
+  review.report = { summary: '改动概述正文', order: [] };
+  review.findings = [];
+  review.coverage = { analyzed: 1, total: 1, unanalyzed: [] };
+  const text = renderOverview(client, review).textOnly;
+  assert.doesNotMatch(text, /变更图/);
 });

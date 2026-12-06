@@ -25,7 +25,9 @@ window.__ModuleLoader__.load({
         ConclusionBlock, FeedbackBlock, PublishedBlock,
         conclusionMetaLine, overviewFooter,
       } = conclusion;
-      const { DiagramSection } = diagram;
+      const {
+        DiagramSection,
+      } = diagram;
 
       /**
        * Left column: the overview entry, the changed-file header, the file list, and — on the
