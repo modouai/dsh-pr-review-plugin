@@ -904,6 +904,7 @@ window.__ModuleLoader__.load({
 .prr-dg-node[data-change="removed"] rect{stroke:var(--dsw-alias-label-secondary);stroke-width:1.6;stroke-dasharray:5 4;opacity:.65}
 .prr-dg-node[data-emphasis="true"] rect{stroke-width:3.2}
 .prr-dg-node[data-focused="true"] rect{stroke:var(--dsw-alias-brand-primary);stroke-width:3}
+.prr-dg-node.prr-dg-hover rect{stroke:var(--dsw-alias-brand-primary);stroke-width:2.4}
 .prr-dg-label{font-size:12px;font-weight:600;font-family:inherit;fill:var(--dsw-alias-label-primary)}
 .prr-dg-sublabel{font:11px/1 ui-monospace,SFMono-Regular,Menlo,monospace;fill:var(--dsw-alias-label-secondary)}
 .prr-dg-edge{fill:none;stroke:var(--dsw-alias-label-secondary);stroke-width:1.2;opacity:.7}

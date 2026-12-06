@@ -3653,3 +3653,49 @@ test('DiagramSection flags a diagram from an earlier head', () => {
   }));
   assert.match(rendered.textOnly, /这张图对应较早的提交/);
 });
+
+test('DiagramCanvas highlights the hovered node and its neighbours without dimming', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  const spec = {
+    nodes: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }, { id: 'c', label: 'C' }],
+    edges: [{ from: 'a', to: 'b' }, { from: 'b', to: 'c' }],
+  };
+  const layout = plain(parts.layoutDiagram('architecture', spec, (value) => String(value).length * 8));
+  const rendered = fake.render(fake.React.createElement(parts.DiagramCanvas, {
+    layout, focusedId: null, hoverId: 'a', onFocus: () => {}, onHover: () => {}, onOpenFile: () => {}, t,
+  }));
+  const node = (id) => rendered.elements.find((element) => element.type === 'g' && element.props['data-node-id'] === id);
+  assert.equal(node('a').props.className.includes('prr-dg-hover'), true);
+  assert.equal(node('b').props.className.includes('prr-dg-hover'), true);
+  assert.equal(node('c').props.className.includes('prr-dg-hover'), false);
+  assert.equal(node('c').props.className.includes('prr-dg-dim'), false, 'hover does not dim');
+});
+
+test('DiagramSection renders every view tab and marks the active one', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  const review = diagramReview();
+  review.diagram.views.push({
+    id: 'flow', type: 'sequence', title: '时序', caption: '',
+    spec: { type: 'sequence', title: '时序', nodes: [{ id: 'a', label: 'A' }], edges: [] },
+    changes: [],
+  });
+  const rendered = fake.render(fake.React.createElement(parts.DiagramSection, {
+    review, t, onOpenFile: () => {},
+  }));
+  const tabs = rendered.elements.filter((element) => element.type === 'button' && element.props.className === 'prr-dg-tab');
+  assert.equal(tabs.length, 2);
+  assert.equal(tabs[0].props['data-active'], 'true');
+  assert.equal(tabs[1].props['data-active'], 'false');
+});
+
+test('DiagramSection says the diagram arrives when the round finishes', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  const rendered = fake.render(fake.React.createElement(parts.DiagramSection, {
+    review: { status: 'reviewing', pull: { headSha: 'abc' }, diagram: { gate: { decision: 'material' }, status: 'pending' } },
+    t, onOpenFile: () => {},
+  }));
+  assert.match(rendered.textOnly, /本轮审查收尾时生成/);
+});

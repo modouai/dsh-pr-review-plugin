@@ -210,15 +210,16 @@ window.__ModuleLoader__.load({
     }
 
     /** The SVG for one laid-out view. Focus dims everything but the node and its neighbours. */
-    function DiagramCanvas({ layout, focusedId = null, onFocus, onOpenFile, t, zoom = 1, pan = { x: 0, y: 0 } }) {
+    function DiagramCanvas({ layout, focusedId = null, hoverId = null, onFocus, onHover = null, onOpenFile, t, zoom = 1, pan = { x: 0, y: 0 } }) {
       if (layout === null || layout === undefined) return null;
       const focus = focusedId === null || focusedId === undefined ? null : focusedId;
+      const active = focus ?? (hoverId ?? null);
       const neighbour = new Set();
-      if (focus !== null) {
-        neighbour.add(focus);
+      if (active !== null) {
+        neighbour.add(active);
         for (const edge of layout.edges) {
-          if (edge.from === focus) neighbour.add(edge.to);
-          if (edge.to === focus) neighbour.add(edge.from);
+          if (edge.from === active) neighbour.add(edge.to);
+          if (edge.to === active) neighbour.add(edge.from);
         }
       }
       const focusedNode = focus === null ? null : layout.nodes.find((node) => node.id === focus) ?? null;
@@ -250,13 +251,15 @@ window.__ModuleLoader__.load({
           edge.label ? h('text', { x: edge.labelX, y: edge.labelY, className: 'prr-dg-edge-label' }, edge.label) : null)),
           layout.nodes.map((node) => h('g', {
             key: `n:${node.id}`,
-            className: `prr-dg-node${focus !== null && !neighbour.has(node.id) ? ' prr-dg-dim' : ''}`,
+            className: `prr-dg-node${focus !== null && !neighbour.has(node.id) ? ' prr-dg-dim' : ''}${focus === null && active !== null && neighbour.has(node.id) ? ' prr-dg-hover' : ''}`,
             'data-node-id': node.id,
             'data-change': node.change ?? '',
             'data-emphasis': node.emphasis === true ? 'true' : 'false',
             'data-focused': node.id === focus ? 'true' : 'false',
             role: 'button',
             tabIndex: 0,
+            onMouseEnter: () => onHover?.(node.id),
+            onMouseLeave: () => onHover?.(null),
             onClick: (event) => {
               event.stopPropagation();
               onFocus(node.id);
@@ -292,10 +295,11 @@ window.__ModuleLoader__.load({
       const [zoom, setZoom] = React.useState(1);
       const [pan, setPan] = React.useState({ x: 0, y: 0 });
       const [focusedId, setFocusedId] = React.useState(null);
+      const [hoverId, setHoverId] = React.useState(null);
       const [containerWidth, setContainerWidth] = React.useState(640);
       const containerRef = React.useRef(null);
       const dragRef = React.useRef(null);
-      const measure = React.useMemo(() => defaultMeasure(), []);
+      const measure = React.useMemo(() => defaultMeasure, []);
       React.useEffect(() => {
         const element = containerRef.current;
         if (element === null || typeof ResizeObserver === 'undefined') return undefined;
@@ -312,6 +316,8 @@ window.__ModuleLoader__.load({
       );
       const zoomBy = (factor) => setZoom((value) => Math.min(3, Math.max(0.4, Math.round(value * factor * 10) / 10)));
       const onPointerDown = (event) => {
+        if (event.button !== 0) return;
+        if (typeof event.target?.closest === 'function' && event.target.closest('.prr-dg-node, button')) return;
         dragRef.current = { x: event.clientX, y: event.clientY, pan: { ...pan } };
         event.currentTarget.setPointerCapture?.(event.pointerId);
       };
@@ -339,8 +345,9 @@ window.__ModuleLoader__.load({
           onPointerDown,
           onPointerMove,
           onPointerUp,
+          onPointerCancel: () => { dragRef.current = null; },
           onClick: () => setFocusedId(null),
-        }, h(DiagramCanvas, { layout, focusedId, onFocus: setFocusedId, onOpenFile, t, zoom, pan })),
+        }, h(DiagramCanvas, { layout, focusedId, hoverId, onFocus: setFocusedId, onHover: setHoverId, onOpenFile, t, zoom, pan })),
         h('div', { className: 'prr-dg-legend' },
           h('span', null, h('i', { 'data-change': 'added' }), t('diagramLegendAdded')),
           h('span', null, h('i', { 'data-change': 'modified' }), t('diagramLegendModified')),
@@ -397,7 +404,7 @@ window.__ModuleLoader__.load({
                 h('div', { className: 'prr-text' }, diagram.title ?? ''),
                 diagram.summary ? h('div', { className: 'prr-text prr-subtle' }, diagram.summary) : null,
               ),
-              h(DiagramView, { view: active, t, onOpenFile }),
+              h(DiagramView, { key: active.id, view: active, t, onOpenFile }),
             );
       } else if (diagram.status === 'running') {
         body = h('div', { className: 'prr-card' }, h('div', { className: 'prr-subtle' }, t('diagramRunning')));
