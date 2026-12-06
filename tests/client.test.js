@@ -3566,6 +3566,12 @@ test('DiagramCanvas dims everything but the focused node and its neighbours', ()
   assert.deepEqual(focused, ['a', 'a']);
   rendered.elements.find((element) => element.type === 'button' && fake.textOf(element) === '打开 diff').props.onClick();
   assert.deepEqual(opened, [['src/a.ts', 3]]);
+  const focusCalls = [];
+  const clicked = fake.render(fake.React.createElement(parts.DiagramCanvas, {
+    layout, focusedId: null, onFocus: (id) => focusCalls.push(id), onOpenFile: () => {}, t,
+  }));
+  clicked.elements.find((element) => element.type === 'g' && element.props['data-node-id'] === 'a').props.onClick({ stopPropagation: () => {} });
+  assert.deepEqual(focusCalls, ['a']);
 });
 
 test('DiagramCanvas opens base-side evidence without a line', () => {
@@ -3698,6 +3704,22 @@ test('DiagramSection says the diagram arrives when the round finishes', () => {
     t, onOpenFile: () => {},
   }));
   assert.match(rendered.textOnly, /本轮审查收尾时生成/);
+});
+
+test('DiagramCanvas clips a long label with an ellipsis', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  const layout = plain(parts.layoutDiagram('architecture', {
+    nodes: [{ id: 'a', label: 'x'.repeat(80) }],
+    edges: [],
+  }, (value) => String(value).length * 8));
+  const rendered = fake.render(fake.React.createElement(parts.DiagramCanvas, {
+    layout, focusedId: null, onFocus: () => {}, onOpenFile: () => {}, t,
+  }));
+  const label = rendered.elements.find((element) => element.type === 'text' && element.props.className === 'prr-dg-label');
+  const text = fake.textOf(label);
+  assert.ok(text.endsWith('…'), 'the label is clipped');
+  assert.ok(text.length < 80, 'the clipped label is shorter than the source');
 });
 
 test('OverviewPage renders the diagram between the digest and the findings', () => {

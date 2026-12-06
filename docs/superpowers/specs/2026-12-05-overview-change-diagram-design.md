@@ -390,6 +390,8 @@ interface DiagramChange {
 - Alembic、Rails 迁移这类用代码写的迁移不会被识别为 schema 改动。
 - GitHub 把复制文件报成 `copied`，没有行数时按纯重命名处理。
 
+面板布局的已知取舍：列内按数组序排布，未做邻居平均排序；成环时按最长路径分层而非首次到达的层级；变更清单一行的顺序是「变更 tag · subject · 路径:行」；门槛 `immaterial` 先于 `done` 判断（服务端不会产出 done 加 immaterial 的组合）。
+
 ### 阶段 2：面板与文档
 
 `client.diagram.js`（布局、渲染、交互）、总览接入、i18n、README（中英）；`cordis.patch.yml` 的配置在阶段 1 已加，版本在阶段 1 已升到 0.6.0，阶段 2 都不重复改。

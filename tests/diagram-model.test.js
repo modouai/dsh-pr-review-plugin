@@ -568,6 +568,7 @@ test('diagramChanges skips malformed elements instead of throwing', () => {
   assert.deepEqual(diagramChanges({ nodes: [], edges: [{ from: 'a', to: 'b', change: 'added' }] }), []);
   // An element whose evidence has no usable line yields no row, not a row without a line.
   assert.deepEqual(diagramChanges({ nodes: [{ id: 'a', label: 'A', change: 'added', evidence: { path: 'src/ledger.ts' } }], edges: [] }), []);
+  assert.deepEqual(diagramChanges({ nodes: [{ id: 'a', label: 'A', change: 'weird', evidence: { path: 'p', line: 1 } }], edges: [] }), []);
 });
 
 test('diagramChanges reads the side from the evidence field that holds the usable line', () => {

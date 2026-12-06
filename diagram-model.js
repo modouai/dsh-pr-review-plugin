@@ -362,7 +362,7 @@ export function diagramChanges(spec) {
     return null;
   };
   const changed = (element) => element !== null && typeof element === 'object'
-    && typeof element.change === 'string' && element.change !== ''
+    && typeof element.change === 'string' && CHANGE_STATUSES.includes(element.change)
     && element.evidence !== null && typeof element.evidence === 'object'
     && typeof element.evidence.path === 'string' && element.evidence.path !== ''
     && lineOf(element.evidence) !== null;

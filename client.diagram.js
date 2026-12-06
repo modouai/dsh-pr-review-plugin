@@ -8,7 +8,7 @@ window.__ModuleLoader__.load({
     const h = React.createElement;
 
     /** The SVG text style used by the layout measurer and the renderer. */
-    const NODE_FONT = '12px -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif';
+    const NODE_FONT = '600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif';
 
     function defaultMeasure(value) {
       if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
@@ -29,6 +29,20 @@ window.__ModuleLoader__.load({
       } catch {
         return fallback;
       }
+    };
+    const clipText = (measure, value, maxWidth) => {
+      const text = textOf(value);
+      const limit = Math.max(24, maxWidth);
+      if (widthOf(measure, text, text.length * 7) <= limit) return text;
+      let low = 0;
+      let high = text.length;
+      while (low < high) {
+        const middle = Math.ceil((low + high) / 2);
+        const candidate = `${text.slice(0, middle)}…`;
+        if (widthOf(measure, candidate, candidate.length * 7) <= limit) low = middle;
+        else high = middle - 1;
+      }
+      return `${text.slice(0, low)}…`;
     };
     const nodeLabel = (node) => (typeof node?.label === 'string' && node.label.trim() !== ''
       ? node.label
@@ -248,7 +262,7 @@ window.__ModuleLoader__.load({
             'data-kind': edge.kind ?? '',
           },
           h('path', { d: edge.path, markerEnd: 'url(#prr-dg-arrow)' }),
-          edge.label ? h('text', { x: edge.labelX, y: edge.labelY, className: 'prr-dg-edge-label' }, edge.label) : null)),
+          edge.label ? h('text', { x: edge.labelX, y: edge.labelY, className: 'prr-dg-edge-label' }, clipText(defaultMeasure, edge.label, 180)) : null)),
           layout.nodes.map((node) => h('g', {
             key: `n:${node.id}`,
             className: `prr-dg-node${focus !== null && !neighbour.has(node.id) ? ' prr-dg-dim' : ''}${focus === null && active !== null && neighbour.has(node.id) ? ' prr-dg-hover' : ''}`,
@@ -272,8 +286,8 @@ window.__ModuleLoader__.load({
             },
           },
           h('rect', { x: node.x, y: node.y, width: node.width, height: node.height, rx: 8 }),
-          h('text', { x: node.x + 10, y: node.y + 17, className: 'prr-dg-label' }, nodeLabel(node)),
-          node.sublabel ? h('text', { x: node.x + 10, y: node.y + 33, className: 'prr-dg-sublabel' }, node.sublabel) : null)),
+          h('text', { x: node.x + 10, y: node.y + 17, className: 'prr-dg-label' }, clipText(defaultMeasure, nodeLabel(node), node.width - 20)),
+          node.sublabel ? h('text', { x: node.x + 10, y: node.y + 33, className: 'prr-dg-sublabel' }, clipText(defaultMeasure, node.sublabel, node.width - 20)) : null)),
         ),
         ),
         focusedNode ? h('div', { className: 'prr-dg-detail' },
@@ -299,6 +313,7 @@ window.__ModuleLoader__.load({
       const [containerWidth, setContainerWidth] = React.useState(640);
       const containerRef = React.useRef(null);
       const dragRef = React.useRef(null);
+      const suppressClickRef = React.useRef(false);
       const measure = React.useMemo(() => defaultMeasure, []);
       React.useEffect(() => {
         const element = containerRef.current;
@@ -317,13 +332,15 @@ window.__ModuleLoader__.load({
       const zoomBy = (factor) => setZoom((value) => Math.min(3, Math.max(0.4, Math.round(value * factor * 10) / 10)));
       const onPointerDown = (event) => {
         if (event.button !== 0) return;
-        if (typeof event.target?.closest === 'function' && event.target.closest('.prr-dg-node, button')) return;
+        if (typeof event.target?.closest === 'function' && event.target.closest('.prr-dg-node, button, .prr-dg-detail')) return;
+        suppressClickRef.current = false;
         dragRef.current = { x: event.clientX, y: event.clientY, pan: { ...pan } };
         event.currentTarget.setPointerCapture?.(event.pointerId);
       };
       const onPointerMove = (event) => {
         const start = dragRef.current;
         if (start === null) return;
+        if (Math.abs(event.clientX - start.x) + Math.abs(event.clientY - start.y) > 4) suppressClickRef.current = true;
         setPan({ x: start.pan.x + event.clientX - start.x, y: start.pan.y + event.clientY - start.y });
       };
       const onPointerUp = () => { dragRef.current = null; };
@@ -346,7 +363,14 @@ window.__ModuleLoader__.load({
           onPointerMove,
           onPointerUp,
           onPointerCancel: () => { dragRef.current = null; },
-          onClick: () => setFocusedId(null),
+          onClick: (event) => {
+            if (typeof event.target?.closest === 'function' && event.target.closest('.prr-dg-node, button, .prr-dg-detail')) return;
+            if (suppressClickRef.current) {
+              suppressClickRef.current = false;
+              return;
+            }
+            setFocusedId(null);
+          },
         }, h(DiagramCanvas, { layout, focusedId, hoverId, onFocus: setFocusedId, onHover: setHoverId, onOpenFile, t, zoom, pan })),
         h('div', { className: 'prr-dg-legend' },
           h('span', null, h('i', { 'data-change': 'added' }), t('diagramLegendAdded')),
