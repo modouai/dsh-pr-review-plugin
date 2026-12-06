@@ -1,7 +1,7 @@
 # 总览变更图设计：自研窄口径的变更图
 
 日期：2026-12-05
-状态：阶段 1 已实现，待实机探针
+状态：阶段 1 与阶段 2 已实现，待实机验证
 关联：`2026-11-22-agent-driven-review-design.md`（只读 Agent 审查轮次）；`2026-11-30-findings-single-source-design.md`（finding 单一事实源）
 
 ## 1. 背景与问题

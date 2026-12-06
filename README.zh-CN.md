@@ -26,7 +26,7 @@
 
 写入：`review_update_analysis`、`review_update_report`、`review_add_finding`、`review_update_finding`、`review_remove_finding`、`review_update_conclusion`、`review_update_diagram`（乐观锁保护），以及面板动作 `review_publish`、`review_get_links`。finding 是唯一事实源，severity 只有 `block` / `suggest`；总览、结论与发布评论的 verdict 都由 finding 派生。
 
-变更图（`review_update_diagram`）只在审查 Agent 的任务要求出图时写入：改动是实质性的才出图，带变更的元素都要指向 PR diff 里真实存在的一行。面板里的「变更图」一节属于阶段 2，本阶段只在数据里下发。
+变更图（`review_update_diagram`）只在审查 Agent 的任务要求出图时写入：改动是实质性的才出图，带变更的元素都要指向 PR diff 里真实存在的一行。面板里的「变更图」一节在「改动概述」与「审查发现」之间：三种图（architecture / sequence / erd）以原生 SVG 渲染，支持页签、悬停高亮、单击聚焦、缩放与拖拽；图下方是服务端派生的变更清单，点击可打开对应 diff。
 
 审查 Agent 还可以用 `review_run_tests` 在 PR head 的临时 worktree 里运行项目测试（配置的 `testCommand`，或按仓库 manifest 探测），返回退出码、耗时和输出尾部；它不写审查数据，只用于在报 block 前复现。
 
