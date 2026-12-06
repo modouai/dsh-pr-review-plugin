@@ -3510,6 +3510,7 @@ test('layoutDiagram compacts sequence rows after dropping a dangling edge', () =
     edges: [{ from: 'ui', to: 'nope' }, { from: 'ui', to: 'daemon' }, { from: 'daemon', to: 'ui' }],
   }, measure));
   assert.equal(layout.edges.length, 2, 'the dangling edge is dropped');
+  assert.equal(layout.edges[0].y, 20 + 40 + 30, 'the first row sits right under the heads');
   assert.equal(layout.edges[1].y - layout.edges[0].y, 34, 'remaining rows are consecutive');
 });
 
@@ -3560,7 +3561,8 @@ test('DiagramCanvas dims everything but the focused node and its neighbours', ()
   assert.match(stage.props.transform, /scale\(1\)/);
   assert.match(rendered.textOnly, /改了入口/);
   node('a').props.onKeyDown({ key: 'Enter', preventDefault: () => {}, stopPropagation: () => {} });
-  assert.deepEqual(focused, ['a']);
+  node('a').props.onKeyDown({ key: ' ', preventDefault: () => {}, stopPropagation: () => {} });
+  assert.deepEqual(focused, ['a', 'a']);
   rendered.elements.find((element) => element.type === 'button' && fake.textOf(element) === '打开 diff').props.onClick();
   assert.deepEqual(opened, [['src/a.ts', 3]]);
 });
