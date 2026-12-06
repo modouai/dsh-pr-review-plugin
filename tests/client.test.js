@@ -25,6 +25,7 @@ const EXPORT_MARKER = "    return {\n      inject: ['slots'],\n      apply(ctx) 
 /** Internals the tests need; every name must exist in the client factory scope. */
 const EXPOSED = [
   'DICT',
+  'layoutDiagram',
   'CSS',
   'api',
   'OverviewPage',
@@ -3416,4 +3417,67 @@ test('the publish modal opens only when the preview flag is set alongside a prev
     'the confirmation dialog opens when the flag is set with a preview',
   );
   assert.ok(open.textOnly.includes('preview body'));
+});
+
+test('layoutDiagram layers architecture nodes and keeps them apart', () => {
+  const { parts } = loadClient();
+  const spec = {
+    nodes: [
+      { id: 'a', label: 'A', change: 'added' },
+      { id: 'b', label: 'B', change: 'modified' },
+      { id: 'c', label: 'C' },
+    ],
+    edges: [{ from: 'a', to: 'b' }, { from: 'b', to: 'c' }],
+    groups: [],
+  };
+  const layout = plain(parts.layoutDiagram('architecture', spec, (value) => String(value).length * 8));
+  assert.equal(layout.nodes.length, 3);
+  const xOf = (id) => layout.nodes.find((node) => node.id === id).x;
+  assert.ok(xOf('b') > xOf('a') && xOf('c') > xOf('b'), 'longest path orders the columns');
+  for (const [first, second] of [['a', 'b'], ['b', 'c'], ['a', 'c']]) {
+    const one = layout.nodes.find((node) => node.id === first);
+    const two = layout.nodes.find((node) => node.id === second);
+    const overlap = one.x < two.x + two.width && two.x < one.x + one.width
+      && one.y < two.y + two.height && two.y < one.y + one.height;
+    assert.equal(overlap, false, `${first} and ${second} must not overlap`);
+  }
+  assert.equal(layout.edges.length, 2);
+  assert.ok(layout.edges.every((edge) => edge.path.startsWith('M ')));
+});
+
+test('layoutDiagram lays sequence participants in a row and messages top-down', () => {
+  const { parts } = loadClient();
+  const spec = {
+    nodes: [{ id: 'ui', label: 'UI' }, { id: 'daemon', label: 'Daemon' }],
+    edges: [{ from: 'ui', to: 'daemon', label: 'query' }, { from: 'daemon', to: 'daemon', label: 'retry' }],
+  };
+  const layout = plain(parts.layoutDiagram('sequence', spec, (value) => String(value).length * 8));
+  assert.equal(layout.nodes[0].x < layout.nodes[1].x, true);
+  assert.equal(layout.edges.length, 2);
+  assert.equal(layout.edges[0].y < layout.edges[1].y, true);
+  assert.match(layout.edges[1].path, /c /, 'a self call draws a loop');
+});
+
+test('layoutDiagram grids erd cards to the container width', () => {
+  const { parts } = loadClient();
+  const spec = {
+    nodes: ['a', 'b', 'c', 'd', 'e'].map((id) => ({ id, label: id.toUpperCase() })),
+    edges: [{ from: 'a', to: 'b', label: '1:N' }],
+  };
+  const layout = plain(parts.layoutDiagram('erd', spec, (value) => String(value).length * 8, 640));
+  assert.equal(layout.nodes.length, 5);
+  assert.equal(layout.nodes[0].y, layout.nodes[1].y, 'first row shares y');
+  assert.equal(layout.nodes[3].x, layout.nodes[0].x, 'second row returns to the first column');
+  assert.ok(layout.nodes[3].y > layout.nodes[0].y);
+  assert.match(layout.edges[0].path, /L /);
+});
+
+test('layoutDiagram tolerates malformed specs', () => {
+  const { parts } = loadClient();
+  for (const type of ['architecture', 'sequence', 'erd']) {
+    const layout = plain(parts.layoutDiagram(type, {}, (value) => String(value).length * 8));
+    assert.equal(layout.nodes.length, 0);
+    assert.equal(layout.edges.length, 0);
+    assert.ok(layout.width > 0 && layout.height > 0);
+  }
 });

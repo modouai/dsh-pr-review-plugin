@@ -6,7 +6,7 @@
 // Revision stamp: the Host derives a package's revision from this entry file only, so the
 // stamp below is rewritten by scripts/stamp.js whenever a chunk changes. That keeps
 // `/plugins/<pkg>/client.<area>.js?rev=<entry rev>` cache-busting honest.
-// pr-review chunks: 69b2bbad4637
+// pr-review chunks: d889d53e92c9
 window.__ModuleLoader__.load({
   id: '@modouai/dsh-pr-review',
   factory(require) {
@@ -27,9 +27,10 @@ window.__ModuleLoader__.load({
       { area: 'core', file: 'client.core.js', deps: [] },
       { area: 'components', file: 'client.components.js', deps: ['core'] },
       { area: 'conclusion', file: 'client.conclusion.js', deps: ['core'] },
+      { area: 'diagram', file: 'client.diagram.js', deps: [] },
       { area: 'preview', file: 'client.preview.js', deps: ['core'] },
       { area: 'hooks', file: 'client.hooks.js', deps: ['core'] },
-      { area: 'views', file: 'client.views.js', deps: ['core', 'components', 'conclusion'] },
+      { area: 'views', file: 'client.views.js', deps: ['core', 'components', 'conclusion', 'diagram'] },
       { area: 'workspace', file: 'client.workspace.js', deps: ['i18n', 'core', 'components', 'preview', 'hooks', 'views'] },
       { area: 'sidebar', file: 'client.sidebar.js', deps: ['i18n', 'core', 'workspace'] },
       { area: 'entries', file: 'client.entries.js', deps: ['i18n', 'core'] },
