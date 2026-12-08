@@ -3862,6 +3862,7 @@ test('layoutDiagram spreads edges across a node side and routes back edges on la
   const back = lanes.edges.find((edge) => edge.from === 'a' && edge.to === 'b');
   assert.match(back.path, /Q /, 'a back edge is routed on a lane');
   assert.notEqual(back.x1, back.x2, 'the back edge leaves and enters through top ports');
+  assert.ok(back.labelY < Math.min(...lanes.nodes.map((node) => node.y)), 'the lane sits above the graph');
 });
 
 test('diagram edge labels paint a background halo', () => {

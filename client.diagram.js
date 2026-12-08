@@ -95,12 +95,6 @@ window.__ModuleLoader__.load({
           y += size.height + gapY;
         }
       });
-      const width = margin * 2 + (maxLayer + 1) * nodeWidth + maxLayer * gapX;
-      let height = innerHeight + margin * 2;
-      const placedNodes = [...placed.values()];
-      const graphTop = placedNodes.length === 0 ? margin : Math.min(...placedNodes.map((node) => node.y));
-      const graphBottom = placedNodes.length === 0 ? margin : Math.max(...placedNodes.map((node) => node.y + node.height));
-      const topCapacity = Math.max(0, Math.floor((graphTop - 44) / 16) + 1);
       const forward = [];
       const backward = [];
       for (const [index, edge] of edges.entries()) {
@@ -111,6 +105,18 @@ window.__ModuleLoader__.load({
         if (to.layer > from.layer) forward.push(record);
         else backward.push(record);
       }
+      // Keep room above the graph for a couple of back-edge lanes; without it the top is
+      // exactly `margin`, so every back edge would fall back to the bottom lane.
+      const topPad = backward.length > 0 ? 48 : 0;
+      if (topPad > 0) {
+        for (const node of placed.values()) node.y += topPad;
+      }
+      const width = margin * 2 + (maxLayer + 1) * nodeWidth + maxLayer * gapX;
+      let height = innerHeight + margin * 2 + topPad;
+      const placedNodes = [...placed.values()];
+      const graphTop = placedNodes.length === 0 ? margin : Math.min(...placedNodes.map((node) => node.y));
+      const graphBottom = placedNodes.length === 0 ? margin : Math.max(...placedNodes.map((node) => node.y + node.height));
+      const topCapacity = Math.max(0, Math.floor((graphTop - 44) / 16) + 1);
       // Distribute edges along the node side they leave or enter, so a fan of edges
       // does not collapse onto one arrow point. The node object is the key: restored
       // specs may carry ids that are missing or contain separators.
