@@ -715,6 +715,10 @@ window.__ModuleLoader__.load({
           const reasonMap = new Map(orderList.map((item) => [item.file, item.reason]));
           const verdicts = review.fileVerdicts ?? {};
           const analyzing = review.status === 'reviewing';
+          const unfinished = analyzing
+            || review.status === 'incomplete'
+            || review.status === 'error'
+            || review.status === 'cancelled';
           const analysisByFile = new Map((review.analyses ?? []).map((entry) => [entry.file, entry]));
           const paths = [];
           const seen = new Set();
@@ -739,11 +743,11 @@ window.__ModuleLoader__.load({
               deletions: file.deletions ?? 0,
               order: (orderIndex.get(path) ?? orderIndex.size) + 1,
               reason: reasonMap.get(path) ?? '',
-              // A file still being analyzed has no verdict yet: a grey dot, not the
-              // green pass that an empty findings list would otherwise imply.
-              severity: analyzing && analysisByFile.get(path)?.status !== 'done'
-                ? 'pending'
-                : (verdicts[path] ?? ''),
+              // A file with no completed analysis has no verdict yet: grey while the round
+              // runs or ends abnormally, instead of the green pass an empty findings list implies.
+              severity: analysisByFile.get(path)?.status === 'done'
+                ? (verdicts[path] ?? '')
+                : (unfinished ? 'pending' : (verdicts[path] ?? '')),
             };
           });
         }, [review]);

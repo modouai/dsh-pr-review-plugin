@@ -2629,6 +2629,9 @@ export function apply(ctx, config) {
           if (resolved === null) {
             throw toolError(TOOL_ERROR.invalidArgs, '未配置测试命令，且无法从仓库 manifest 探测；请在 cordis.patch.yml 配置 testCommand。');
           }
+          if (filter !== '' && resolved.command[0] === 'go') {
+            throw toolError(TOOL_ERROR.invalidArgs, 'go test 不支持把 filter 作为位置参数；请不加 filter，或把过滤条件写进 testCommand。');
+          }
           if (activeTestRuns.has(record.number)) {
             throw toolError(TOOL_ERROR.conflict, '已有测试在运行，等它结束再试。');
           }
