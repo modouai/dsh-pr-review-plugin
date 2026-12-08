@@ -28,6 +28,7 @@ const EXPOSED = [
   'layoutDiagram',
   'DiagramCanvas',
   'DiagramSection',
+  'DiagramModal',
   'CSS',
   'api',
   'OverviewPage',
@@ -3915,4 +3916,27 @@ test('layoutDiagram tolerates node ids that look like separators', () => {
   }, (value) => String(value).length * 8));
   assert.equal(layout.nodes.length, 2);
   assert.equal(layout.edges.length, 1);
+});
+
+test('DiagramModal opens the large view with zoom and close', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  const view = diagramReview().diagram.views[0];
+  const rendered = fake.render(fake.React.createElement(parts.DiagramModal, {
+    view, t, onOpenFile: () => {}, onClose: () => {},
+  }));
+  assert.match(rendered.textOnly, /模块变化/);
+  assert.match(rendered.textOnly, /关闭/);
+  assert.match(rendered.textOnly, /放大/);
+  assert.ok(rendered.elements.some((element) => element.type === 'svg'), 'the large canvas renders');
+  assert.ok(rendered.elements.some((element) => element.props?.className === 'prr-dg-modal'));
+});
+
+test('DiagramSection offers the large-view button', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  const rendered = fake.render(fake.React.createElement(parts.DiagramSection, {
+    review: diagramReview(), t, onOpenFile: () => {},
+  }));
+  assert.match(rendered.textOnly, /打开大图/);
 });
