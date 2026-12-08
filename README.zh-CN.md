@@ -28,7 +28,9 @@
 
 变更图（`review_update_diagram`）只在审查 Agent 的任务要求出图时写入：改动是实质性的才出图，带变更的元素都要指向 PR diff 里真实存在的一行。面板里的「变更图」一节在「改动概述」与「审查发现」之间：三种图（architecture / sequence / erd）以原生 SVG 渲染，支持页签、悬停高亮、单击聚焦、缩放与拖拽，也可以「打开大图」在弹窗里查看；图下方是服务端派生的变更清单，点击可打开对应 diff。
 
-审查 Agent 还可以用 `review_run_tests` 在 PR head 的临时 worktree 里运行项目测试（配置的 `testCommand`，或按仓库 manifest 探测），返回退出码、耗时和输出尾部；它不写审查数据，只用于在报 block 前复现。
+审查 Agent 还可以用 `review_run_tests` 在 PR head 的临时 worktree 里运行项目测试（配置的 `testCommand`，或按仓库 manifest 探测），返回退出码、耗时和输出尾部；它不写审查数据，只用于在报 block 前复现。结果带一行判定：环境或依赖不可用时明确写「测试没有真正执行」，不能当成测试失败。
+
+复审结论必须有证据：`fixed` / `still-open` 判定要带 `evidence`，写「路径:行」并附反引号里的真实代码片段（`still-open` 引用的行必须覆盖 finding 的行）；审查 Agent 报 `block` 时，`problem` 里也要写「路径:行」并贴出这几行里的代码。口径 / 取舍这类决策问题不能报 `block`，写成 `suggest`。证据不足会被拒写。
 
 ## 环境要求
 
@@ -164,7 +166,7 @@ dsh --profile <name> --dump-config
 | `testOutputChars` | 数字，≥ 1000 | `20000` | stdout、stderr 各保留尾部这么多字符。 |
 | `commentLanguage` | `zh`、`en` | `zh` | 发布评论的语言（固定标签、标题、附录、署名行），也是内置提示词要求模型使用的输出语言：逐文件分析、最终结论、讨论回答、反馈解析。默认 `zh`，英文仓库需要显式设置 `commentLanguage: en`。语言只在生成时生效，已生成的内容不会被重写。 |
 
-运行测试会以当前用户权限执行 PR 的测试代码。v1 的边界只有临时 worktree、无 shell、环境变量清洗、超时和单并发，没有网络/文件系统沙箱；不想跑测试的仓库设 `runTests: false`。Node/Python 仓库的临时 worktree 没有安装依赖，需要时把 `testCommand` 指向仓库内的 wrapper 脚本。
+运行测试会以当前用户权限执行 PR 的测试代码。v1 的边界只有临时 worktree、无 shell、环境变量清洗、超时和单并发，没有网络/文件系统沙箱；不想跑测试的仓库设 `runTests: false`。临时 worktree 会复用工作区里已装好的依赖（软链 `node_modules`，含两级子包），探测到的命令因此能真正跑起来；工作区没有依赖时，结果会明确写「测试没有真正执行」，不能当成测试失败。
 
 ### 模型与上限
 

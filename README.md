@@ -28,7 +28,9 @@ Write: `review_update_analysis`, `review_update_report`, `review_add_finding`, `
 
 The change diagram (`review_update_diagram`) is written only when the review agent's task asks for one: only material changes get a diagram, and every changed element must point at a line the PR diff actually shows. The overview shows the change diagram between the change digest and the findings: architecture, sequence and ERD views rendered as native SVG, with tabs, hover highlighting, click-to-focus, zoom and pan, plus a large modal view. The server-derived change list below the diagram opens the corresponding diff.
 
-The review agent can also call `review_run_tests` to run the project's tests in the PR head worktree (the configured `testCommand`, or one detected from the repository manifest) and get the exit code, duration and output tails back. It does not write review data; it exists to reproduce before reporting a block.
+The review agent can also call `review_run_tests` to run the project's tests in the PR head worktree (the configured `testCommand`, or one detected from the repository manifest) and get the exit code, duration and output tails back. It does not write review data; it exists to reproduce before reporting a block. The result carries a verdict line: an environment or dependency failure is reported as "the test never executed" and must not be read as a red test.
+
+Re-review verdicts are evidence-bound: a `fixed` or `still-open` resolution needs an `evidence` string with `path:line` plus a backticked code fragment that really exists at the PR head; a `still-open` citation must cover the finding's line. The review agent's `block` findings must cite `path:line` and quote the code inside those lines. Decision questions ("which semantics should this follow?") cannot be filed as `block` — they are `suggest`. Without that evidence the write is refused.
 
 ## Requirements
 
@@ -164,7 +166,7 @@ A workspace that is not a git repository activates no repository: the panel show
 | `testOutputChars` | number ≥ 1000 | `20000` | Characters kept from the tail of each of stdout and stderr. |
 | `commentLanguage` | `zh`, `en` | `zh` | Language of the published comment (labels, headings, appendix, footer) and the language the built-in prompts ask the model to write in: per-file analysis, conclusion, discussion answers and feedback parsing. It defaults to `zh`, so an English repository needs `commentLanguage: en` explicitly. The setting applies when text is generated; content generated earlier is not rewritten. |
 
-Running tests executes the PR's test code with your user privileges. v1 isolates it only by the disposable worktree, no shell, sanitized environment variables, a timeout and one run at a time per PR; there is no network or filesystem sandbox. Set `runTests: false` for repositories that must not run tests. Node and Python worktrees do not have dependencies installed; point `testCommand` at a wrapper script inside the repository when installation is needed.
+Running tests executes the PR's test code with your user privileges. v1 isolates it only by the disposable worktree, no shell, sanitized environment variables, a timeout and one run at a time per PR; there is no network or filesystem sandbox. Set `runTests: false` for repositories that must not run tests. The worktree reuses the dependencies already installed in the workspace (its `node_modules`, plus nested package trees up to two levels, are symlinked in), so the detected command can actually run; when the workspace has no dependencies, the result says the test never executed and must not be read as a red test.
 
 ### Model and limits
 

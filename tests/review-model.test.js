@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
   SEVERITIES,
+  citationCovers,
   findingId,
   normalizeProblem,
   validateFinding,
@@ -15,9 +16,13 @@ import {
   conclusionViewOf,
   currentFeedback,
   deltaOf,
+  evidencePartsOf,
   freezeSnapshot,
   latestSnapshotOf,
   resolveEntries,
+  samePath,
+  snippetInContent,
+  snippetInLines,
   staleOf,
   validateEntries,
   validateResolutions,
@@ -196,12 +201,12 @@ test('validateResolutions checks baseline ids, status and current links', () => 
     validateResolutions([{ previousFindingId: 'f-old', status: 'still-open', currentFindingId: 'f-new', evidence: 'src/a.js:1' }], baseline, current),
     [{ previousFindingId: 'f-old', status: 'still-open', currentFindingId: 'f-new', evidence: 'src/a.js:1' }],
   );
-  assert.throws(() => validateResolutions([{ previousFindingId: 'f-nope', status: 'fixed' }], baseline, current), /previousFindingId/);
+  assert.throws(() => validateResolutions([{ previousFindingId: 'f-nope', status: 'fixed', evidence: 'src/a.js:1 `x`' }], baseline, current), /previousFindingId/);
   assert.throws(() => validateResolutions([{ previousFindingId: 'f-old', status: 'maybe' }], baseline, current), /status/);
   assert.throws(() => validateResolutions([{ previousFindingId: 'f-old', status: 'still-open', currentFindingId: 'f-nope' }], baseline, current), /currentFindingId/);
   assert.throws(() => validateResolutions([
-    { previousFindingId: 'f-old', status: 'fixed' },
-    { previousFindingId: 'f-old', status: 'still-open' },
+    { previousFindingId: 'f-old', status: 'fixed', evidence: 'src/a.js:1 `x`' },
+    { previousFindingId: 'f-old', status: 'still-open', currentFindingId: 'f-new', evidence: 'src/a.js:1 `x`' },
   ], baseline, current), /重复/);
   assert.throws(() => validateResolutions([
     { previousFindingId: 'f-old', status: 'fixed', evidence: 'x'.repeat(501) },
@@ -218,6 +223,63 @@ test('validateResolutions checks baseline ids, status and current links', () => 
   assert.throws(() => validateResolutions([
     { previousFindingId: 'f-old', status: 'fixed', evidence: 42 },
   ], baseline, current), /evidence/);
+  // 复审结论必须建立在重读当前 head 上：fixed / still-open 都要交证据。
+  assert.throws(() => validateResolutions([
+    { previousFindingId: 'f-old', status: 'fixed' },
+  ], baseline, current), /必须带 evidence/);
+  assert.throws(() => validateResolutions([
+    { previousFindingId: 'f-old', status: 'still-open', currentFindingId: 'f-new' },
+  ], baseline, current), /必须带 evidence/);
+});
+
+test('evidence helpers split citations and snippets, and match real code', () => {
+  const parts = evidencePartsOf('读了 src/a.ts:126-133 的 `grant.entries.splice(readIdx, 1)` 才确认');
+  assert.deepEqual(parts.citations, [{ file: 'src/a.ts', start: 126, end: 133 }]);
+  assert.deepEqual(parts.snippets, ['grant.entries.splice(readIdx, 1)']);
+  assert.equal(samePath('src/a.ts', '/work/repo/src/a.ts'), true);
+  assert.equal(samePath('src/a.ts', 'src/b.ts'), false);
+  assert.equal(citationCovers({ start: 126, end: 133 }, 128), true);
+  assert.equal(citationCovers({ start: 126, end: 133 }, 120), false);
+  assert.equal(citationCovers({ start: 131, end: 131 }, 0), true, '行号 0 不做行核对');
+  assert.equal(snippetInContent('if (x) {\n  grant.entries.splice(readIdx, 1);\n}', 'grant.entries.splice(readIdx, 1)'), true);
+  assert.equal(snippetInContent('if (x) {\n  push(readIdx);\n}', 'grant.entries.splice(readIdx, 1)'), false);
+  // 片段必须落在引用的行范围里，不能拿文件别处的真实代码冒充。
+  const registry = [
+    'if (access === \'readwrite\') {', // 1
+    '  grant.entries.splice(readIdx, 1);', // 2
+    '} else if (!grant.entries.some((e) => e.filePath === abs)) {', // 3
+    '  grant.entries.push({ filePath: abs });', // 4
+    '}', // 5
+  ].join('\n');
+  assert.equal(snippetInLines(registry, 'grant.entries.splice(readIdx, 1)', 1, 2), true);
+  assert.equal(snippetInLines(registry, 'grant.entries.splice(readIdx, 1)', 3, 4), false, '只读分支里没有 splice');
+});
+
+test('validateFinding refuses a decision question as block', () => {
+  assert.throws(
+    () => validateFinding({
+      file: 'src/a.js',
+      line: 3,
+      severity: 'block',
+      problem: '请作者明确口径：附件目录注册应当不影响既有写授权还是收窄为只读。',
+      fix: '先定口径，再改实现。',
+    }, changed),
+    /口径/,
+  );
+  assert.doesNotThrow(() => validateFinding({
+    file: 'src/a.js',
+    line: 3,
+    severity: 'suggest',
+    problem: '请作者明确口径：附件目录注册按哪种语义实现。',
+    fix: '',
+  }, changed));
+  assert.doesNotThrow(() => validateFinding({
+    file: 'src/a.js',
+    line: 3,
+    severity: 'block',
+    problem: '只读分支删掉同路径读写条目，附件写授权丢失，改文件仍弹窗。',
+    fix: '只读注册见同路径条目即跳过。',
+  }, changed));
 });
 
 test('deltaOf uses resolutions and lists unlinked current findings as new', () => {

@@ -12,6 +12,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import { lstatSync } from 'node:fs';
 import { mkdtemp, mkdir, writeFile, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { PassThrough } from 'node:stream';
@@ -2425,6 +2426,54 @@ test('review_update_conclusion persists resolutions for the conclusion delta', a
   }
 });
 
+test('review_update_conclusion refuses a resolution that did not cite the finding location', async () => {
+  const baseline = [{ id: 'f-aaaaaaaa', file: 'src/a.js', line: 1, severity: 'block', problem: '旧问题', fix: '' }];
+  const record = newShapeRecord({
+    round: 2,
+    revision: 0,
+    findings: [{ id: 'f-cccccccc', file: 'src/a.js', line: 1, severity: 'block', problem: '旧问题', fix: '' }],
+    conclusion: { summary: '', nextSteps: [], entries: null },
+    rounds: [{
+      round: 2,
+      headSha: 'newsha',
+      startedAt: 400,
+      finishedAt: 0,
+      baseline: { round: 1, headSha: 'abc123', findings: baseline, dismissed: [] },
+      snapshots: [],
+      published: [],
+      feedback: null,
+    }],
+  });
+  const plugin = await setup({ reviews: { 1: record } });
+  try {
+    const before = await plugin.review();
+    await assert.rejects(
+      () => plugin.runTool('review_update_conclusion', {
+        revision: before.revision,
+        summary: '仍存在',
+        resolutions: [{ previousFindingId: 'f-aaaaaaaa', status: 'still-open', currentFindingId: 'f-cccccccc', evidence: '已确认仍存在' }],
+      }),
+      /证据不足/,
+    );
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('a decision question cannot be filed as a block', async () => {
+  const plugin = await setup({ reviews: { 1: newShapeRecord({ revision: 0 }) } });
+  try {
+    const result = await plugin.call('/pr-review-api/finding-ops', 'POST', {
+      number: 1,
+      ops: [{ op: 'addFinding', file: 'src/a.js', line: 3, severity: 'block', problem: '请作者明确口径：附件目录注册按哪种语义实现', fix: '' }],
+    });
+    assert.equal(result.status, 400);
+    assert.match(result.json.error.message, /口径/);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
 function newShapeRecord(overrides = {}) {
   return {
     number: 1,
@@ -3663,12 +3712,21 @@ test('diagram writes reject a verdict-worded reason, too many views, and a stale
 
 test('review_run_tests runs the configured command and audits without bumping revision', async () => {
   const workspace = await makeGitWorkspace();
+  // 主工作区已装依赖：审查 Agent 的 PR head 临时 worktree 必须能复用，否则 pnpm test
+  // 每次都在启动阶段失败（Gwork 的 test-preflight 报 better-sqlite3 缺失）。
+  await mkdir(path.join(workspace.dir, 'node_modules'), { recursive: true });
   let spawned = null;
   const plugin = await setup({
     reviewCoverageRetries: 0,
     testCommand: ['fake', 'test'],
     testSpawn: fakeTestSpawn(({ child, command, args, options }) => {
       spawned = { command, args, options };
+      // The head worktree is alive while the test runs：link 必须在这一刻可见。
+      assert.equal(
+        lstatSync(path.join(options.cwd, 'node_modules')).isSymbolicLink(),
+        true,
+        'the PR head worktree reuses the workspace dependencies',
+      );
       child.stdout.write('1 passed\n');
       child.exitCode = 0;
       child.emit('close', 0, null);
@@ -3681,6 +3739,7 @@ test('review_run_tests runs the configured command and audits without bumping re
       const after = revisionOf(await executeTool('review_get', {}, agent));
       assert.match(text, /命令：fake test ime_/);
       assert.match(text, /退出码：0/);
+      assert.match(text, /判定：已实际执行，测试通过/);
       assert.match(text, /1 passed/);
       assert.equal(after, before, 'a test run must not bump the revision');
     },
@@ -3692,6 +3751,83 @@ test('review_run_tests runs the configured command and audits without bumping re
     assert.deepEqual(spawned.args, ['test', 'ime_']);
     assert.equal(spawned.options.cwd.includes('dsh-pr-review-head-'), true);
     assert.ok(done.audit.some((entry) => entry.tool === 'review_run_tests'));
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('review_run_tests reports a startup failure as environment, not as a red test', async () => {
+  const workspace = await makeGitWorkspace();
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    testCommand: ['fake', 'test'],
+    testSpawn: fakeTestSpawn(({ child }) => {
+      child.stdout.write('[test-preflight] 重建 better-sqlite3 后仍无法加载\n');
+      child.stderr.write("Error: Cannot find module 'better-sqlite3'\n");
+      child.exitCode = 1;
+      child.emit('close', 1, null);
+    }),
+    fetch: agentFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      const text = await executeTool('review_run_tests', {}, agent);
+      assert.match(text, /判定：测试没有真正执行/);
+      assert.match(text, /不要据此推断测试通过或失败/);
+    },
+  });
+  try {
+    const done = await runRound(plugin, workspace);
+    assert.equal(done.status, 'done');
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+
+test('the review agent cannot file a block without quoting the code it read', async () => {
+  const workspace = await makeGitWorkspace();
+  const messages = [];
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    fetch: agentFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      const revision = revisionOf(await executeTool('review_get', {}, agent));
+      // 只报结论、不贴代码：拒写。
+      try {
+        await executeTool('review_update_analysis', {
+          path: 'src/a.js',
+          revision,
+          summary: 's',
+          logic: 'l',
+          findings: [{ file: 'src/a.js', line: 1, severity: 'block', problem: '会崩', fix: '' }],
+        }, agent);
+      } catch (error) {
+        messages.push(error.message);
+      }
+      // 引用真实代码后才接受（agentFetch 的 src/a.js 内容就是这一行）。
+      await executeTool('review_update_analysis', {
+        path: 'src/a.js',
+        revision: revisionOf(await executeTool('review_get', {}, agent)),
+        summary: 's',
+        logic: 'l',
+        findings: [{
+          file: 'src/a.js',
+          line: 1,
+          severity: 'block',
+          problem: 'src/a.js:1 的 `const value = 1;` 在并发下会漏更新',
+          fix: '',
+        }],
+      }, agent);
+    },
+  });
+  try {
+    const done = await runRound(plugin, workspace);
+    assert.equal(done.status, 'done');
+    assert.match(String(messages[0]), /证据不足/);
+    assert.ok(done.findings.some((item) => item.problem.includes('const value = 1;')));
   } finally {
     await plugin.dispose();
     await rm(workspace.dir, { recursive: true, force: true });
