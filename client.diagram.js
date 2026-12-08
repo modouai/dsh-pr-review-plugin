@@ -399,10 +399,10 @@ window.__ModuleLoader__.load({
     }
 
     /** Full-screen view: the same canvas with more room, zoom and pan. */
-    function DiagramModal({ view, t, onOpenFile, onClose }) {
+    function DiagramModal({ view, t, onOpenFile, onClose, initialFocusedId = null }) {
       const [zoom, setZoom] = React.useState(1);
       const [pan, setPan] = React.useState({ x: 0, y: 0 });
-      const [focusedId, setFocusedId] = React.useState(null);
+      const [focusedId, setFocusedId] = React.useState(initialFocusedId);
       const [hoverId, setHoverId] = React.useState(null);
       const [stageWidth, setStageWidth] = React.useState(1200);
       const stageRef = React.useRef(null);
@@ -432,8 +432,8 @@ window.__ModuleLoader__.load({
           event.stopPropagation();
           onClose();
         };
-        window.addEventListener('keydown', onKeyDown);
-        return () => window.removeEventListener('keydown', onKeyDown);
+        window.addEventListener('keydown', onKeyDown, true);
+        return () => window.removeEventListener('keydown', onKeyDown, true);
       }, [onClose]);
       React.useEffect(() => {
         const element = stageRef.current;
@@ -456,6 +456,11 @@ window.__ModuleLoader__.load({
         if (focusables.length === 0) return;
         const first = focusables[0];
         const last = focusables[focusables.length - 1];
+        if (!panelRef.current.contains(document.activeElement)) {
+          event.preventDefault();
+          first.focus();
+          return;
+        }
         if (!event.shiftKey && document.activeElement === last) {
           event.preventDefault();
           first.focus();
