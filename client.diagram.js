@@ -398,11 +398,26 @@ window.__ModuleLoader__.load({
       );
     }
 
+    const MODAL_FOCUSABLE = 'button, [role="button"], [tabindex]:not([tabindex="-1"])';
+
+    /** Where Tab should land inside a modal, or null when the browser default is fine. */
+    function modalTabTarget(panel, activeElement, shiftKey) {
+      if (panel === null || panel === undefined) return null;
+      const focusables = [...panel.querySelectorAll(MODAL_FOCUSABLE)].filter((element) => !element.disabled);
+      if (focusables.length === 0) return null;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (activeElement === null || activeElement === panel || !panel.contains(activeElement)) return first;
+      if (!shiftKey && activeElement === last) return first;
+      if (shiftKey && activeElement === first) return last;
+      return null;
+    }
+
     /** Full-screen view: the same canvas with more room, zoom and pan. */
-    function DiagramModal({ view, t, onOpenFile, onClose }) {
+    function DiagramModal({ view, t, onOpenFile, onClose, initialFocusedId = null }) {
       const [zoom, setZoom] = React.useState(1);
       const [pan, setPan] = React.useState({ x: 0, y: 0 });
-      const [focusedId, setFocusedId] = React.useState(null);
+      const [focusedId, setFocusedId] = React.useState(initialFocusedId);
       const [hoverId, setHoverId] = React.useState(null);
       const [stageWidth, setStageWidth] = React.useState(1200);
       const stageRef = React.useRef(null);
@@ -428,12 +443,24 @@ window.__ModuleLoader__.load({
       }, []);
       React.useEffect(() => {
         const onKeyDown = (event) => {
-          if (event.key !== 'Escape') return;
-          event.stopPropagation();
-          onClose();
+          if (event.key === 'Escape') {
+            event.stopPropagation();
+            onClose();
+            return;
+          }
+          if (event.key !== 'Tab') return;
+          const panel = panelRef.current;
+          if (panel === null) return;
+          const root = typeof panel.getRootNode === 'function' ? panel.getRootNode() : document;
+          const active = root?.activeElement ?? document.activeElement;
+          const target = modalTabTarget(panel, active, event.shiftKey);
+          if (target !== null) {
+            event.preventDefault();
+            target.focus();
+          }
         };
-        window.addEventListener('keydown', onKeyDown);
-        return () => window.removeEventListener('keydown', onKeyDown);
+        window.addEventListener('keydown', onKeyDown, true);
+        return () => window.removeEventListener('keydown', onKeyDown, true);
       }, [onClose]);
       React.useEffect(() => {
         const element = stageRef.current;
@@ -449,21 +476,6 @@ window.__ModuleLoader__.load({
         () => layoutDiagram(view.type, view.spec, measure, stageWidth),
         [view, measure, stageWidth],
       );
-      const onPanelKeyDown = (event) => {
-        if (event.key !== 'Tab' || panelRef.current === null) return;
-        const focusables = [...panelRef.current.querySelectorAll('button, [role="button"], [tabindex]:not([tabindex="-1"])')]
-          .filter((element) => !element.disabled);
-        if (focusables.length === 0) return;
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        if (!event.shiftKey && document.activeElement === last) {
-          event.preventDefault();
-          first.focus();
-        } else if (event.shiftKey && document.activeElement === first) {
-          event.preventDefault();
-          last.focus();
-        }
-      };
       const zoomBy = (factor) => setZoom((value) => Math.min(3, Math.max(0.4, Math.round(value * factor * 10) / 10)));
       const onPointerDown = (event) => {
         if (event.button !== 0) return;
@@ -490,7 +502,6 @@ window.__ModuleLoader__.load({
         'aria-label': view.title ?? t('diagramTitle'),
         tabIndex: -1,
         onClick: (event) => event.stopPropagation(),
-        onKeyDown: onPanelKeyDown,
       },
       h('div', { className: 'prr-dg-modal-head' },
         h('div', { className: 'prr-dg-modal-title' }, view.title ?? ''),
@@ -632,7 +643,7 @@ window.__ModuleLoader__.load({
             )
           : null,
         expanded
-          ? h(DiagramModal, { view, t, onOpenFile, onClose: () => setExpanded(false) })
+          ? h(DiagramModal, { view, t, onOpenFile, onClose: () => setExpanded(false), initialFocusedId: focusedId })
           : null,
       );
     }
@@ -693,6 +704,7 @@ window.__ModuleLoader__.load({
       DiagramCanvas,
       DiagramSection,
       DiagramModal,
+      modalTabTarget,
     };
   },
 });

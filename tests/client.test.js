@@ -29,6 +29,7 @@ const EXPOSED = [
   'DiagramCanvas',
   'DiagramSection',
   'DiagramModal',
+  'modalTabTarget',
   'CSS',
   'api',
   'OverviewPage',
@@ -3626,7 +3627,7 @@ function diagramReview(overrides = {}) {
       views: [{
         id: 'modules', type: 'architecture', title: '模块变化', caption: '看模块层',
         spec: {
-          type: 'architecture', title: '模块变化', nodes: [{ id: 'a', label: 'A', change: 'added' }],
+          type: 'architecture', title: '模块变化', nodes: [{ id: 'a', label: 'A', change: 'added', evidence: { path: 'src/a.ts', line: 3 } }],
           edges: [], groups: [],
         },
         changes: [{ subject: 'A', change: 'added', path: 'src/a.ts', line: 3, side: 'head', nodeId: 'a' }],
@@ -3951,4 +3952,36 @@ test('DiagramSection offers the large-view button', () => {
     review: diagramReview(), t, onOpenFile: () => {},
   }));
   assert.match(rendered.textOnly, /打开大图/);
+});
+
+test('the modal closes before it opens evidence', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  const view = diagramReview().diagram.views[0];
+  const calls = [];
+  const rendered = fake.render(fake.React.createElement(parts.DiagramModal, {
+    view, t, initialFocusedId: 'a',
+    onOpenFile: (path, line) => calls.push(['open', path, line]),
+    onClose: () => calls.push('close'),
+  }));
+  const open = rendered.elements.find((element) => element.type === 'button' && fake.textOf(element) === '打开 diff');
+  open.props.onClick();
+  assert.deepEqual(calls, ['close', ['open', 'src/a.ts', 3]]);
+});
+
+test('modalTabTarget wraps the focus ring and never leaves the panel', () => {
+  const { parts } = loadClient();
+  const first = { disabled: false };
+  const middle = { disabled: false };
+  const last = { disabled: false };
+  const panel = {
+    querySelectorAll: () => [first, middle, last],
+    contains: (element) => element === panel || element === first || element === middle || element === last,
+  };
+  assert.equal(parts.modalTabTarget(panel, panel, false), first);
+  assert.equal(parts.modalTabTarget(panel, {}, false), first, 'focus outside the panel is pulled back');
+  assert.equal(parts.modalTabTarget(panel, last, false), first);
+  assert.equal(parts.modalTabTarget(panel, first, true), last);
+  assert.equal(parts.modalTabTarget(panel, middle, false), null);
+  assert.equal(parts.modalTabTarget({ querySelectorAll: () => [] }, null, false), null);
 });
