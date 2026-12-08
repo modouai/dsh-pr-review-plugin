@@ -57,7 +57,7 @@ window.__ModuleLoader__.load({
     /** Architecture: layered by longest path, columns left to right, groups around members. */
     function layoutArchitecture(spec, measure) {
       const margin = 24;
-      const gapX = 64;
+      const gapX = 112;
       const gapY = 18;
       const nodes = Array.isArray(spec?.nodes) ? spec.nodes : [];
       const edges = Array.isArray(spec?.edges) ? spec.edges : [];
@@ -91,26 +91,107 @@ window.__ModuleLoader__.load({
         const x = margin + index * (nodeWidth + gapX);
         for (const node of column) {
           const size = sizes.get(node.id);
-          placed.set(node.id, { ...node, x, y, width: size.width, height: size.height });
+          placed.set(node.id, { ...node, x, y, width: size.width, height: size.height, layer: index });
           y += size.height + gapY;
         }
       });
       const width = margin * 2 + (maxLayer + 1) * nodeWidth + maxLayer * gapX;
-      const height = innerHeight + margin * 2;
-      const layoutEdges = edges.map((edge, index) => {
+      let height = innerHeight + margin * 2;
+      const forward = [];
+      const backward = [];
+      for (const [index, edge] of edges.entries()) {
         const from = placed.get(edge.from);
         const to = placed.get(edge.to);
-        if (from === undefined || to === undefined) return null;
-        const x1 = from.x + from.width;
-        const y1 = from.y + from.height / 2;
-        const x2 = to.x;
-        const y2 = to.y + to.height / 2;
-        const bend = Math.max(24, gapX / 2);
-        const path = x2 >= x1 + 8
-          ? `M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`
-          : `M ${x1} ${y1} C ${x1 + bend} ${Math.min(y1, y2) - 60}, ${x2 - bend} ${Math.min(y1, y2) - 60}, ${x2} ${y2}`;
-        return { ...edge, id: edgeId(edge, index), path, labelX: (x1 + x2) / 2, labelY: (y1 + y2) / 2 - 6 };
-      }).filter(Boolean);
+        if (from === undefined || to === undefined || from.id === to.id) continue;
+        const record = { edge, index, from, to };
+        if (to.layer > from.layer) forward.push(record);
+        else backward.push(record);
+      }
+      // Distribute edges along the node side they leave or enter, so a fan of edges
+      // does not collapse onto one arrow point.
+      const sideGroups = new Map();
+      const addPort = (node, side, record, end) => {
+        const key = `${node.id}|${side}`;
+        const list = sideGroups.get(key) ?? [];
+        list.push({ record, end });
+        sideGroups.set(key, list);
+      };
+      let aboveLane = 0;
+      let belowLane = 0;
+      for (const record of forward) {
+        addPort(record.from, 'right', record, 'from');
+        addPort(record.to, 'left', record, 'to');
+      }
+      for (const record of backward) {
+        const top = Math.min(record.from.y, record.to.y);
+        record.side = top > margin + 40 ? 'top' : 'bottom';
+        record.lane = record.side === 'top' ? aboveLane++ : belowLane++;
+        addPort(record.from, record.side, record, 'from');
+        addPort(record.to, record.side, record, 'to');
+      }
+      const ports = new Map();
+      for (const [key, list] of sideGroups) {
+        const [id, side] = key.split('|');
+        const node = placed.get(id);
+        list.forEach((entry, position) => {
+          const fraction = (position + 1) / (list.length + 1);
+          let x;
+          let y;
+          if (side === 'right') {
+            x = node.x + node.width;
+            y = node.y + node.height * fraction;
+          } else if (side === 'left') {
+            x = node.x;
+            y = node.y + node.height * fraction;
+          } else {
+            x = node.x + node.width * fraction;
+            y = side === 'top' ? node.y : node.y + node.height;
+          }
+          const point = ports.get(entry.record) ?? {};
+          if (entry.end === 'from') {
+            point.x1 = x;
+            point.y1 = y;
+          } else {
+            point.x2 = x;
+            point.y2 = y;
+          }
+          ports.set(entry.record, point);
+        });
+      }
+      const laneYOf = (record) => {
+        const top = Math.min(record.from.y, record.to.y);
+        const bottom = Math.max(record.from.y + record.from.height, record.to.y + record.to.height);
+        if (record.side === 'top') return Math.max(8, top - 24 - record.lane * 16);
+        return bottom + 24 + record.lane * 16;
+      };
+      const layoutEdges = [...forward, ...backward].sort((a, b) => a.index - b.index).map((record) => {
+        const point = ports.get(record) ?? {};
+        const { x1, y1, x2, y2 } = point;
+        if (record.side === undefined) {
+          const bend = Math.max(24, gapX / 2);
+          return {
+            ...record.edge,
+            id: edgeId(record.edge, record.index),
+            path: `M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`,
+            labelX: (x1 + x2) / 2,
+            labelY: (y1 + y2) / 2 - 6,
+            x1, y1, x2, y2,
+          };
+        }
+        const laneY = laneYOf(record);
+        const direction = record.side === 'top' ? -1 : 1;
+        const radius = 12;
+        const path = `M ${x1} ${y1} L ${x1} ${laneY - direction * radius} Q ${x1} ${laneY} ${x1 + radius} ${laneY} L ${x2 - radius} ${laneY} Q ${x2} ${laneY} ${x2} ${laneY - direction * radius} L ${x2} ${y2}`;
+        if (record.side === 'bottom') height = Math.max(height, laneY + margin);
+        return {
+          ...record.edge,
+          id: edgeId(record.edge, record.index),
+          path,
+          labelX: (x1 + x2) / 2,
+          labelY: laneY + (record.side === 'top' ? -6 : 14),
+          x1, y1, x2, y2,
+        };
+      });
       const groups = (Array.isArray(spec?.groups) ? spec.groups : []).map((group) => {
         const members = [...placed.values()].filter((node) => node.group === group.id);
         if (members.length === 0) return null;

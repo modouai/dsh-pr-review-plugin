@@ -3832,5 +3832,38 @@ test('WorkspaceCenter keeps the file diff visible while the review runs', () => 
 
 test('diagram edge labels do not inherit the edge stroke', () => {
   const { parts } = loadClient();
-  assert.match(cssRule(parts.CSS, '.prr-dg-edge-label'), /stroke:none/);
+  assert.match(cssRule(parts.CSS, '.prr-dg-edge-label'), /paint-order:stroke/);
+  assert.match(cssRule(parts.CSS, '.prr-dg-edge-label'), /stroke:var\(--dsw-alias-bg-base\)/);
+});
+
+test('layoutDiagram spreads edges across a node side and routes back edges on lanes', () => {
+  const { parts } = loadClient();
+  const measure = (value) => String(value).length * 8;
+  const ports = plain(parts.layoutDiagram('architecture', {
+    nodes: [
+      { id: 'a', label: 'A' },
+      { id: 'b', label: 'B' },
+      { id: 'c', label: 'C' },
+      { id: 'd', label: 'D' },
+    ],
+    edges: [
+      { from: 'a', to: 'b' },
+      { from: 'a', to: 'c' },
+      { from: 'a', to: 'd' },
+    ],
+  }, measure));
+  assert.equal(new Set(ports.edges.map((edge) => edge.y1)).size, 3, 'three edges leave distinct ports');
+  const lanes = plain(parts.layoutDiagram('architecture', {
+    nodes: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }],
+    edges: [{ from: 'a', to: 'b' }, { from: 'b', to: 'a' }],
+  }, measure));
+  const back = lanes.edges.find((edge) => edge.from === 'a' && edge.to === 'b');
+  assert.match(back.path, /Q /, 'a back edge is routed on a lane');
+  assert.notEqual(back.x1, back.x2, 'the back edge leaves and enters through top ports');
+});
+
+test('diagram edge labels paint a background halo', () => {
+  const { parts } = loadClient();
+  assert.match(cssRule(parts.CSS, '.prr-dg-edge-label'), /paint-order:stroke/);
+  assert.match(cssRule(parts.CSS, '.prr-dg-edge-label'), /stroke:var\(--dsw-alias-bg-base\)/);
 });
