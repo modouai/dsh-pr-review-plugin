@@ -3746,3 +3746,33 @@ test('OverviewPage omits the diagram section when the review has none', () => {
   const text = renderOverview(client, review).textOnly;
   assert.doesNotMatch(text, /变更图/);
 });
+
+test('WorkspaceCenter keeps the center column while the review runs', () => {
+  const { parts, fake } = loadClient();
+  const model = {
+    t: translator(parts),
+    prNumber: 1,
+    list: { prs: [{}] },
+    review: { status: 'reviewing' },
+    filePath: '',
+    startReview: () => {},
+    currentLogic: '',
+    currentWalkthrough: [],
+    openWalkFloat: () => {},
+    showFullFile: false,
+    fileContentBusy: false,
+    fileContent: null,
+    toggleFullFile: () => {},
+    wrap: false,
+    setWrap: () => {},
+    fileDiff: null,
+    diffScrollRef: { current: null },
+    activeHunk: null,
+    expandedHunks: new Set(),
+    collapseHunkContext: () => {},
+    setActiveHunk: () => {},
+  };
+  const rendered = fake.render(fake.React.createElement(parts.WorkspaceCenter, { model }));
+  assert.equal(rendered.tree.props.className.includes('prr-diffcol'), true);
+  assert.match(rendered.textOnly, /审查中/);
+});
