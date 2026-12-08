@@ -775,7 +775,7 @@ window.__ModuleLoader__.load({
         if (prNumber === null && (list === null || (list.prs ?? []).length === 0)) {
           return h('div', { className: 'prr-zero prr-diffcol' }, list === null ? t('loading') : t('emptyPr'));
         }
-        if (reviewing) {
+        if (reviewing && filePath === '') {
           return h('div', { className: 'prr-zero prr-diffcol' }, t('reviewing'));
         }
         if (review !== null && (review.status === 'error' || review.status === 'incomplete')) {

@@ -3776,3 +3776,38 @@ test('WorkspaceCenter keeps the center column while the review runs', () => {
   assert.equal(rendered.tree.props.className.includes('prr-diffcol'), true);
   assert.match(rendered.textOnly, /审查中/);
 });
+
+test('WorkspaceCenter keeps the file diff visible while the review runs', () => {
+  const { parts, fake } = loadClient();
+  const model = {
+    t: translator(parts),
+    prNumber: 1,
+    list: { prs: [{}] },
+    review: {
+      status: 'reviewing',
+      files: [{ path: 'src/a.js', status: 'modified', additions: 1, deletions: 0 }],
+      report: null,
+    },
+    filePath: 'src/a.js',
+    startReview: () => {},
+    currentLogic: '',
+    currentWalkthrough: [],
+    openWalkFloat: () => {},
+    showFullFile: false,
+    fileContentBusy: false,
+    fileContent: null,
+    toggleFullFile: () => {},
+    wrap: false,
+    setWrap: () => {},
+    fileDiff: null,
+    diffScrollRef: { current: null },
+    activeHunk: null,
+    expandedHunks: new Set(),
+    collapseHunkContext: () => {},
+    setActiveHunk: () => {},
+  };
+  const rendered = fake.render(fake.React.createElement(parts.WorkspaceCenter, { model }));
+  assert.equal(rendered.tree.props.className.includes('prr-diffcol'), true);
+  assert.match(rendered.textOnly, /src\/a\.js/);
+  assert.doesNotMatch(rendered.textOnly, /审查中/);
+});
