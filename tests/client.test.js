@@ -1582,6 +1582,8 @@ test('useWorkspaceDerived keeps unanalysed files grey while the review runs', ()
   const derived = useWorkspaceDerivedForTest(client, reviewing, '');
   assert.equal(derived.orderedFiles.find((item) => item.path === 'src/a.js').severity, 'block');
   assert.equal(derived.orderedFiles.find((item) => item.path === 'src/b.js').severity, 'pending');
+  const aborted = useWorkspaceDerivedForTest(client, { ...reviewing, status: 'incomplete' }, '');
+  assert.equal(aborted.orderedFiles.find((item) => item.path === 'src/b.js').severity, 'pending');
   const after = useWorkspaceDerivedForTest(client, { ...reviewing, status: 'done' }, '');
   assert.equal(after.orderedFiles.find((item) => item.path === 'src/b.js').severity, 'pass');
   const pending = cssRule(client.parts.CSS, '.prr-sev[data-sev="pending"]');
@@ -3902,4 +3904,14 @@ test('a file opened before its analysis shows the walkthrough button once it lan
   model.currentWalkthrough = [{ title: '第一段', detail: '说明' }];
   const after = fake.render(fake.React.createElement(parts.WorkspaceCenter, { model }));
   assert.match(after.textOnly, /逐段分析/);
+});
+
+test('layoutDiagram tolerates node ids that look like separators', () => {
+  const { parts } = loadClient();
+  const layout = plain(parts.layoutDiagram('architecture', {
+    nodes: [{ id: 'a|b', label: 'A' }, { id: 'c', label: 'C' }],
+    edges: [{ from: 'a|b', to: 'c' }],
+  }, (value) => String(value).length * 8));
+  assert.equal(layout.nodes.length, 2);
+  assert.equal(layout.edges.length, 1);
 });

@@ -97,6 +97,10 @@ window.__ModuleLoader__.load({
       });
       const width = margin * 2 + (maxLayer + 1) * nodeWidth + maxLayer * gapX;
       let height = innerHeight + margin * 2;
+      const placedNodes = [...placed.values()];
+      const graphTop = placedNodes.length === 0 ? margin : Math.min(...placedNodes.map((node) => node.y));
+      const graphBottom = placedNodes.length === 0 ? margin : Math.max(...placedNodes.map((node) => node.y + node.height));
+      const topCapacity = Math.max(0, Math.floor((graphTop - 44) / 16) + 1);
       const forward = [];
       const backward = [];
       for (const [index, edge] of edges.entries()) {
@@ -108,13 +112,18 @@ window.__ModuleLoader__.load({
         else backward.push(record);
       }
       // Distribute edges along the node side they leave or enter, so a fan of edges
-      // does not collapse onto one arrow point.
+      // does not collapse onto one arrow point. The node object is the key: restored
+      // specs may carry ids that are missing or contain separators.
       const sideGroups = new Map();
       const addPort = (node, side, record, end) => {
-        const key = `${node.id}|${side}`;
-        const list = sideGroups.get(key) ?? [];
+        let bySide = sideGroups.get(node);
+        if (bySide === undefined) {
+          bySide = new Map();
+          sideGroups.set(node, bySide);
+        }
+        const list = bySide.get(side) ?? [];
         list.push({ record, end });
-        sideGroups.set(key, list);
+        bySide.set(side, list);
       };
       let aboveLane = 0;
       let belowLane = 0;
@@ -123,47 +132,45 @@ window.__ModuleLoader__.load({
         addPort(record.to, 'left', record, 'to');
       }
       for (const record of backward) {
-        const top = Math.min(record.from.y, record.to.y);
-        record.side = top > margin + 40 ? 'top' : 'bottom';
+        record.side = aboveLane < topCapacity ? 'top' : 'bottom';
         record.lane = record.side === 'top' ? aboveLane++ : belowLane++;
         addPort(record.from, record.side, record, 'from');
         addPort(record.to, record.side, record, 'to');
       }
       const ports = new Map();
-      for (const [key, list] of sideGroups) {
-        const [id, side] = key.split('|');
-        const node = placed.get(id);
-        list.forEach((entry, position) => {
-          const fraction = (position + 1) / (list.length + 1);
-          let x;
-          let y;
-          if (side === 'right') {
-            x = node.x + node.width;
-            y = node.y + node.height * fraction;
-          } else if (side === 'left') {
-            x = node.x;
-            y = node.y + node.height * fraction;
-          } else {
-            x = node.x + node.width * fraction;
-            y = side === 'top' ? node.y : node.y + node.height;
-          }
-          const point = ports.get(entry.record) ?? {};
-          if (entry.end === 'from') {
-            point.x1 = x;
-            point.y1 = y;
-          } else {
-            point.x2 = x;
-            point.y2 = y;
-          }
-          ports.set(entry.record, point);
-        });
+      for (const [node, bySide] of sideGroups) {
+        for (const [side, list] of bySide) {
+          list.forEach((entry, position) => {
+            const fraction = (position + 1) / (list.length + 1);
+            let x;
+            let y;
+            if (side === 'right') {
+              x = node.x + node.width;
+              y = node.y + node.height * fraction;
+            } else if (side === 'left') {
+              x = node.x;
+              y = node.y + node.height * fraction;
+            } else {
+              x = node.x + node.width * fraction;
+              y = side === 'top' ? node.y : node.y + node.height;
+            }
+            const point = ports.get(entry.record) ?? {};
+            if (entry.end === 'from') {
+              point.x1 = x;
+              point.y1 = y;
+            } else {
+              point.x2 = x;
+              point.y2 = y;
+            }
+            ports.set(entry.record, point);
+          });
+        }
       }
-      const laneYOf = (record) => {
-        const top = Math.min(record.from.y, record.to.y);
-        const bottom = Math.max(record.from.y + record.from.height, record.to.y + record.to.height);
-        if (record.side === 'top') return Math.max(8, top - 24 - record.lane * 16);
-        return bottom + 24 + record.lane * 16;
-      };
+      // Lanes run above or below the whole graph, so the horizontal segment never
+      // crosses a node in an intermediate column.
+      const laneYOf = (record) => (record.side === 'top'
+        ? Math.max(20, graphTop - 24 - record.lane * 16)
+        : graphBottom + 24 + record.lane * 16);
       const layoutEdges = [...forward, ...backward].sort((a, b) => a.index - b.index).map((record) => {
         const point = ports.get(record) ?? {};
         const { x1, y1, x2, y2 } = point;

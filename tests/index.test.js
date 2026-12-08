@@ -3698,6 +3698,36 @@ test('review_run_tests runs the configured command and audits without bumping re
   }
 });
 
+
+test('review_run_tests refuses a filter for go test', async () => {
+  const workspace = await makeGitWorkspace();
+  const messages = [];
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    testCommand: ['go', 'test', './...'],
+    testSpawn: fakeTestSpawn(({ child }) => {
+      child.exitCode = 0;
+      child.emit('close', 0, null);
+    }),
+    fetch: agentFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      try {
+        await executeTool('review_run_tests', { filter: 'TestFoo' }, agent);
+      } catch (error) {
+        messages.push(error.message);
+      }
+    },
+  });
+  try {
+    await runRound(plugin, workspace);
+    assert.match(String(messages[0]), /go test 不支持把 filter 作为位置参数/);
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
 test('review_run_tests refuses callers outside the running review session', async () => {
   const plugin = await setup();
   try {
