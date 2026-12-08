@@ -1404,6 +1404,17 @@ test('review_update_report creates the first report for a round without one', as
   }
 });
 
+
+test('the review payload carries the current round number', async () => {
+  const plugin = await setup({ reviews: { 1: legacyReview({ round: 2 }) } });
+  try {
+    const review = await plugin.review();
+    assert.equal(review.round, 2);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
 test('a restored incomplete agent run stays visible through review_get', async () => {
   const plugin = await setup({
     reviews: {

@@ -283,6 +283,7 @@ function serializeReview(record) {
   const snapshot = latestSnapshotOf(record);
   return {
     number: record.number,
+    round: record.round ?? 1,
     status: record.status,
     headSha: record.headSha,
     startedAt: record.startedAt,
