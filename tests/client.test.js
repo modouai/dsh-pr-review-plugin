@@ -3829,3 +3829,8 @@ test('WorkspaceCenter keeps the file diff visible while the review runs', () => 
   assert.match(rendered.textOnly, /src\/a\.js/);
   assert.doesNotMatch(rendered.textOnly, /审查中/);
 });
+
+test('diagram edge labels do not inherit the edge stroke', () => {
+  const { parts } = loadClient();
+  assert.match(cssRule(parts.CSS, '.prr-dg-edge-label'), /stroke:none/);
+});

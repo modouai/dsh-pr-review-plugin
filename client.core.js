@@ -915,7 +915,7 @@ window.__ModuleLoader__.load({
 .prr-dg-edge[data-change="removed"]{stroke-dasharray:5 4;opacity:.55}
 .prr-dg-edge[data-kind="return"]{stroke-dasharray:7 4}
 .prr-dg-arrow{fill:var(--dsw-alias-label-secondary)}
-.prr-dg-edge-label{font-size:11px;font-family:inherit;fill:var(--dsw-alias-label-secondary);text-anchor:middle}
+.prr-dg-edge-label{font-size:11px;font-family:inherit;fill:var(--dsw-alias-label-secondary);stroke:none;text-anchor:middle}
 .prr-dg-dim{opacity:.16}
 .prr-dg-detail{display:flex;flex-direction:column;gap:6px;padding:8px 10px;border-top:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1)}
 .prr-dg-detail-title{font-size:12.5px;font-weight:600}
