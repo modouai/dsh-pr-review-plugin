@@ -1,15 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 
 import {
   TEST_LIMITS,
+  classifyTestResult,
+  dependencyTreesOf,
   detectTestCommand,
   formatTestResult,
+  linkDependencyTrees,
   resolveTestCommand,
   runTestCommand,
   sanitizeTestEnv,
@@ -277,7 +281,7 @@ test('formatTestResult names the command, cwd, exit and tails', () => {
     timedOut: false,
     aborted: false,
     durationMs: 12,
-    stdout: 'ok',
+    stdout: 'ok  pkg  0.1s\n',
     stderr: '',
     truncated: false,
   });
@@ -285,6 +289,106 @@ test('formatTestResult names the command, cwd, exit and tails', () => {
   assert.match(text, /目录：\/repo/);
   assert.match(text, /退出码：0/);
   assert.match(text, /耗时：12ms/);
+  assert.match(text, /判定：已实际执行，测试通过/);
   assert.match(text, /--- stdout 尾部 ---\nok/);
   assert.match(text, /--- stderr 尾部 ---\n（空）/);
+});
+
+test('classifyTestResult separates a real test run from a startup failure', () => {
+  const base = {
+    command: ['fake'],
+    cwd: '/repo',
+    signal: null,
+    timedOut: false,
+    aborted: false,
+    durationMs: 1,
+    truncated: false,
+  };
+  assert.equal(classifyTestResult({ ...base, exitCode: 0, stdout: '', stderr: '' }), 'unknown', 'a no-op command did not run a test');
+  assert.equal(classifyTestResult({ ...base, exitCode: 0, stdout: '# pass 1\n', stderr: '' }), 'passed');
+  assert.equal(
+    classifyTestResult({ ...base, exitCode: 1, stdout: 'RUN v3.2.7\nTest Files  1 failed (1)\n', stderr: '' }),
+    'failed',
+  );
+  assert.equal(
+    classifyTestResult({
+      ...base,
+      exitCode: 1,
+      stdout: '[test-preflight] 重建 better-sqlite3 后仍无法加载\n',
+      stderr: "Error: Cannot find module 'better-sqlite3'\n",
+    }),
+    'environment',
+    'a missing dependency never ran a test',
+  );
+  assert.equal(classifyTestResult({ ...base, exitCode: null, stdout: '', stderr: 'spawn fake ENOENT' }), 'environment');
+  assert.equal(
+    classifyTestResult({ ...base, exitCode: 1, stdout: 'src/a.ts(1,1): error TS2322\n', stderr: '' }),
+    'unknown',
+    'a compile failure is not a red test',
+  );
+  assert.equal(classifyTestResult({ ...base, exitCode: null, timedOut: true, stdout: '', stderr: '' }), 'timeout');
+  assert.equal(classifyTestResult({ ...base, exitCode: null, aborted: true, stdout: '', stderr: '' }), 'aborted');
+});
+
+test('formatTestResult spells out an environment failure instead of leaving a bare exit code', () => {
+  const env = {
+    command: ['pnpm', 'test'],
+    filter: '',
+    cwd: '/tmp/dsh-pr-review-head-x',
+    exitCode: 1,
+    signal: null,
+    timedOut: false,
+    aborted: false,
+    durationMs: 8,
+    stdout: '',
+    stderr: "Error: Cannot find module 'better-sqlite3'",
+    truncated: false,
+  };
+  assert.match(formatTestResult(env), /判定：测试没有真正执行/);
+  assert.match(formatTestResult({ ...env, exitCode: 1, stdout: 'RUN v3.2.7\nTest Files  1 failed (1)\n' }), /判定：已实际执行，存在失败用例/);
+});
+
+test('linkDependencyTrees links the workspace dependency trees into the head worktree', async () => {
+  const source = await mkdtemp(path.join(tmpdir(), 'prr-deps-src-'));
+  const target = await mkdtemp(path.join(tmpdir(), 'prr-deps-head-'));
+  try {
+    await mkdir(path.join(source, 'node_modules', 'vitest'), { recursive: true });
+    await writeFile(path.join(source, 'node_modules', 'vitest', 'index.js'), 'x');
+    await mkdir(path.join(source, 'packages', 'app', 'node_modules'), { recursive: true });
+    await writeFile(path.join(source, 'packages', 'app', 'package.json'), '{}');
+    assert.deepEqual(dependencyTreesOf(source).sort(), ['node_modules', 'packages/app/node_modules'].sort());
+    assert.deepEqual(dependencyTreesOf(path.join(source, 'missing')), []);
+
+    const linked = await linkDependencyTrees(source, target);
+    assert.deepEqual(linked.sort(), ['node_modules', 'packages/app/node_modules'].sort());
+    const rootLink = path.join(target, 'node_modules');
+    assert.equal(lstatSync(rootLink).isSymbolicLink(), true, 'the head worktree gets a link, not a copy');
+    assert.equal(realpathSync(rootLink), realpathSync(path.join(source, 'node_modules')));
+    assert.equal(lstatSync(path.join(target, 'packages', 'app', 'node_modules')).isSymbolicLink(), true);
+
+    // A retry over the same worktree keeps the existing links instead of failing.
+    assert.deepEqual(await linkDependencyTrees(source, target), []);
+
+    // Removing the worktree must not delete the workspace dependencies behind the links.
+    await rm(target, { recursive: true, force: true });
+    assert.equal(existsSync(path.join(source, 'node_modules', 'vitest', 'index.js')), true);
+  } finally {
+    await rm(source, { recursive: true, force: true });
+    await rm(target, { recursive: true, force: true });
+  }
+});
+
+test('linkDependencyTrees refuses a mismatched lockfile', async () => {
+  const source = await mkdtemp(path.join(tmpdir(), 'prr-deps-src-'));
+  const target = await mkdtemp(path.join(tmpdir(), 'prr-deps-head-'));
+  try {
+    await mkdir(path.join(source, 'node_modules'), { recursive: true });
+    await writeFile(path.join(source, 'pnpm-lock.yaml'), 'source');
+    await writeFile(path.join(target, 'pnpm-lock.yaml'), 'target');
+    assert.deepEqual(await linkDependencyTrees(source, target), []);
+    assert.equal(existsSync(path.join(target, 'node_modules')), false);
+  } finally {
+    await rm(source, { recursive: true, force: true });
+    await rm(target, { recursive: true, force: true });
+  }
 });

@@ -17,7 +17,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, lstat, readFile, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -37,10 +37,12 @@ import { loadPrompt } from './prompts.js';
 import { createReviewRunner } from './review-runner.js';
 import {
   allPublished,
+  citationCovers,
   conclusionViewOf,
   coverageOf,
   currentFeedback,
   deltaOf,
+  evidencePartsOf,
   fileVerdictsOf,
   findingId,
   freezeSnapshot,
@@ -49,6 +51,8 @@ import {
   ModelError,
   normalizeProblem,
   resolveEntries,
+  samePath,
+  snippetInLines,
   staleOf,
   validateEntries,
   validateFinding,
@@ -69,6 +73,7 @@ import {
 import {
   TEST_LIMITS,
   formatTestResult,
+  linkDependencyTrees,
   resolveTestCommand,
   runTestCommand,
   sanitizeTestEnv,
@@ -1009,6 +1014,56 @@ export function apply(ctx, config) {
     return result;
   }
 
+  /**
+   * 代码证据门禁：block finding 与 fixed / still-open 判定都要点名「文件:行」，并贴出
+   * 当前 head 里真实存在的代码片段。这正是阻断误报跨轮复制的闸门——上一轮的结论不能
+   * 靠复述维持，必须交出重读后看到的位置与原文。
+   *
+   * 片段核对只在拿得到文件内容时执行：审查 Agent 轮次里按需取；其他人写入时只用
+   * 已有缓存，不额外打接口。取不到内容就退化为「引用 + 行号」核对，不阻断写入。
+   */
+  async function codeEvidenceProblem(record, agent, target, evidence, { requireLine }) {
+    if (target === undefined || target.file === '') return null;
+    const parts = evidencePartsOf(evidence);
+    const cites = parts.citations.filter((citation) => samePath(citation.file, target.file));
+    const line = target.line > 0 ? target.line : 0;
+    const covered = line === 0 || cites.some((citation) => citationCovers(citation, line));
+    if (cites.length === 0 || (requireLine && !covered)) {
+      const where = `${target.file}${line > 0 ? `:${line}` : ''}`;
+      return `必须在 problem / evidence 里写「${where}${requireLine && line > 0 ? '」（或覆盖该行的行范围）' : '」'}`;
+    }
+    // 片段只能算在「覆盖引用行」的那些行范围里：拿文件别处的真实代码冒充不算读到了。
+    const quoted = requireLine && line > 0
+      ? cites.filter((citation) => citationCovers(citation, line))
+      : cites;
+    let content = '';
+    const cached = record.fileContents?.get?.(target.file);
+    if (typeof cached?.content === 'string') {
+      content = cached.content;
+    } else if (isReviewRunnerAgent(record, agent)) {
+      try {
+        const fetched = await ensureFileContent(record, target.file);
+        content = typeof fetched?.content === 'string' ? fetched.content : '';
+      } catch {
+        content = '';
+      }
+    }
+    if (content === '' || parts.snippets.some((snippet) => quoted.some((citation) => (
+      snippetInLines(content, snippet, citation.start, citation.end)
+    )))) return null;
+    const sample = content.split('\n')[Math.max(0, line - 1)]?.trim().slice(0, 60) ?? '';
+    return `必须用反引号贴出该文件里真实存在的代码片段（例如 \`${sample || '你读到的那一行'}\`）；贴不出来说明没有真的重读当前 head`;
+  }
+
+  /** 写 block finding 前的门禁：problem 里必须点名位置并贴出真实代码片段。 */
+  async function assertFindingEvidence(record, agent, finding) {
+    if (finding.severity !== 'block' || finding.file === '') return;
+    // 只约束审查 Agent：人工写 block 由审核人自己负责（面板/对话里改结论不受证据格式限制）。
+    if (!isReviewRunnerAgent(record, agent)) return;
+    const problem = await codeEvidenceProblem(record, agent, finding, finding.problem, { requireLine: true });
+    if (problem !== null) throw toolError(TOOL_ERROR.invalidArgs, `block finding 证据不足：${problem}`);
+  }
+
   function pruneReviews() {
     if (state.reviews.size <= MAX_REVIEWS) return;
     const candidates = [...state.reviews.entries()]
@@ -1249,11 +1304,33 @@ export function apply(ctx, config) {
       console.warn(`[pr-review] 无法为 PR #${record.number} head ${headSha.slice(0, 8)} 创建 worktree`);
       return unavailable('git worktree add 失败；请确认本地已拉取该 head 且 git 可用。');
     }
+    // `git worktree add` 只检出源码：没有 node_modules 时 review_run_tests 每次都在启动
+    // 阶段失败（Gwork 的 test-preflight 直接报 better-sqlite3 缺失），审查 Agent 失去
+    // 唯一的复现手段。这里复用主工作区已装好的依赖；软链失败不阻塞审查。
+    const linked = await linkDependencyTrees(workspace, dir);
+    if (linked.length === 0) {
+      console.warn(`[pr-review] 主工作区没有可复用的依赖目录；PR #${record.number} 的 review_run_tests 会报环境不可用`);
+    }
     return {
       cwd: dir,
-      note: '本地工作区已检出 PR head，可直接 read/grep。',
+      note: linked.length > 0
+        ? '本地工作区已检出 PR head，可直接 read/grep；测试依赖（node_modules）已从主工作区软链。'
+        : '本地工作区已检出 PR head，可直接 read/grep。',
       isolated: true,
+      linked,
       cleanup: async () => {
+        // 先摘软链再删目录：只删链接本身，绝不跟随到主工作区的依赖树
+        // （Windows 上 junction 需要 rmdir，POSIX 上 unlink 即可）。
+        for (const rel of linked) {
+          const linkPath = path.join(dir, rel);
+          try {
+            const stat = await lstat(linkPath);
+            if (!stat.isSymbolicLink()) continue;
+            await unlink(linkPath).catch(() => rmdir(linkPath).catch(() => {}));
+          } catch {
+            // 链接已不在（或目录已被清理）：无需处理。
+          }
+        }
         try {
           await runGitLong(workspace, ['worktree', 'remove', '--force', dir]);
         } catch (error) {
@@ -2752,6 +2829,9 @@ export function apply(ctx, config) {
           } catch (error) {
             throw toolError(TOOL_ERROR.invalidArgs, error.message);
           }
+          for (const finding of nextFindings) {
+            await assertFindingEvidence(record, exec.agent, finding);
+          }
           if (JSON.stringify(nextFindings).length > 12_000) {
             throw toolError(TOOL_ERROR.limitExceeded, '该文件 findings 超过 12000 字符，请精简后重试。');
           }
@@ -2885,6 +2965,7 @@ export function apply(ctx, config) {
           } catch (error) {
             throw toolError(TOOL_ERROR.invalidArgs, error.message);
           }
+          await assertFindingEvidence(record, exec.agent, finding);
           finding = { ...finding, id: findingId(finding.file, finding.problem) };
           if (record.findings.some((item) => item.file === finding.file && normalizeProblem(item.problem) === normalizeProblem(finding.problem))) {
             throw toolError(TOOL_ERROR.invalidArgs, '同一条 finding 已存在');
@@ -2940,6 +3021,7 @@ export function apply(ctx, config) {
             && `${item.file}\u0000${normalizeProblem(item.problem)}` === key)) {
             throw toolError(TOOL_ERROR.invalidArgs, '同一条 finding 已存在');
           }
+          await assertFindingEvidence(record, exec.agent, next);
           record.findings = record.findings.map((item, i) => (i === index ? next : item));
           record.findingsUpdatedAt = Date.now();
           recordToolAudit(record, exec, 'review_update_finding', `${current.id}: ${next.problem}`);
@@ -3035,14 +3117,29 @@ export function apply(ctx, config) {
           };
           let entries;
           let resolutions;
+          const baselineFindings = currentRoundEntry(record).baseline?.findings ?? [];
           try {
             entries = next.entries === null ? null : validateEntries(next.entries, record.findings);
-            const baseline = currentRoundEntry(record).baseline?.findings ?? [];
             resolutions = args.resolutions === undefined
               ? (latestSnapshotOf(record)?.resolutions ?? [])
-              : validateResolutions(args.resolutions, baseline, record.findings);
+              : validateResolutions(args.resolutions, baselineFindings, record.findings);
           } catch (error) {
             throw toolError(TOOL_ERROR.invalidArgs, error.message);
+          }
+          // 只校验本轮显式提交的判定；沿用上一版结论时不重复核对。
+          if (args.resolutions !== undefined) {
+            for (const item of resolutions) {
+              if (item.status === 'undetermined') continue;
+              const target = item.status === 'still-open'
+                ? record.findings.find((finding) => finding.id === item.currentFindingId)
+                : baselineFindings.find((finding) => finding.id === item.previousFindingId);
+              const problem = await codeEvidenceProblem(record, exec.agent, target, item.evidence ?? '', {
+                requireLine: item.status === 'still-open',
+              });
+              if (problem !== null) {
+                throw toolError(TOOL_ERROR.invalidArgs, `${item.previousFindingId}（${item.status}）的证据不足：${problem}`);
+              }
+            }
           }
           const conclusion = { ...next, entries };
           const round = currentRoundEntry(record);

@@ -51,7 +51,7 @@ function baselinePrompt(record) {
       const line = Number.isInteger(item.line) && item.line > 0 ? `:${item.line}` : '';
       lines.push(`- ${item.id} [${item.severity}] ${item.file ?? ''}${line} ${item.problem}`);
     }
-    lines.push('逐项写 resolutions：[{ previousFindingId, status, currentFindingId?, evidence }]。status 只能是 fixed / still-open / undetermined；只有读过当前 head 的代码或测试、确认修复才写 fixed；确认仍存在写 still-open 并用 currentFindingId 链接本轮 finding；无法确认写 undetermined。');
+    lines.push('逐项写 resolutions：[{ previousFindingId, status, currentFindingId?, evidence }]。status 只能是 fixed / still-open / undetermined；只有读过当前 head 的代码或测试、确认修复才写 fixed；确认仍存在写 still-open 并用 currentFindingId 链接本轮 finding；无法确认写 undetermined。fixed 与 still-open 必须带 evidence：写「路径:行」并用反引号照抄原文（不要省略号改写）引用你重读时看到的真实代码片段；still-open 引用的行必须覆盖本轮 finding 的引用行，否则会被拒写。');
   }
   if (dismissed.length > 0) {
     lines.push('以下 finding 已被审核人否决，不要重报；除非代码变化让它重新成立，并在 problem 里说明原因：');
@@ -133,6 +133,8 @@ function taskPrompt(record, cwd, analyzeFiles, cwdNote, retryNote = '', runTests
           runTests
             ? '   - 报 block 前先复现：先调用 `review_run_tests` 跑相关测试（可带 filter），并读相关测试确认覆盖面；没有覆盖就沿真实调用链把触发条件走通，并把触发路径（什么输入/状态、经过哪些变更行、得到什么错误结果）写进 problem。没跑成（报错、超时、未配置或已关闭）时，不要声称「测试覆盖不到」或「测试会红」；只凭代码形态推断、走不通触发路径的怀疑不写 block，最多写 suggest。'
             : '   - 报 block 前先复现：先读相关测试确认覆盖面；没有覆盖就沿真实调用链把触发条件走通，并把触发路径（什么输入/状态、经过哪些变更行、得到什么错误结果）写进 problem。走不通触发路径的怀疑不写 block，最多写 suggest。',
+          '   - block 的 problem 必须带证据：写「路径:行」并用反引号照抄原文（不要省略号改写）贴出那几行真实代码（片段必须出现在所引用的行范围里，例如 `src/a.ts:126-133 \\`if (...) { ... }\\``）；贴不出真实片段就不要报 block，降为 suggest。',
+          '   - 口径 / 取舍 / 「请先明确按哪种语义实现」这类决策问题不报 block：写成 suggest，并写清需要确认什么；block 只用于能指出「什么输入会坏、坏在哪一行」的缺陷。',
           '   - 没有发现问题时 findings 写空数组，并在 summary 里说明依据。',
         ].join('\n')
       : '   - 本轮跳过逐文件分析，不需要调用 `review_update_analysis`。',

@@ -10,6 +10,12 @@ export const MAX_FIX_CHARS = 1000;
 export const MAX_TEXT_CHARS = 500;
 export const MAX_EVIDENCE_CHARS = 500;
 
+/**
+ * 口径 / 取舍 / 语义待定这类问题是在问「按哪种规则实现」，不是可复现的行为缺陷：
+ * 一律降为 suggest。block 只留给能指出「什么输入会坏、坏在哪一行」的问题。
+ */
+const DECISION_AS_BLOCK = /(口径|取舍).{0,16}(不明确|待定|待确认|请.{0,6}(明确|确认|决定|拍板))|请.{0,8}(明确|确认|决定|拍板).{0,8}(口径|取舍|语义)|先.{0,2}定(口径|语义)/;
+
 export class ModelError extends Error {
   constructor(message) {
     super(message);
@@ -20,6 +26,63 @@ export class ModelError extends Error {
 /** Lowercase, collapse whitespace, trim: the comparable form of a problem statement. */
 export function normalizeProblem(text) {
   return String(text ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+/** 「路径:行」或「路径:起-止」引用（block 证据与 resolutions 证据共用）。 */
+const CITATION_PATTERN = /([A-Za-z0-9_@./+~-]+\.[A-Za-z0-9]+):(\d+)(?:-(\d+))?/g;
+const SNIPPET_PATTERN = /`([^`]{4,400})`/g;
+
+/** 把一段证据文本拆成「路径:行」引用与反引号代码片段。 */
+export function evidencePartsOf(text) {
+  const source = typeof text === 'string' ? text : '';
+  const citations = [];
+  for (const match of source.matchAll(CITATION_PATTERN)) {
+    const start = Number(match[2]);
+    if (!Number.isInteger(start) || start <= 0) continue;
+    const end = match[3] === undefined ? start : Number(match[3]);
+    citations.push({
+      file: match[1],
+      start,
+      end: Number.isInteger(end) && end > start ? end : start,
+    });
+  }
+  const snippets = [...source.matchAll(SNIPPET_PATTERN)].map((match) => match[1]);
+  return { citations, snippets };
+}
+
+/** 路径比较：忽略 ./ 与反斜杠，允许一侧带目录前缀。 */
+export function samePath(left, right) {
+  const normalize = (value) => String(value ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
+  const a = normalize(left);
+  const b = normalize(right);
+  if (a === '' || b === '') return false;
+  if (a === b) return true;
+  return a.endsWith(`/${b}`) || b.endsWith(`/${a}`);
+}
+
+/** 引用是否覆盖某一行；行号 0（不定位）视为覆盖。 */
+export function citationCovers(citation, line) {
+  if (!Number.isInteger(line) || line <= 0) return true;
+  return citation.start <= line && line <= citation.end;
+}
+
+/** 片段是否真实出现在文件内容里（空白归一化后比较）：贴不出来就是没读过代码。 */
+export function snippetInContent(content, snippet) {
+  const squash = (value) => String(value ?? '').replace(/\s+/g, ' ').trim();
+  const needle = squash(snippet);
+  if (needle.length < 4) return false;
+  return squash(content).includes(needle);
+}
+
+/**
+ * 片段是否出现在引用的行范围里：证据必须贴在它声称读到的那几行上，不能拿文件别处
+ * 的真实代码冒充（#858 的误报就是把读写分支的 splice 说成只读分支的）。
+ */
+export function snippetInLines(content, snippet, start, end) {
+  const lines = String(content ?? '').split('\n');
+  const from = Number.isInteger(start) && start > 0 ? start : 1;
+  const to = Number.isInteger(end) && end >= from ? end : from;
+  return snippetInContent(lines.slice(from - 1, to).join('\n'), snippet);
 }
 
 /** Stable content id: same file + same normalized problem -> same id. */
@@ -54,6 +117,9 @@ export function validateFinding(input, changedFiles) {
   if (problem.length > MAX_PROBLEM_CHARS) throw new ModelError(`problem 超过 ${MAX_PROBLEM_CHARS} 字`);
   const fix = typeof input.fix === 'string' ? input.fix.trim() : '';
   if (fix.length > MAX_FIX_CHARS) throw new ModelError(`fix 超过 ${MAX_FIX_CHARS} 字`);
+  if (input.severity === 'block' && DECISION_AS_BLOCK.test(`${problem} ${fix}`)) {
+    throw new ModelError('口径 / 取舍类问题不能报 block：请改成 suggest，并写清需要确认什么；block 只用于可复现的行为缺陷。');
+  }
   const line = Number.isInteger(input.line) && input.line >= 0 ? input.line : 0;
   return {
     id: typeof input.id === 'string' && input.id !== '' ? input.id : null,
@@ -288,6 +354,11 @@ export function validateResolutions(resolutions, baselineFindings, currentFindin
     }
     const evidence = typeof item.evidence === 'string' ? item.evidence.trim() : '';
     if (evidence.length > MAX_EVIDENCE_CHARS) throw new ModelError(`evidence 超过 ${MAX_EVIDENCE_CHARS} 字`);
+    // 复审的结论必须建立在「重读当前 head」上：判定已修或仍存在，都要交出读到的位置
+    // 与代码片段。否则上一轮的误报会原样复制到本轮（#858 第四轮实证）。
+    if (item.status !== 'undetermined' && evidence === '') {
+      throw new ModelError(`${item.status} 必须带 evidence：写「路径:行」并用反引号引用你在当前 head 读到的真实代码`);
+    }
     output.push({
       previousFindingId: item.previousFindingId,
       status: item.status,
