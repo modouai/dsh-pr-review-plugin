@@ -3867,3 +3867,39 @@ test('diagram edge labels paint a background halo', () => {
   assert.match(cssRule(parts.CSS, '.prr-dg-edge-label'), /paint-order:stroke/);
   assert.match(cssRule(parts.CSS, '.prr-dg-edge-label'), /stroke:var\(--dsw-alias-bg-base\)/);
 });
+
+test('a file opened before its analysis shows the walkthrough button once it lands', () => {
+  const { parts, fake } = loadClient();
+  const model = {
+    t: translator(parts),
+    prNumber: 1,
+    list: { prs: [{}] },
+    review: {
+      status: 'reviewing',
+      files: [{ path: 'src/a.js', status: 'modified', additions: 1, deletions: 0 }],
+      report: null,
+    },
+    filePath: 'src/a.js',
+    startReview: () => {},
+    currentLogic: '',
+    currentWalkthrough: [],
+    openWalkFloat: () => {},
+    showFullFile: false,
+    fileContentBusy: false,
+    fileContent: null,
+    toggleFullFile: () => {},
+    wrap: false,
+    setWrap: () => {},
+    fileDiff: { diff: '', truncated: false },
+    diffScrollRef: { current: null },
+    activeHunk: null,
+    expandedHunks: new Set(),
+    collapseHunkContext: () => {},
+    setActiveHunk: () => {},
+  };
+  const before = fake.render(fake.React.createElement(parts.WorkspaceCenter, { model }));
+  assert.doesNotMatch(before.textOnly, /逐段分析/);
+  model.currentWalkthrough = [{ title: '第一段', detail: '说明' }];
+  const after = fake.render(fake.React.createElement(parts.WorkspaceCenter, { model }));
+  assert.match(after.textOnly, /逐段分析/);
+});
