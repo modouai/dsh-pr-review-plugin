@@ -31,6 +31,7 @@ export const PROMPT_NAMES = [
 /** Shared fragment file stems; `language-zh` loads `prompts/fragments/language-zh.md`. */
 export const FRAGMENT_NAMES = [
   'review-framework',
+  'diagram-rules',
   'language-zh', 'language-en', 'language-compact-zh', 'language-compact-en',
   'chat-file-contract', 'chat-overview-contract',
 ];

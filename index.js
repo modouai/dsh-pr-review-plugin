@@ -56,6 +56,25 @@ import {
   verdictOf,
 } from './review-model.js';
 
+// The gate needs only assessMateriality; the diagram write tool and the restore path use the rest.
+import {
+  DIAGRAM_LIMITS,
+  DiagramError,
+  assessMateriality,
+  diagramChanges,
+  diagramReasonOf,
+  sanitizeDiagram,
+  validateDiagramInput,
+} from './diagram-model.js';
+import {
+  TEST_LIMITS,
+  formatTestResult,
+  resolveTestCommand,
+  runTestCommand,
+  sanitizeTestEnv,
+  validateTestFilter,
+} from './test-runner.js';
+
 /** Cordis function-plugin name. */
 export const name = 'pr-review';
 
@@ -92,6 +111,11 @@ const DEFAULTS = {
   reviewAgentPreset: 'pr-review-readonly',
   reviewCoverageRetries: 2,
   reviewAgentMaxTokens: 8000,
+  autoDiagram: true,
+  runTests: true,
+  testCommand: [],
+  testTimeoutMs: 300000,
+  testOutputChars: 20000,
 };
 
 /** GUI launches can have a minimal PATH; try the common absolute locations too. */
@@ -127,6 +151,11 @@ export const Config = Schema.object({
   reviewAgentPreset: Schema.string().default(DEFAULTS.reviewAgentPreset),
   reviewCoverageRetries: Schema.number().min(0).max(5).default(DEFAULTS.reviewCoverageRetries),
   reviewAgentMaxTokens: Schema.number().min(1000).default(DEFAULTS.reviewAgentMaxTokens),
+  autoDiagram: Schema.boolean().default(DEFAULTS.autoDiagram),
+  runTests: Schema.boolean().default(DEFAULTS.runTests),
+  testCommand: Schema.array(Schema.string()).default(DEFAULTS.testCommand),
+  testTimeoutMs: Schema.number().min(TEST_LIMITS.minTimeoutMs).default(DEFAULTS.testTimeoutMs),
+  testOutputChars: Schema.number().min(TEST_LIMITS.minOutputChars).default(DEFAULTS.testOutputChars),
 });
 
 /** Stable tool failure codes: the tool registry keeps `error.code` for HarnessError only. */
@@ -254,6 +283,7 @@ function serializeReview(record) {
   const snapshot = latestSnapshotOf(record);
   return {
     number: record.number,
+    round: record.round ?? 1,
     status: record.status,
     headSha: record.headSha,
     startedAt: record.startedAt,
@@ -282,21 +312,35 @@ function serializeReview(record) {
       currentFindings: record.findings,
     }),
     stale: staleOf(record),
-    rounds: (Array.isArray(record.rounds) ? record.rounds : []).map((entry) => ({
-      ...entry,
-      snapshots: (Array.isArray(entry?.snapshots) ? entry.snapshots : []).map((snapshot) => ({
-        ...snapshot,
-        view: conclusionViewOf(snapshot.conclusion, snapshot.findings, snapshot.report?.order ?? []),
-      })),
-    })),
+    // The round list carries no diagram: v1 shows only the current round, served at the top level.
+    rounds: (Array.isArray(record.rounds) ? record.rounds : []).map((entry) => {
+      const { diagram, ...rest } = entry ?? {};
+      return {
+        ...rest,
+        snapshots: (Array.isArray(rest.snapshots) ? rest.snapshots : []).map((snapshot) => ({
+          ...snapshot,
+          view: conclusionViewOf(snapshot.conclusion, snapshot.findings, snapshot.report?.order ?? []),
+        })),
+      };
+    }),
     published: allPublished(record),
     feedback: currentFeedback(record),
+    diagram: diagramViewOf(round?.diagram),
     pullChat: record.pullChat ?? [],
     publishing: record.publishing === true,
     revision: record.revision ?? 0,
     audit: Array.isArray(record.audit) ? record.audit : [],
   };
 }
+/** Client view of the current round's diagram: stored data plus each view's derived change list. */
+function diagramViewOf(diagram) {
+  if (diagram === null || diagram === undefined) return null;
+  return {
+    ...diagram,
+    views: (Array.isArray(diagram.views) ? diagram.views : []).map((view) => ({ ...view, changes: diagramChanges(view.spec) })),
+  };
+}
+
 /** A quick status row for the pull list; the final conclusion wins over the initial report. */
 function reviewSummary(record) {
   if (record === undefined) return null;
@@ -479,6 +523,7 @@ function makeRoundEntry(round, headSha, startedAt) {
     snapshots: [],
     published: [],
     feedback: null,
+    diagram: null,
   };
 }
 
@@ -526,6 +571,7 @@ function sanitizeRoundEntry(entry, index) {
     snapshots,
     published,
     feedback: entry?.feedback ?? null,
+    diagram: sanitizeDiagram(entry?.diagram),
   };
 }
 
@@ -1093,6 +1139,31 @@ export function apply(ctx, config) {
     // `dismissed` is PR-level memory and survives the round.
   }
 
+  /**
+   * Decide whether this round gets a change diagram and record it on the round entry. It only
+   * reads the changed-file list, so it runs before any agent starts. A retry of the same head
+   * keeps the earlier decision and whatever the diagram already holds.
+   */
+  function evaluateDiagramGate(record) {
+    const round = currentRoundEntry(record);
+    const headSha = record.headSha ?? record.pull?.headSha ?? '';
+    if (round.diagram !== null && round.diagram !== undefined && round.diagram.headSha === headSha) return round.diagram;
+    if (settings.autoDiagram === false) return null;
+    round.diagram = {
+      gate: { ...assessMateriality(record.files), forced: false },
+      status: 'pending',
+      error: null,
+      headSha,
+      title: '',
+      summary: '',
+      reason: '',
+      views: [],
+      updatedAt: Date.now(),
+      source: 'model',
+    };
+    return round.diagram;
+  }
+
   /** Create the record shell and kick off the report; safe to call repeatedly. */
   function startReview(number, force) {
     const existing = state.reviews.get(number);
@@ -1284,6 +1355,7 @@ export function apply(ctx, config) {
       return;
     }
     if (record.reviewGeneration !== generation) return;
+    evaluateDiagramGate(record);
     const selection = resolveSelection(ctx, settings);
     const worktree = await prepareReviewWorktree(record);
     if (record.reviewGeneration !== generation) {
@@ -1322,7 +1394,8 @@ export function apply(ctx, config) {
           await runner.start();
         } finally {
           if (runner !== undefined && agentRuns.get(record.number) === runner) agentRuns.delete(record.number);
-          record.reviewCwd = null;
+          await stopTestRun(record.number);
+          if (record.reviewCwd === worktree.cwd) record.reviewCwd = null;
           await worktree.cleanup();
         }
       });
@@ -1349,6 +1422,32 @@ export function apply(ctx, config) {
   const agentRuns = new Map();
   /** Agent session id → PR number, so review_* calls from a runner cannot resolve another PR. */
   const agentReviewBinding = new Map();
+
+  /** PR number → the test process currently running for it; one at a time per PR. */
+  const activeTestRuns = new Map();
+
+  /** Stop the PR's running test process and wait briefly for it to release the worktree. */
+  async function stopTestRun(number) {
+    const entry = activeTestRuns.get(number);
+    if (entry === undefined) return;
+    activeTestRuns.delete(number);
+    try {
+      entry.abort();
+    } catch {
+      // Already aborted.
+    }
+    let timer;
+    try {
+      await Promise.race([
+        entry.done.catch(() => {}),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, 2000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   // Cross-PR agent sessions are capped so a poll cannot start one per listed PR at once.
   const AGENT_CONCURRENCY = 2;
   let agentActive = 0;
@@ -1491,6 +1590,7 @@ export function apply(ctx, config) {
         baseUrl: provider.baseUrl,
         autoReview: settings.autoReview !== false,
         autoAnalyze: settings.autoAnalyze === true,
+        autoDiagram: settings.autoDiagram !== false,
         pollSeconds: settings.pollSeconds,
         commentLanguage: commentLanguage(),
         lastPollAt: state.lastPollAt,
@@ -2008,6 +2108,30 @@ export function apply(ctx, config) {
     throw toolError(TOOL_ERROR.conflict, '该审查会话已被新一轮替换或已结束，不能再写入；请使用当前审查会话。');
   }
 
+  /** Only the session running this record's review owns the diagram plan and may write it. */
+  function assertDiagramRunner(record, agent) {
+    const sessionId = agentSessionId(agent);
+    if (sessionId !== '' && record.run?.status === 'running' && record.run.agentSessionId === sessionId) return;
+    if (sessionId !== '' && agentReviewBinding.has(sessionId)) {
+      throw toolError(TOOL_ERROR.conflict, '该审查会话已被新一轮替换或已结束，不能再写入；请使用当前审查会话。');
+    }
+    throw toolError(TOOL_ERROR.conflict, '变更图只能由审查 Agent 写入，且须在本轮审查轮次内。');
+  }
+
+  /** Only the session running this record's review may execute tests for it. */
+  function assertTestRunner(record, agent) {
+    const sessionId = agentSessionId(agent);
+    if (sessionId !== '' && record.run?.status === 'running' && record.run.agentSessionId === sessionId) return;
+    if (sessionId !== '' && agentReviewBinding.has(sessionId)) {
+      const bound = agentReviewBinding.get(sessionId);
+      if (bound !== record.number) {
+        throw toolError(TOOL_ERROR.conflict, '该审查会话绑定的是其他 PR，不能运行本 PR 的测试；请使用绑定本 PR 的审查会话。');
+      }
+      throw toolError(TOOL_ERROR.conflict, '该审查会话已被新一轮替换或已结束，不能再运行测试；请使用当前审查会话。');
+    }
+    throw toolError(TOOL_ERROR.conflict, '测试只能由审查 Agent 在本轮审查轮次内运行。');
+  }
+
   /** Reject a write whose revision is stale: the model re-reads and retries. */
   function assertToolRevision(record, revision) {
     const current = record.revision ?? 0;
@@ -2016,8 +2140,8 @@ export function apply(ctx, config) {
     }
   }
 
-  /** Append one audit entry and bump the record revision a write just produced. */
-  function recordToolAudit(record, exec, tool, summary) {
+  /** Append one audit entry; a test run passes bumpRevision: false so it never dirties review data. */
+  function recordToolAudit(record, exec, tool, summary, { bumpRevision = true } = {}) {
     const audit = Array.isArray(record.audit) ? record.audit : [];
     audit.push({
       at: Date.now(),
@@ -2027,7 +2151,7 @@ export function apply(ctx, config) {
     });
     if (audit.length > 100) audit.splice(0, audit.length - 100);
     record.audit = audit;
-    record.revision = (record.revision ?? 0) + 1;
+    if (bumpRevision) record.revision = (record.revision ?? 0) + 1;
   }
 
   /** One write's before/after summary for the audit trail. */
@@ -2467,6 +2591,79 @@ export function apply(ctx, config) {
     ];
   }
 
+  /** The bounded test runner: one command from config or detection, one safe filter. */
+  function testToolDefinitions(numberProperty, textOutput) {
+    return [
+      {
+        name: 'review_run_tests',
+        description: '在 PR head 的临时 worktree 里运行项目测试（profile 配置的 testCommand，或按仓库 manifest 探测），返回退出码、耗时和输出尾部；只用于核实 finding，不写审查数据。',
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            number: numberProperty,
+            filter: {
+              type: 'string',
+              description: `可选的测试过滤串，作为单个参数追加到命令末尾；只允许字母、数字、_ . / : -，不超过 ${TEST_LIMITS.maxFilterChars} 字符。`,
+            },
+          },
+        },
+        output: textOutput,
+        async execute(args, exec) {
+          const record = requireToolReview(exec.agent, args.number);
+          assertTestRunner(record, exec.agent);
+          if (settings.runTests === false) {
+            throw toolError(TOOL_ERROR.conflict, '测试执行已关闭（runTests: false）。');
+          }
+          const cwd = record.reviewCwd;
+          if (typeof cwd !== 'string' || cwd === '') {
+            throw toolError(TOOL_ERROR.conflict, '测试只能在审查轮次内运行（当前没有 PR head 工作区）。');
+          }
+          let filter;
+          try {
+            filter = validateTestFilter(args.filter);
+          } catch (error) {
+            throw toolError(TOOL_ERROR.invalidArgs, error instanceof Error ? error.message : String(error));
+          }
+          const resolved = resolveTestCommand(settings, cwd);
+          if (resolved === null) {
+            throw toolError(TOOL_ERROR.invalidArgs, '未配置测试命令，且无法从仓库 manifest 探测；请在 cordis.patch.yml 配置 testCommand。');
+          }
+          if (activeTestRuns.has(record.number)) {
+            throw toolError(TOOL_ERROR.conflict, '已有测试在运行，等它结束再试。');
+          }
+          const controller = new AbortController();
+          const onExecAbort = () => controller.abort();
+          exec.signal?.addEventListener('abort', onExecAbort, { once: true });
+          if (exec.signal?.aborted === true) controller.abort();
+          const run = runTestCommand({
+            command: resolved.command,
+            filter,
+            cwd,
+            env: sanitizeTestEnv(),
+            timeoutMs: settings.testTimeoutMs,
+            outputChars: settings.testOutputChars,
+            signal: controller.signal,
+            spawn: typeof settings.testSpawn === 'function' ? settings.testSpawn : undefined,
+          });
+          activeTestRuns.set(record.number, { abort: () => controller.abort(), done: run });
+          let result;
+          try {
+            result = await run;
+          } finally {
+            exec.signal?.removeEventListener('abort', onExecAbort);
+            activeTestRuns.delete(record.number);
+          }
+          const outcome = result.timedOut ? '超时' : result.aborted ? '取消' : `exit ${result.exitCode ?? result.signal ?? '?'}`;
+          const label = `${resolved.source === 'config' ? '配置' : '探测'}：${resolved.command.join(' ')}${filter === '' ? '' : ` ${filter}`} → ${outcome}`;
+          recordToolAudit(record, exec, 'review_run_tests', label, { bumpRevision: false });
+          scheduleSave();
+          return toolText([formatTestResult(result)]);
+        },
+      },
+    ];
+  }
+
   /** Write review tools: they rewrite analyses, report or conclusion in place. */
   function writeToolDefinitions(numberProperty, textOutput) {
     return [
@@ -2869,6 +3066,89 @@ export function apply(ctx, config) {
           ]);
         },
       },
+      {
+        name: 'review_update_diagram',
+        description: '写回本轮的变更图（1–4 张带变更标记的视图，一次整体替换），显示在审查面板总览的「变更图」一节。只在任务消息要求出图时调用；必须带 review_get 返回的 revision 做乐观锁。',
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            revision: { type: 'integer', description: 'review_get 返回的 revision。' },
+            applicable: { type: 'boolean', description: 'false：读完代码后确认没有值得画的结构性变化，此时 reason 必填。' },
+            reason: { type: 'string', description: 'applicable 为 false 时的理由；不超过 600 字。' },
+            title: { type: 'string', description: '这组变更图的标题；1–160 字。' },
+            summary: { type: 'string', description: '一两句话说明这组图看什么；不超过 1200 字。' },
+            views: {
+              type: 'array',
+              description: '1–4 张视图；每张 { id, type, title, caption?, diagram }。diagram 是出图规范里的图结构 { type, title, caption?, nodes, edges, groups? }。',
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: { type: 'string', description: '视图 id：字母开头，只含字母、数字、_、-，不超过 40 字符。' },
+                  type: { type: 'string', enum: ['architecture', 'sequence', 'erd'], description: '图种。' },
+                  title: { type: 'string', description: '视图标题；1–80 字。' },
+                  caption: { type: 'string', description: '这张图看什么；不超过 300 字。' },
+                  diagram: { type: 'object', additionalProperties: true, description: '图结构，字段见出图规范。' },
+                },
+                required: ['id', 'type', 'title', 'diagram'],
+              },
+            },
+            number: numberProperty,
+          },
+          required: ['revision', 'applicable'],
+        },
+        output: textOutput,
+        async execute(args, exec) {
+          const record = requireToolReview(exec.agent, args.number);
+          assertDiagramRunner(record, exec.agent);
+          const round = currentRoundEntry(record);
+          const diagram = round.diagram;
+          if (diagram === null || diagram === undefined || diagram.gate?.decision === 'immaterial') {
+            throw toolError(TOOL_ERROR.conflict, '本轮未计划变更图（改动不满足出图门槛，或未启用变更图），不需要写入。');
+          }
+          assertToolRevision(record, args.revision);
+          if (JSON.stringify(args).length > DIAGRAM_LIMITS.maxInputChars) {
+            throw toolError(TOOL_ERROR.limitExceeded, `变更图超过 ${DIAGRAM_LIMITS.maxInputChars} 字符，请精简后重试。`);
+          }
+          const now = Date.now();
+          if (args.applicable === false) {
+            let reason;
+            try {
+              reason = diagramReasonOf(args.reason);
+            } catch (error) {
+              if (!(error instanceof DiagramError)) throw error;
+              throw toolError(TOOL_ERROR.invalidArgs, error.message);
+            }
+            round.diagram = { ...diagram, status: 'not-applicable', error: null, reason, title: '', summary: '', views: [], updatedAt: now, source: 'model' };
+            recordToolAudit(record, exec, 'review_update_diagram', `不适用：${reason.slice(0, 80)}`);
+            scheduleSave();
+            return toolText(['已记录：本轮没有需要画的变更图。', `理由：${reason}`]);
+          }
+          const diffFiles = await ensureDiffFiles(record);
+          // Re-check after the await: a newer round may have replaced this session or bumped the revision.
+          assertDiagramRunner(record, exec.agent);
+          assertToolRevision(record, args.revision);
+          let input;
+          try {
+            input = validateDiagramInput(args, {
+              diffFiles,
+              changedFiles: new Set((record.files ?? []).map((item) => item.path)),
+            });
+          } catch (error) {
+            if (!(error instanceof DiagramError)) throw error;
+            throw toolError(TOOL_ERROR.invalidArgs, error.where === '' ? error.message : `${error.where}：${error.message}`);
+          }
+          round.diagram = { ...diagram, ...input, status: 'done', error: null, reason: '', updatedAt: now, source: 'model' };
+          recordToolAudit(record, exec, 'review_update_diagram', `${input.views.length} 个视图`);
+          scheduleSave();
+          return toolText([
+            `已写入变更图：${input.views.length} 个视图`,
+            ...input.views.map((view) => `- ${view.id}（${view.type}）：${view.title}，${view.spec.nodes.length} 个节点、${view.spec.edges.length} 条边`),
+            '需要修改请重新 review_get 取 revision 后整体重写。',
+          ]);
+        },
+      },
     ];
   }
 
@@ -2947,6 +3227,7 @@ export function apply(ctx, config) {
     const definitions = [
       ...readOnlyToolDefinitions(numberProperty, textOutput),
       ...agentReviewToolDefinitions(numberProperty, textOutput),
+      ...testToolDefinitions(numberProperty, textOutput),
       ...writeToolDefinitions(numberProperty, textOutput),
       ...actionToolDefinitions(numberProperty, textOutput),
     ];

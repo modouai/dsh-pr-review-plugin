@@ -38,6 +38,9 @@ test('prompts: the review framework and data guide describe id-based findings', 
   assert.match(framework, /## 严重度/);
   assert.match(framework, /## Finding 的写法/);
   assert.match(framework, /什么输入\/状态下会坏/);
+  assert.match(framework, /先复现再下结论/);
+  assert.match(framework, /有测试执行能力时先跑相关测试/);
+  assert.match(framework, /没读测试、也没跑测试前不要断言/);
   assert.match(framework, /`problem`/);
   assert.match(framework, /`fix`/);
   assert.doesNotMatch(framework, /issues\/risks/);

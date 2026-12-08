@@ -24,7 +24,11 @@ AI-assisted pull request review for the DeepSeek Harness Web UI. The plugin watc
 
 Read: `review_list_prs`, `review_get`, `review_get_report`, `review_list_files`, `review_get_analysis`, `review_get_findings`, `review_get_diff`, `review_get_file`, `review_list_rounds`, `review_get_round`, `review_get_comments`
 
-Write: `review_update_analysis`, `review_update_report`, `review_add_finding`, `review_update_finding`, `review_remove_finding`, `review_update_conclusion` (optimistic-lock guarded), plus the panel action `review_publish` and `review_get_links`. Findings are the single source of truth: severity is only `block` or `suggest`, and the verdict shown by the overview, conclusion and published comment is derived from the findings.
+Write: `review_update_analysis`, `review_update_report`, `review_add_finding`, `review_update_finding`, `review_remove_finding`, `review_update_conclusion`, `review_update_diagram` (optimistic-lock guarded), plus the panel action `review_publish` and `review_get_links`. Findings are the single source of truth: severity is only `block` or `suggest`, and the verdict shown by the overview, conclusion and published comment is derived from the findings.
+
+The change diagram (`review_update_diagram`) is written only when the review agent's task asks for one: only material changes get a diagram, and every changed element must point at a line the PR diff actually shows. The overview shows the change diagram between the change digest and the findings: architecture, sequence and ERD views rendered as native SVG, with tabs, hover highlighting, click-to-focus, zoom and pan. The server-derived change list below the diagram opens the corresponding diff.
+
+The review agent can also call `review_run_tests` to run the project's tests in the PR head worktree (the configured `testCommand`, or one detected from the repository manifest) and get the exit code, duration and output tails back. It does not write review data; it exists to reproduce before reporting a block.
 
 ## Requirements
 
@@ -105,6 +109,11 @@ The file is a top-level YAML array. Keep one entry for this row; `dsh plugin add
     pollSeconds: 60
     autoReview: true
     autoAnalyze: true
+    autoDiagram: true
+    runTests: true
+    testCommand: []
+    testTimeoutMs: 300000
+    testOutputChars: 20000
     commentLanguage: zh
     provider: ''
     model: ''
@@ -148,7 +157,14 @@ A workspace that is not a git repository activates no repository: the panel show
 | `pollSeconds` | number ≥ 15 | `60` | How often the plugin polls for open pull requests. It also bounds how quickly new commits are noticed; the minimum is 15 seconds. |
 | `autoReview` | boolean | `true` | Start a round automatically when a pull request first appears or its head SHA changes. Set `false` to review only when you click **Review now**. A failed round is retried after 5 minutes. |
 | `autoAnalyze` | boolean | `true` | Whether the Agent task includes per-file analysis. When false the Agent writes only the overall report and conclusion. |
+| `autoDiagram` | boolean | `true` | Whether a review round asks the agent for a change diagram. When off, rounds that start afterwards neither ask for one nor serve diagram data. |
+| `runTests` | boolean | `true` | Whether the review agent may run tests. When off, `review_run_tests` refuses immediately. |
+| `testCommand` | string[] | `[]` | Explicit test command as an argv array (no shell), e.g. `["cargo", "test"]`. Empty means detect from the repository manifest. |
+| `testTimeoutMs` | number ≥ 1000 | `300000` | Timeout for one test run in milliseconds; the whole process group is killed. |
+| `testOutputChars` | number ≥ 1000 | `20000` | Characters kept from the tail of each of stdout and stderr. |
 | `commentLanguage` | `zh`, `en` | `zh` | Language of the published comment (labels, headings, appendix, footer) and the language the built-in prompts ask the model to write in: per-file analysis, conclusion, discussion answers and feedback parsing. It defaults to `zh`, so an English repository needs `commentLanguage: en` explicitly. The setting applies when text is generated; content generated earlier is not rewritten. |
+
+Running tests executes the PR's test code with your user privileges. v1 isolates it only by the disposable worktree, no shell, sanitized environment variables, a timeout and one run at a time per PR; there is no network or filesystem sandbox. Set `runTests: false` for repositories that must not run tests. Node and Python worktrees do not have dependencies installed; point `testCommand` at a wrapper script inside the repository when installation is needed.
 
 ### Model and limits
 
@@ -206,6 +222,11 @@ export CODEUP_TOKEN=...    # Codeup (YUNXIAO_TOKEN works too)
     pollSeconds: 60
     autoReview: true
     autoAnalyze: true
+    autoDiagram: true
+    runTests: true
+    testCommand: []
+    testTimeoutMs: 300000
+    testOutputChars: 20000
     commentLanguage: zh
     provider: ''
     model: ''
@@ -226,6 +247,11 @@ export CODEUP_TOKEN=...    # Codeup (YUNXIAO_TOKEN works too)
     pollSeconds: 60
     autoReview: true
     autoAnalyze: true
+    autoDiagram: true
+    runTests: true
+    testCommand: []
+    testTimeoutMs: 300000
+    testOutputChars: 20000
     commentLanguage: en
     provider: ''
     model: ''
@@ -246,6 +272,11 @@ export CODEUP_TOKEN=...    # Codeup (YUNXIAO_TOKEN works too)
     pollSeconds: 60
     autoReview: true
     autoAnalyze: true
+    autoDiagram: true
+    runTests: true
+    testCommand: []
+    testTimeoutMs: 300000
+    testOutputChars: 20000
     commentLanguage: en
     provider: ''
     model: ''
@@ -270,6 +301,11 @@ This example targets `gitlab.com`; a self-hosted GitLab origin is not detected a
     pollSeconds: 60
     autoReview: true
     autoAnalyze: true
+    autoDiagram: true
+    runTests: true
+    testCommand: []
+    testTimeoutMs: 300000
+    testOutputChars: 20000
     commentLanguage: zh
     provider: ''
     model: ''

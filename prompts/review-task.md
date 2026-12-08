@@ -29,6 +29,8 @@ PR 描述：
 5. 调用 `review_update_report`（`number: {{pullNumber}}`）写改动概述、阅读顺序与整体性 findings（`file: ''`）。
 6. 调用 `review_update_conclusion`（`number: {{pullNumber}}`）写最终判断（summary / nextSteps / 可选 entries / resolutions）。首次写结论必须带 summary。
 
+{{diagramSection}}
+
 覆盖率要求：{{coverageRequirement}}
 
 只通过上述工具写回结果；最终自然语言回复不会进入审查数据，必须通过工具写回。不要调用 `review_run_agent`（审查 Agent 不能嵌套）。

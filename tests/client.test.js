@@ -25,6 +25,9 @@ const EXPORT_MARKER = "    return {\n      inject: ['slots'],\n      apply(ctx) 
 /** Internals the tests need; every name must exist in the client factory scope. */
 const EXPOSED = [
   'DICT',
+  'layoutDiagram',
+  'DiagramCanvas',
+  'DiagramSection',
   'CSS',
   'api',
   'OverviewPage',
@@ -1567,6 +1570,24 @@ test('useWorkspaceDerived reads file verdicts from the server payload', () => {
   assert.equal(derived.currentAnalysis, null);
 });
 
+test('useWorkspaceDerived keeps unanalysed files grey while the review runs', () => {
+  const client = loadClient();
+  const reviewing = {
+    status: 'reviewing',
+    files: [{ path: 'src/a.js' }, { path: 'src/b.js' }],
+    analyses: [{ file: 'src/a.js', status: 'done' }],
+    fileVerdicts: { 'src/a.js': 'block', 'src/b.js': 'pass' },
+    report: { summary: '', order: [] },
+  };
+  const derived = useWorkspaceDerivedForTest(client, reviewing, '');
+  assert.equal(derived.orderedFiles.find((item) => item.path === 'src/a.js').severity, 'block');
+  assert.equal(derived.orderedFiles.find((item) => item.path === 'src/b.js').severity, 'pending');
+  const after = useWorkspaceDerivedForTest(client, { ...reviewing, status: 'done' }, '');
+  assert.equal(after.orderedFiles.find((item) => item.path === 'src/b.js').severity, 'pass');
+  const pending = cssRule(client.parts.CSS, '.prr-sev[data-sev="pending"]');
+  assert.match(pending, /label-secondary/);
+});
+
 test('the pass dot uses the same green as the verdict pill', () => {
   const { parts } = loadClient();
   const base = cssRule(parts.CSS, '.prr-sev');
@@ -3046,6 +3067,25 @@ test('ConclusionBlock exposes hide/unhide and refreeze actions', () => {
   assert.ok(hiddenView.textOnly.includes('恢复发布'));
 });
 
+test('the hide toggle stays inline so the entry text keeps the row width', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  const finding = { id: 'f-1', file: 'src/a.js', line: 3, severity: 'block', problem: 'p', fix: '' };
+  const view = {
+    verdict: 'block', summary: 's', nextSteps: [],
+    blockers: [{ finding, findingId: 'f-1', text: 'p', hidden: false }],
+    suggestions: [], all: [],
+  };
+  const rendered = fake.render(fake.React.createElement(parts.ConclusionBlock, {
+    view, t, onOpenFile: () => {}, onToggleHidden: () => {},
+  }));
+  const toggle = rendered.elements.find((node) => node.type === 'button' && fake.textOf(node) === '不发布');
+  assert.match(toggle.props.className, /prr-linklike-inline/);
+  const rule = cssRule(parts.CSS, '.prr-linklike-inline');
+  assert.match(rule, /width:auto/);
+  assert.match(rule, /flex:0 0 auto/);
+});
+
 test('ConclusionBlock carries the full verdict label for every verdict', () => {
   const { parts, fake } = loadClient();
   const t = translator(parts);
@@ -3397,4 +3437,469 @@ test('the publish modal opens only when the preview flag is set alongside a prev
     'the confirmation dialog opens when the flag is set with a preview',
   );
   assert.ok(open.textOnly.includes('preview body'));
+});
+
+test('layoutDiagram layers architecture nodes and keeps them apart', () => {
+  const { parts } = loadClient();
+  const spec = {
+    nodes: [
+      { id: 'a', label: 'A', change: 'added' },
+      { id: 'b', label: 'B', change: 'modified' },
+      { id: 'c', label: 'C' },
+    ],
+    edges: [{ from: 'a', to: 'b' }, { from: 'b', to: 'c' }],
+    groups: [],
+  };
+  const layout = plain(parts.layoutDiagram('architecture', spec, (value) => String(value).length * 8));
+  assert.equal(layout.nodes.length, 3);
+  const xOf = (id) => layout.nodes.find((node) => node.id === id).x;
+  assert.ok(xOf('b') > xOf('a') && xOf('c') > xOf('b'), 'longest path orders the columns');
+  for (const [first, second] of [['a', 'b'], ['b', 'c'], ['a', 'c']]) {
+    const one = layout.nodes.find((node) => node.id === first);
+    const two = layout.nodes.find((node) => node.id === second);
+    const overlap = one.x < two.x + two.width && two.x < one.x + one.width
+      && one.y < two.y + two.height && two.y < one.y + one.height;
+    assert.equal(overlap, false, `${first} and ${second} must not overlap`);
+  }
+  assert.equal(layout.edges.length, 2);
+  assert.ok(layout.edges.every((edge) => edge.path.startsWith('M ')));
+  assert.match(layout.edges[0].path, / C /, 'a forward edge is a bezier');
+});
+
+test('layoutDiagram lays sequence participants in a row and messages top-down', () => {
+  const { parts } = loadClient();
+  const spec = {
+    nodes: [{ id: 'ui', label: 'UI' }, { id: 'daemon', label: 'Daemon' }],
+    edges: [{ from: 'ui', to: 'daemon', label: 'query' }, { from: 'daemon', to: 'daemon', label: 'retry' }],
+  };
+  const layout = plain(parts.layoutDiagram('sequence', spec, (value) => String(value).length * 8));
+  assert.equal(layout.nodes[0].x < layout.nodes[1].x, true);
+  assert.equal(layout.edges.length, 2);
+  assert.equal(layout.edges[0].y < layout.edges[1].y, true);
+  assert.match(layout.edges[1].path, /c /, 'a self call draws a loop');
+});
+
+test('layoutDiagram grids erd cards to the container width', () => {
+  const { parts } = loadClient();
+  const spec = {
+    nodes: ['a', 'b', 'c', 'd', 'e'].map((id) => ({ id, label: id.toUpperCase() })),
+    edges: [{ from: 'a', to: 'b', label: '1:N' }],
+  };
+  const layout = plain(parts.layoutDiagram('erd', spec, (value) => String(value).length * 8, 640));
+  assert.equal(layout.nodes.length, 5);
+  assert.equal(layout.nodes[0].y, layout.nodes[1].y, 'first row shares y');
+  assert.equal(layout.nodes[3].x, layout.nodes[0].x, 'second row returns to the first column');
+  assert.ok(layout.nodes[3].y > layout.nodes[0].y);
+  assert.match(layout.edges[0].path, /L /);
+});
+
+test('layoutDiagram ignores dangling edges and survives a cycle', () => {
+  const { parts } = loadClient();
+  const measure = (value) => String(value).length * 8;
+  const dangling = plain(parts.layoutDiagram('architecture', {
+    nodes: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }],
+    edges: [{ from: 'a', to: 'nope' }, { from: 'a', to: 'b' }],
+  }, measure));
+  assert.equal(dangling.edges.length, 1);
+  const cycle = plain(parts.layoutDiagram('architecture', {
+    nodes: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }],
+    edges: [{ from: 'a', to: 'b' }, { from: 'b', to: 'a' }],
+  }, measure));
+  assert.equal(cycle.nodes.length, 2);
+  assert.equal(cycle.edges.length, 2);
+});
+
+test('layoutDiagram attaches erd edges to the card border', () => {
+  const { parts } = loadClient();
+  const layout = plain(parts.layoutDiagram('erd', {
+    nodes: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }],
+    edges: [{ from: 'a', to: 'b' }],
+  }, (value) => String(value).length * 8, 640));
+  const from = layout.nodes[0];
+  const edge = layout.edges[0];
+  assert.ok(Math.abs(edge.x1 - (from.x + from.width)) < 1e-9, 'the line leaves the right border');
+  assert.ok(Math.abs(edge.y1 - (from.y + from.height / 2)) < 1e-9, 'at the vertical centre');
+});
+
+test('layoutDiagram compacts sequence rows after dropping a dangling edge', () => {
+  const { parts } = loadClient();
+  const measure = (value) => String(value).length * 8;
+  const layout = plain(parts.layoutDiagram('sequence', {
+    nodes: [{ id: 'ui', label: 'UI' }, { id: 'daemon', label: 'Daemon' }],
+    edges: [{ from: 'ui', to: 'nope' }, { from: 'ui', to: 'daemon' }, { from: 'daemon', to: 'ui' }],
+  }, measure));
+  assert.equal(layout.edges.length, 2, 'the dangling edge is dropped');
+  assert.equal(layout.edges[0].y, 20 + 40 + 30, 'the first row sits right under the heads');
+  assert.equal(layout.edges[1].y - layout.edges[0].y, 34, 'remaining rows are consecutive');
+});
+
+test('layoutDiagram drops an erd self edge instead of drawing a zero-length line', () => {
+  const { parts } = loadClient();
+  const layout = plain(parts.layoutDiagram('erd', {
+    nodes: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }],
+    edges: [{ from: 'a', to: 'a' }],
+  }, (value) => String(value).length * 8, 640));
+  assert.equal(layout.edges.length, 0);
+});
+
+test('layoutDiagram tolerates malformed specs', () => {
+  const { parts } = loadClient();
+  for (const type of ['architecture', 'sequence', 'erd']) {
+    const layout = plain(parts.layoutDiagram(type, {}, (value) => String(value).length * 8));
+    assert.equal(layout.nodes.length, 0);
+    assert.equal(layout.edges.length, 0);
+    assert.ok(layout.width > 0 && layout.height > 0);
+  }
+});
+
+test('DiagramCanvas dims everything but the focused node and its neighbours', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  const spec = {
+    nodes: [
+      { id: 'a', label: 'A', note: '改了入口', evidence: { path: 'src/a.ts', line: 3 } },
+      { id: 'b', label: 'B' },
+      { id: 'c', label: 'C' },
+    ],
+    edges: [{ from: 'a', to: 'b' }, { from: 'b', to: 'c' }],
+  };
+  const layout = plain(parts.layoutDiagram('architecture', spec, (value) => String(value).length * 8));
+  const opened = [];
+  const focused = [];
+  const rendered = fake.render(fake.React.createElement(parts.DiagramCanvas, {
+    layout, focusedId: 'a', onFocus: (id) => focused.push(id), onOpenFile: (path, line) => opened.push([path, line]), t,
+  }));
+  const node = (id) => rendered.elements.find((element) => element.type === 'g' && element.props['data-node-id'] === id);
+  assert.equal(node('a').props['data-focused'], 'true');
+  assert.equal(node('b').props.className.includes('prr-dg-dim'), false);
+  assert.equal(node('c').props.className.includes('prr-dg-dim'), true);
+  const edge = (id) => rendered.elements.find((element) => element.type === 'g' && element.props['data-edge-id'] === id);
+  assert.equal(edge('a->b#0').props.className.includes('prr-dg-dim'), false);
+  assert.equal(edge('b->c#1').props.className.includes('prr-dg-dim'), true);
+  const stage = rendered.elements.find((element) => element.type === 'g' && typeof element.props.transform === 'string');
+  assert.match(stage.props.transform, /scale\(1\)/);
+  assert.match(rendered.textOnly, /改了入口/);
+  node('a').props.onKeyDown({ key: 'Enter', preventDefault: () => {}, stopPropagation: () => {} });
+  node('a').props.onKeyDown({ key: ' ', preventDefault: () => {}, stopPropagation: () => {} });
+  assert.deepEqual(focused, ['a', 'a']);
+  rendered.elements.find((element) => element.type === 'button' && fake.textOf(element) === '打开 diff').props.onClick();
+  assert.deepEqual(opened, [['src/a.ts', 3]]);
+  const focusCalls = [];
+  const clicked = fake.render(fake.React.createElement(parts.DiagramCanvas, {
+    layout, focusedId: null, onFocus: (id) => focusCalls.push(id), onOpenFile: () => {}, t,
+  }));
+  clicked.elements.find((element) => element.type === 'g' && element.props['data-node-id'] === 'a').props.onClick({ stopPropagation: () => {} });
+  assert.deepEqual(focusCalls, ['a']);
+});
+
+test('DiagramCanvas opens base-side evidence without a line', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  const spec = {
+    nodes: [{ id: 'a', label: 'A', evidence: { path: 'src/a.ts', baseLine: 7 } }],
+    edges: [],
+  };
+  const layout = plain(parts.layoutDiagram('architecture', spec, (value) => String(value).length * 8));
+  const opened = [];
+  const rendered = fake.render(fake.React.createElement(parts.DiagramCanvas, {
+    layout, focusedId: 'a', onFocus: () => {}, onOpenFile: (path, line) => opened.push([path, line]), t,
+  }));
+  rendered.elements.find((element) => element.type === 'button' && fake.textOf(element) === '打开 diff').props.onClick();
+  assert.deepEqual(opened, [['src/a.ts', 0]]);
+});
+
+function diagramReview(overrides = {}) {
+  return {
+    status: 'done',
+    pull: { headSha: 'abc' },
+    diagram: {
+      gate: { decision: 'material', reasons: ['material-change'], forced: false },
+      status: 'done',
+      error: null,
+      headSha: 'abc',
+      title: '命令路径上下文',
+      summary: '判定侧拆成三个模块',
+      reason: '',
+      views: [{
+        id: 'modules', type: 'architecture', title: '模块变化', caption: '看模块层',
+        spec: {
+          type: 'architecture', title: '模块变化', nodes: [{ id: 'a', label: 'A', change: 'added' }],
+          edges: [], groups: [],
+        },
+        changes: [{ subject: 'A', change: 'added', path: 'src/a.ts', line: 3, side: 'head', nodeId: 'a' }],
+      }],
+      ...overrides,
+    },
+  };
+}
+
+test('DiagramSection renders the done state with tabs, summary and changes', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  const opened = [];
+  const rendered = fake.render(fake.React.createElement(parts.DiagramSection, {
+    review: diagramReview(), t, onOpenFile: (path, line) => opened.push([path, line]),
+  }));
+  const text = rendered.textOnly;
+  assert.match(text, /变更图/);
+  assert.match(text, /命令路径上下文/);
+  assert.match(text, /判定侧拆成三个模块/);
+  assert.match(text, /变更清单/);
+  assert.match(text, /src\/a\.ts:3/);
+  const change = rendered.elements.find((element) => element.type === 'button' && element.props.className === 'prr-dg-change');
+  change.props.onClick();
+  assert.deepEqual(opened, [['src/a.ts', 3]]);
+});
+
+test('DiagramSection explains each non-done state', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  const render = (diagram) => fake.render(fake.React.createElement(parts.DiagramSection, {
+    review: { status: 'done', pull: { headSha: 'abc' }, diagram }, t, onOpenFile: () => {},
+  })).textOnly;
+  assert.match(render({ gate: { decision: 'immaterial', reasons: ['small-change'] }, status: 'pending' }), /改动不涉及架构、流程或数据结构/);
+  assert.match(render({ gate: { decision: 'material' }, status: 'running' }), /正在生成变更图/);
+  assert.match(render({ gate: { decision: 'material' }, status: 'error', error: '生成失败' }), /生成失败/);
+  assert.match(render({ gate: { decision: 'material' }, status: 'not-applicable', reason: '没有结构性变化' }), /没有结构性变化/);
+  assert.match(render({ gate: { decision: 'material' }, status: 'pending' }), /本轮没有变更图/);
+  assert.equal(fake.render(fake.React.createElement(parts.DiagramSection, {
+    review: { status: 'done', pull: { headSha: 'abc' }, diagram: null }, t, onOpenFile: () => {},
+  })).tree, null);
+});
+
+test('DiagramSection flags a diagram from an earlier head', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  const review = diagramReview();
+  review.diagram.headSha = 'old';
+  const rendered = fake.render(fake.React.createElement(parts.DiagramSection, {
+    review, t, onOpenFile: () => {},
+  }));
+  assert.match(rendered.textOnly, /这张图对应较早的提交/);
+});
+
+test('DiagramCanvas highlights the hovered node and its neighbours without dimming', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  const spec = {
+    nodes: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }, { id: 'c', label: 'C' }],
+    edges: [{ from: 'a', to: 'b' }, { from: 'b', to: 'c' }],
+  };
+  const layout = plain(parts.layoutDiagram('architecture', spec, (value) => String(value).length * 8));
+  const rendered = fake.render(fake.React.createElement(parts.DiagramCanvas, {
+    layout, focusedId: null, hoverId: 'a', onFocus: () => {}, onHover: () => {}, onOpenFile: () => {}, t,
+  }));
+  const node = (id) => rendered.elements.find((element) => element.type === 'g' && element.props['data-node-id'] === id);
+  assert.equal(node('a').props.className.includes('prr-dg-hover'), true);
+  assert.equal(node('b').props.className.includes('prr-dg-hover'), true);
+  assert.equal(node('c').props.className.includes('prr-dg-hover'), false);
+  assert.equal(node('c').props.className.includes('prr-dg-dim'), false, 'hover does not dim');
+});
+
+test('DiagramSection renders every view tab and marks the active one', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  const review = diagramReview();
+  review.diagram.views.push({
+    id: 'flow', type: 'sequence', title: '时序', caption: '',
+    spec: { type: 'sequence', title: '时序', nodes: [{ id: 'a', label: 'A' }], edges: [] },
+    changes: [],
+  });
+  const rendered = fake.render(fake.React.createElement(parts.DiagramSection, {
+    review, t, onOpenFile: () => {},
+  }));
+  const tabs = rendered.elements.filter((element) => element.type === 'button' && element.props.className === 'prr-dg-tab');
+  assert.equal(tabs.length, 2);
+  assert.equal(tabs[0].props['data-active'], 'true');
+  assert.equal(tabs[1].props['data-active'], 'false');
+});
+
+test('DiagramSection says the diagram arrives when the round finishes', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  const rendered = fake.render(fake.React.createElement(parts.DiagramSection, {
+    review: { status: 'reviewing', pull: { headSha: 'abc' }, diagram: { gate: { decision: 'material' }, status: 'pending' } },
+    t, onOpenFile: () => {},
+  }));
+  assert.match(rendered.textOnly, /本轮审查收尾时生成/);
+});
+
+test('DiagramCanvas clips a long label with an ellipsis', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  const layout = plain(parts.layoutDiagram('architecture', {
+    nodes: [{ id: 'a', label: 'x'.repeat(80) }],
+    edges: [],
+  }, (value) => String(value).length * 8));
+  const rendered = fake.render(fake.React.createElement(parts.DiagramCanvas, {
+    layout, focusedId: null, onFocus: () => {}, onOpenFile: () => {}, t,
+  }));
+  const label = rendered.elements.find((element) => element.type === 'text' && element.props.className === 'prr-dg-label');
+  const text = fake.textOf(label);
+  assert.ok(text.endsWith('…'), 'the label is clipped');
+  assert.ok(text.length < 80, 'the clipped label is shorter than the source');
+});
+
+test('OverviewPage renders the diagram between the digest and the findings', () => {
+  const client = loadClient();
+  const review = diagramReview();
+  review.report = { summary: '改动概述正文', order: [] };
+  review.findings = [];
+  review.coverage = { analyzed: 1, total: 1, unanalyzed: [] };
+  const text = renderOverview(client, review).textOnly;
+  const digestAt = text.indexOf('改动概述正文');
+  const diagramAt = text.indexOf('命令路径上下文');
+  const findingsAt = text.indexOf('审查发现');
+  assert.ok(digestAt >= 0 && diagramAt > digestAt, 'diagram follows the digest');
+  assert.ok(findingsAt > diagramAt, 'findings follow the diagram');
+});
+
+test('OverviewPage omits the diagram section when the review has none', () => {
+  const client = loadClient();
+  const review = diagramReview();
+  review.diagram = null;
+  review.report = { summary: '改动概述正文', order: [] };
+  review.findings = [];
+  review.coverage = { analyzed: 1, total: 1, unanalyzed: [] };
+  const text = renderOverview(client, review).textOnly;
+  assert.doesNotMatch(text, /变更图/);
+});
+
+test('WorkspaceCenter keeps the center column while the review runs', () => {
+  const { parts, fake } = loadClient();
+  const model = {
+    t: translator(parts),
+    prNumber: 1,
+    list: { prs: [{}] },
+    review: { status: 'reviewing' },
+    filePath: '',
+    startReview: () => {},
+    currentLogic: '',
+    currentWalkthrough: [],
+    openWalkFloat: () => {},
+    showFullFile: false,
+    fileContentBusy: false,
+    fileContent: null,
+    toggleFullFile: () => {},
+    wrap: false,
+    setWrap: () => {},
+    fileDiff: null,
+    diffScrollRef: { current: null },
+    activeHunk: null,
+    expandedHunks: new Set(),
+    collapseHunkContext: () => {},
+    setActiveHunk: () => {},
+  };
+  const rendered = fake.render(fake.React.createElement(parts.WorkspaceCenter, { model }));
+  assert.equal(rendered.tree.props.className.includes('prr-diffcol'), true);
+  assert.match(rendered.textOnly, /审查中/);
+});
+
+test('WorkspaceCenter keeps the file diff visible while the review runs', () => {
+  const { parts, fake } = loadClient();
+  const model = {
+    t: translator(parts),
+    prNumber: 1,
+    list: { prs: [{}] },
+    review: {
+      status: 'reviewing',
+      files: [{ path: 'src/a.js', status: 'modified', additions: 1, deletions: 0 }],
+      report: null,
+    },
+    filePath: 'src/a.js',
+    startReview: () => {},
+    currentLogic: '',
+    currentWalkthrough: [],
+    openWalkFloat: () => {},
+    showFullFile: false,
+    fileContentBusy: false,
+    fileContent: null,
+    toggleFullFile: () => {},
+    wrap: false,
+    setWrap: () => {},
+    fileDiff: null,
+    diffScrollRef: { current: null },
+    activeHunk: null,
+    expandedHunks: new Set(),
+    collapseHunkContext: () => {},
+    setActiveHunk: () => {},
+  };
+  const rendered = fake.render(fake.React.createElement(parts.WorkspaceCenter, { model }));
+  assert.equal(rendered.tree.props.className.includes('prr-diffcol'), true);
+  assert.match(rendered.textOnly, /src\/a\.js/);
+  assert.doesNotMatch(rendered.textOnly, /审查中/);
+});
+
+test('diagram edge labels do not inherit the edge stroke', () => {
+  const { parts } = loadClient();
+  assert.match(cssRule(parts.CSS, '.prr-dg-edge-label'), /paint-order:stroke/);
+  assert.match(cssRule(parts.CSS, '.prr-dg-edge-label'), /stroke:var\(--dsw-alias-bg-base\)/);
+});
+
+test('layoutDiagram spreads edges across a node side and routes back edges on lanes', () => {
+  const { parts } = loadClient();
+  const measure = (value) => String(value).length * 8;
+  const ports = plain(parts.layoutDiagram('architecture', {
+    nodes: [
+      { id: 'a', label: 'A' },
+      { id: 'b', label: 'B' },
+      { id: 'c', label: 'C' },
+      { id: 'd', label: 'D' },
+    ],
+    edges: [
+      { from: 'a', to: 'b' },
+      { from: 'a', to: 'c' },
+      { from: 'a', to: 'd' },
+    ],
+  }, measure));
+  assert.equal(new Set(ports.edges.map((edge) => edge.y1)).size, 3, 'three edges leave distinct ports');
+  const lanes = plain(parts.layoutDiagram('architecture', {
+    nodes: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }],
+    edges: [{ from: 'a', to: 'b' }, { from: 'b', to: 'a' }],
+  }, measure));
+  const back = lanes.edges.find((edge) => edge.from === 'a' && edge.to === 'b');
+  assert.match(back.path, /Q /, 'a back edge is routed on a lane');
+  assert.notEqual(back.x1, back.x2, 'the back edge leaves and enters through top ports');
+});
+
+test('diagram edge labels paint a background halo', () => {
+  const { parts } = loadClient();
+  assert.match(cssRule(parts.CSS, '.prr-dg-edge-label'), /paint-order:stroke/);
+  assert.match(cssRule(parts.CSS, '.prr-dg-edge-label'), /stroke:var\(--dsw-alias-bg-base\)/);
+});
+
+test('a file opened before its analysis shows the walkthrough button once it lands', () => {
+  const { parts, fake } = loadClient();
+  const model = {
+    t: translator(parts),
+    prNumber: 1,
+    list: { prs: [{}] },
+    review: {
+      status: 'reviewing',
+      files: [{ path: 'src/a.js', status: 'modified', additions: 1, deletions: 0 }],
+      report: null,
+    },
+    filePath: 'src/a.js',
+    startReview: () => {},
+    currentLogic: '',
+    currentWalkthrough: [],
+    openWalkFloat: () => {},
+    showFullFile: false,
+    fileContentBusy: false,
+    fileContent: null,
+    toggleFullFile: () => {},
+    wrap: false,
+    setWrap: () => {},
+    fileDiff: { diff: '', truncated: false },
+    diffScrollRef: { current: null },
+    activeHunk: null,
+    expandedHunks: new Set(),
+    collapseHunkContext: () => {},
+    setActiveHunk: () => {},
+  };
+  const before = fake.render(fake.React.createElement(parts.WorkspaceCenter, { model }));
+  assert.doesNotMatch(before.textOnly, /逐段分析/);
+  model.currentWalkthrough = [{ title: '第一段', detail: '说明' }];
+  const after = fake.render(fake.React.createElement(parts.WorkspaceCenter, { model }));
+  assert.match(after.textOnly, /逐段分析/);
 });

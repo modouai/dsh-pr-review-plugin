@@ -5,7 +5,8 @@
 
 import { randomUUID } from 'node:crypto';
 
-import { renderPrompt } from './prompts.js';
+import { fragment, renderPrompt } from './prompts.js';
+import { diagramSatisfied } from './diagram-model.js';
 import { latestSnapshotOf } from './review-model.js';
 
 export function userMessage(text) {
@@ -67,7 +68,37 @@ function baselinePrompt(record) {
   return lines.join('\n');
 }
 
-function taskPrompt(record, cwd, analyzeFiles, cwdNote, retryNote = '') {
+function currentDiagram(record) {
+  const diagram = record.rounds?.[record.rounds.length - 1]?.diagram;
+  return diagram === null || diagram === undefined ? null : diagram;
+}
+
+/** Whether this round still owes a diagram: planned, material, and not written for this head. */
+function diagramPending(record) {
+  const diagram = currentDiagram(record);
+  if (diagram === null || diagram.gate?.decision === 'immaterial') return false;
+  return !diagramSatisfied(diagram, record.headSha ?? record.pull?.headSha ?? '');
+}
+
+/** The diagram part of the task message: step 7 plus the rules, why there is no diagram, or that it is done. */
+function diagramSectionOf(record) {
+  const diagram = currentDiagram(record);
+  if (diagram === null) return '';
+  if (diagram.gate?.decision === 'immaterial') {
+    const reasons = (diagram.gate?.reasons ?? []).join('、');
+    return `本轮不产出变更图：改动不满足出图门槛（${reasons}），不需要调用 \`review_update_diagram\`。`;
+  }
+  if (!diagramPending(record)) {
+    return '7. 变更图已写回或已判定不适用，本轮不需要再调用 `review_update_diagram`。';
+  }
+  return [
+    '7. 写完结论后产出变更图：门槛已判定本轮为实质改动，默认应当出图。按下面的出图规范选 1–3 张视图，基于已读代码（必要时补读调用方）用 `review_update_diagram` 提交。只有读完相关代码后确认调用关系、数据结构和流程顺序都没有结构性变化，才提交 `applicable: false`，并在理由里写明核对过哪些文件。',
+    '',
+    fragment('diagram-rules'),
+  ].join('\n');
+}
+
+function taskPrompt(record, cwd, analyzeFiles, cwdNote, retryNote = '', runTests = true) {
   const files = allFiles(record);
   const scope = `全部变更文件（${files.length} 个）`;
   const baseline = currentBaseline(record);
@@ -84,6 +115,7 @@ function taskPrompt(record, cwd, analyzeFiles, cwdNote, retryNote = '') {
     cwdNote: typeof cwdNote === 'string' && cwdNote !== '' ? cwdNote : '本轮工作区已检出 PR head。',
     scope,
     baselineSection: baselinePrompt(record),
+    diagramSection: diagramSectionOf(record),
     retrySection: typeof retryNote === 'string' ? retryNote : '',
     fileAnalysisStep: analyzeFiles
       ? '对每个文件：`review_get_file` / `review_get_diff` 获取 PR head 内容；按需读取调用方、定义、测试；分析后调用 `review_update_analysis` 写回叙述与 findings。'
@@ -98,17 +130,23 @@ function taskPrompt(record, cwd, analyzeFiles, cwdNote, retryNote = '') {
           '   - `logic` 里每个标识符第一次出现时说清它是什么（例如「Xxx：读取配置并合并默认值」），不要把多个函数名塞进一句、用分号串成一段；「短路 / 透传 / 兜底 / 三支」这类代码腔换成直白说法。',
           '   - logic 只写整体链路，walkthrough 只写局部改动，两者不要互相复述；审查意见只写进 findings。',
           '   - findings 每条只写一个核心问题：severity 必填（block / suggest），problem 写触发条件与影响，fix 写修法。',
+          runTests
+            ? '   - 报 block 前先复现：先调用 `review_run_tests` 跑相关测试（可带 filter），并读相关测试确认覆盖面；没有覆盖就沿真实调用链把触发条件走通，并把触发路径（什么输入/状态、经过哪些变更行、得到什么错误结果）写进 problem。没跑成（报错、超时、未配置或已关闭）时，不要声称「测试覆盖不到」或「测试会红」；只凭代码形态推断、走不通触发路径的怀疑不写 block，最多写 suggest。'
+            : '   - 报 block 前先复现：先读相关测试确认覆盖面；没有覆盖就沿真实调用链把触发条件走通，并把触发路径（什么输入/状态、经过哪些变更行、得到什么错误结果）写进 problem。走不通触发路径的怀疑不写 block，最多写 suggest。',
           '   - 没有发现问题时 findings 写空数组，并在 summary 里说明依据。',
         ].join('\n')
       : '   - 本轮跳过逐文件分析，不需要调用 `review_update_analysis`。',
-    coverageRequirement: analyzeFiles
-      ? '上面范围内的每个文件都必须有 `review_update_analysis`。无法读取的文件写进 summary；不要猜测。'
-      : '本轮只要求 `review_update_report` 与 `review_update_conclusion` 写回；逐文件分析由用户后续触发。',
+    coverageRequirement: [
+      analyzeFiles
+        ? '上面范围内的每个文件都必须有 `review_update_analysis`。无法读取的文件写进 summary；不要猜测。'
+        : '本轮只要求 `review_update_report` 与 `review_update_conclusion` 写回；逐文件分析由用户后续触发。',
+      diagramPending(record) ? '本轮还要求 `review_update_diagram` 写回变更图。' : '',
+    ].filter((line) => line !== '').join(' '),
   });
 }
 
-/** The two terminal writes a round needs besides per-file analyses. */
-function missingSectionsOf(record, beforeReportAt, beforeConclusionAt) {
+/** The terminal writes a round needs besides per-file analyses; the diagram only when planned. */
+function missingSectionsOf(record, beforeReportAt, beforeConclusionAt, headSha) {
   const missing = [];
   if (record.report === null || record.report === undefined || (record.reportUpdatedAt ?? 0) <= beforeReportAt) {
     missing.push('总体报告（review_update_report）');
@@ -117,6 +155,9 @@ function missingSectionsOf(record, beforeReportAt, beforeConclusionAt) {
   const summary = typeof snapshot?.conclusion?.summary === 'string' ? snapshot.conclusion.summary.trim() : '';
   if (snapshot === null || summary === '' || (record.conclusionUpdatedAt ?? 0) <= beforeConclusionAt) {
     missing.push('最终结论（review_update_conclusion）');
+  }
+  if (!diagramSatisfied(currentDiagram(record), headSha)) {
+    missing.push('变更图（review_update_diagram）');
   }
   return missing;
 }
@@ -132,7 +173,7 @@ function failedFilesOf(record) {
   return failed;
 }
 
-function gapPrompt(files, sections, failed = []) {
+function gapPrompt(files, sections, failed = [], diagramRules = '') {
   const lines = [];
   if (files.length > 0) {
     lines.push('以下文件还没有完成 `review_update_analysis`：');
@@ -145,7 +186,11 @@ function gapPrompt(files, sections, failed = []) {
   if (sections.length > 0) {
     lines.push('本轮终稿还缺少：');
     for (const item of sections) lines.push(`- ${item}`);
+    if (sections.some((item) => item.startsWith('变更图'))) {
+      lines.push('变更图：按下面的出图规范，用 `review_update_diagram` 提交；确实没有结构性变化就提交 `applicable: false` 并写理由。');
+    }
     lines.push('请先重新调用 `review_get` 取最新 revision，再写回终稿；首次写结论必须带 summary。');
+    if (diagramRules !== '') lines.push('', diagramRules);
   }
   lines.push('不要修改代码、不要发布评论。');
   return lines.join('\n');
@@ -184,9 +229,10 @@ const DANGEROUS_GLOBAL_TOOLS = [
  * actual tool set. */
 export const READONLY_AGENT_PROMPT = [
   '你是通过 pr-review-readonly 预设运行的只读审查 Agent。',
-  '可用的写回工具只有 review_update_analysis、review_update_report、review_add_finding、review_update_finding、review_remove_finding、review_update_conclusion。',
+  '可用的写回工具只有 review_update_analysis、review_update_report、review_add_finding、review_update_finding、review_remove_finding、review_update_conclusion、review_update_diagram。',
   '你的工具集里没有 review_publish、write、bash、create_worktree。',
   '不要建议或尝试发布评论、重新生成结论，也不要在最终答复里声称这些工具可用。',
+  '可以用 review_run_tests 运行项目测试（不写审查数据）；测试失败不等于 finding 成立，先看输出。',
 ].join('\n');
 
 /** Where the read-only clarification sits relative to other prompt sections: just after the
@@ -341,25 +387,26 @@ export function createReviewRunner({ ctx, settings, record, selection, cwd, anal
       let retryNote = '';
       if (sameRoundRetry) {
         const previousMissing = Array.isArray(previousRun.missingFiles) ? previousRun.missingFiles : [];
+        const previousSections = Array.isArray(previousRun.missingSections) ? previousRun.missingSections : [];
         retryNote = [
           `本轮是同一轮重试：以下 ${reusedFiles.length} 个文件的分析会沿用，不要重复分析：${reusedFiles.length > 0 ? reusedFiles.join('、') : '无'}。`,
-          `上次未完成：${previousMissing.length > 0 ? previousMissing.join('、') : '无'}。只补缺口，并重新写 report/conclusion（本轮必须重新写，不能沿用上次时间戳）。`,
+          `上次未完成：${[...previousMissing, ...previousSections].join('、') || '无'}。只补缺口，并重新写 report/conclusion（本轮必须重新写，不能沿用上次时间戳）。`,
         ].join('\n');
       }
-      agent.followup(userMessage(taskPrompt(record, cwd, analyze, cwdNote, retryNote)));
+      agent.followup(userMessage(taskPrompt(record, cwd, analyze, cwdNote, retryNote, settings.runTests !== false)));
       await waitIdle(agent);
       if (cancelled) return;
 
       const retries = Number.isInteger(settings.reviewCoverageRetries) ? settings.reviewCoverageRetries : 2;
       if (!analyze) {
-        let sections = missingSectionsOf(record, beforeReportAt, beforeConclusionAt);
+        let sections = missingSectionsOf(record, beforeReportAt, beforeConclusionAt, headSha);
         for (let attempt = 0; attempt < retries && sections.length > 0; attempt += 1) {
           activeRun.missingSections = sections;
           changed();
-          agent.followup(userMessage(gapPrompt([], sections)));
+          agent.followup(userMessage(gapPrompt([], sections, [], diagramPending(record) ? fragment('diagram-rules') : '')));
           await waitIdle(agent);
           if (cancelled) return;
-          sections = missingSectionsOf(record, beforeReportAt, beforeConclusionAt);
+          sections = missingSectionsOf(record, beforeReportAt, beforeConclusionAt, headSha);
         }
         finish(
           sections.length === 0 ? 'done' : 'incomplete',
@@ -371,23 +418,26 @@ export function createReviewRunner({ ctx, settings, record, selection, cwd, anal
       }
 
       let files = missingFilesOf(record, before, reusedSet);
-      let sections = missingSectionsOf(record, beforeReportAt, beforeConclusionAt);
+      let sections = missingSectionsOf(record, beforeReportAt, beforeConclusionAt, headSha);
       for (let attempt = 0; attempt < retries && (files.length > 0 || sections.length > 0); attempt += 1) {
         activeRun.missingFiles = files;
         activeRun.missingSections = sections;
         changed();
-        agent.followup(userMessage(gapPrompt(files, sections, failedFilesOf(record))));
+        agent.followup(userMessage(gapPrompt(files, sections, failedFilesOf(record), diagramPending(record) ? fragment('diagram-rules') : '')));
         await waitIdle(agent);
         if (cancelled) return;
         files = missingFilesOf(record, before, reusedSet);
-        sections = missingSectionsOf(record, beforeReportAt, beforeConclusionAt);
+        sections = missingSectionsOf(record, beforeReportAt, beforeConclusionAt, headSha);
       }
       const complete = files.length === 0 && sections.length === 0;
+      const gaps = [];
+      if (files.length > 0) gaps.push(`${files.length} 个文件未写分析`);
+      if (sections.length > 0) gaps.push(`${sections.join('、')}未写回`);
       finish(
         complete ? 'done' : 'incomplete',
         files,
         sections,
-        complete ? null : `审查未完成：${files.length} 个文件、${sections.length} 个收口项缺失`,
+        complete ? null : `审查未完成：${gaps.join('，')}`,
       );
     } catch (error) {
       finish('error', activeRun?.missingFiles ?? [], activeRun?.missingSections ?? [], error instanceof Error ? error.message : String(error));

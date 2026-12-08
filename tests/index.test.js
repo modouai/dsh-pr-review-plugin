@@ -11,8 +11,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { mkdtemp, mkdir, writeFile, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { PassThrough } from 'node:stream';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
@@ -381,6 +383,12 @@ async function setup(options = {}) {
     // off to avoid the review-runner work unless the test is about that path.
     ...(options.useDefaultAutoAnalyze === true ? {} : { autoAnalyze: options.autoAnalyze === true }),
     ...(options.reviewCoverageRetries === undefined ? {} : { reviewCoverageRetries: options.reviewCoverageRetries }),
+    ...(options.autoDiagram === undefined ? {} : { autoDiagram: options.autoDiagram }),
+    ...(options.runTests === undefined ? {} : { runTests: options.runTests }),
+    ...(options.testCommand === undefined ? {} : { testCommand: options.testCommand }),
+    ...(options.testTimeoutMs === undefined ? {} : { testTimeoutMs: options.testTimeoutMs }),
+    ...(options.testOutputChars === undefined ? {} : { testOutputChars: options.testOutputChars }),
+    ...(options.testSpawn === undefined ? {} : { testSpawn: options.testSpawn }),
   });
 
   async function call(pathname, method = 'GET', body) {
@@ -1396,6 +1404,17 @@ test('review_update_report creates the first report for a round without one', as
   }
 });
 
+
+test('the review payload carries the current round number', async () => {
+  const plugin = await setup({ reviews: { 1: legacyReview({ round: 2 }) } });
+  try {
+    const review = await plugin.review();
+    assert.equal(review.round, 2);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
 test('a restored incomplete agent run stays visible through review_get', async () => {
   const plugin = await setup({
     reviews: {
@@ -2098,6 +2117,115 @@ function revisionOf(text) {
   return Number(match[1]);
 }
 
+const DIAGRAM_DIFF = [
+  'diff --git a/src/checkout.ts b/src/checkout.ts',
+  '--- a/src/checkout.ts',
+  '+++ b/src/checkout.ts',
+  '@@ -10,4 +10,5 @@ export async function checkout(order) {',
+  '   const total = sum(order);',
+  '+  const entry = await ledger.append(order);',
+  '+  order.ledgerRef = entry.id;',
+  '   await orders.update(order);',
+  '-  await audit.log(order);',
+  '   return order;',
+  'diff --git a/src/ledger.ts b/src/ledger.ts',
+  '--- /dev/null',
+  '+++ b/src/ledger.ts',
+  '@@ -0,0 +1,5 @@',
+  '+export const ledger = {',
+  '+  async append(order) {',
+  '+    return { id: 1 };',
+  '+  },',
+  '+};',
+  'diff --git a/src/audit.ts b/src/audit.ts',
+  '--- a/src/audit.ts',
+  '+++ /dev/null',
+  '@@ -1,3 +0,0 @@',
+  '-export const audit = {',
+  '-  log() {},',
+  '-};',
+].join('\n');
+
+/** Fetch fake for a material PR: three code files with 17 changed lines between them. */
+function diagramFetch(headSha) {
+  return async (url) => {
+    const target = String(url);
+    if (target.includes('/pulls?state=open')) return jsonResponse(200, []);
+    if (target.endsWith('/pulls/1.diff')) return textResponse(200, DIAGRAM_DIFF);
+    if (target.includes('/pulls/1/files')) {
+      return jsonResponse(200, [
+        { filename: 'src/checkout.ts', status: 'modified', additions: 2, deletions: 1, changes: 3 },
+        { filename: 'src/ledger.ts', status: 'added', additions: 5, deletions: 0, changes: 5 },
+        { filename: 'src/audit.ts', status: 'removed', additions: 0, deletions: 3, changes: 3 },
+      ]);
+    }
+    if (/\/pulls\/1(?:\?.*)?$/.test(target)) {
+      return jsonResponse(200, {
+        number: 1,
+        title: 'PR 标题',
+        body: '',
+        user: { login: 'dev' },
+        state: 'open',
+        merged: false,
+        additions: 7,
+        deletions: 4,
+        changed_files: 3,
+        head: { ref: 'feature', sha: headSha },
+        base: { ref: 'main', sha: 'def456' },
+        html_url: 'https://git.example/acme/demo/pulls/1',
+      });
+    }
+    throw new Error(`unexpected fetch in test: ${target}`);
+  };
+}
+
+/** Write the report and conclusion a round needs when autoAnalyze is off. */
+async function writeReportAndConclusion(executeTool, agent) {
+  await executeTool('review_update_report', {
+    revision: revisionOf(await executeTool('review_get', {}, agent)),
+    summary: 'Agent 报告',
+    order: [],
+    findings: [],
+  }, agent);
+  await executeTool('review_update_conclusion', {
+    revision: revisionOf(await executeTool('review_get', {}, agent)),
+    summary: 'Agent 结论',
+    entries: [],
+    nextSteps: [],
+    resolutions: [],
+  }, agent);
+}
+
+/** A valid submission for the material PR above: one architecture view with three changed nodes. */
+const DIAGRAM_VIEWS = [{
+  id: 'flow',
+  type: 'architecture',
+  title: '结算链路',
+  diagram: {
+    type: 'architecture',
+    title: '结算链路',
+    nodes: [
+      { id: 'checkout', label: 'Checkout API', change: 'modified', evidence: { path: 'src/checkout.ts', line: 11 } },
+      { id: 'ledger', label: 'Ledger service', change: 'added', evidence: { path: 'src/ledger.ts', line: 2 } },
+      { id: 'audit', label: 'Audit service', change: 'removed', evidence: { path: 'src/audit.ts', baseLine: 1 } },
+    ],
+    edges: [
+      { from: 'checkout', to: 'ledger', label: 'append entry', change: 'added', evidence: { path: 'src/checkout.ts', line: 11 } },
+      { from: 'checkout', to: 'audit', label: 'log event', change: 'removed', evidence: { path: 'src/checkout.ts', baseLine: 12 } },
+    ],
+    groups: [{ id: 'prod', label: 'Production' }],
+  },
+}];
+
+/** The panel-side list derived from DIAGRAM_VIEWS. */
+const DIAGRAM_CHANGES = [
+  { subject: 'Checkout API', nodeId: 'checkout', change: 'modified', path: 'src/checkout.ts', line: 11, side: 'head' },
+  { subject: 'Ledger service', nodeId: 'ledger', change: 'added', path: 'src/ledger.ts', line: 2, side: 'head' },
+  { subject: 'Audit service', nodeId: 'audit', change: 'removed', path: 'src/audit.ts', line: 1, side: 'base' },
+  { subject: 'Checkout API → Ledger service', nodeId: null, change: 'added', path: 'src/checkout.ts', line: 11, side: 'head' },
+  { subject: 'Checkout API → Audit service', nodeId: null, change: 'removed', path: 'src/checkout.ts', line: 12, side: 'base' },
+];
+
 test('agent engine runs through the plugin, binds writes to its PR, and refuses publish', async () => {
   const workspace = await makeGitWorkspace();
   const base = legacyReview();
@@ -2432,6 +2560,21 @@ test('serializeReview sends a null conclusionView until a snapshot is frozen', a
     assert.deepEqual(view.rounds[0].snapshots, []);
   } finally {
     await harness.dispose();
+  }
+});
+
+test('a null round entry in the cache is cleaned on restore', async () => {
+  const plugin = await setup({
+    reviews: { 1: newShapeRecord({ rounds: [null] }) },
+  });
+  try {
+    // Restore turns the null into a sound entry before serialization ever sees it.
+    const review = await plugin.review();
+    assert.equal(review.rounds.length, 1);
+    assert.deepEqual(review.rounds[0].snapshots, []);
+    assert.equal(review.diagram, null);
+  } finally {
+    await plugin.dispose();
   }
 });
 
@@ -3009,5 +3152,802 @@ test('review_update_finding rejects a duplicate problem', async () => {
     assert.equal(after.revision, view.revision, 'a rejected update writes nothing');
   } finally {
     await harness.dispose();
+  }
+});
+
+// ---------- change diagram (plugin level) ----------
+
+test('a material round plans a change diagram before the agent starts', async () => {
+  const workspace = await makeGitWorkspace();
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    fetch: diagramFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+    },
+  });
+  try {
+    await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
+    await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
+    const done = await plugin.waitFor(1, (review) => review.status !== 'reviewing', 8000);
+    assert.equal(done.diagram.gate.decision, 'material');
+    assert.deepEqual(done.diagram.gate.reasons, ['material-change']);
+    assert.equal(done.diagram.status, 'pending');
+    assert.equal(done.diagram.headSha, workspace.headSha);
+    const list = await plugin.call('/pr-review-api/prs');
+    assert.equal(list.json.autoDiagram, true);
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('a small change is not planned', async () => {
+  const workspace = await makeGitWorkspace();
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    fetch: agentFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+    },
+  });
+  try {
+    await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
+    await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
+    const done = await plugin.waitFor(1, (review) => review.status !== 'reviewing', 8000);
+    assert.equal(done.diagram.gate.decision, 'immaterial');
+    assert.deepEqual(done.diagram.gate.reasons, ['small-change']);
+    const task = plugin.agentState.followups[0].content[0].text;
+    assert.match(task, /不满足出图门槛（small-change）/);
+    assert.doesNotMatch(task, /出图规范/);
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('autoDiagram off leaves the round without a diagram and refuses a write', async () => {
+  const workspace = await makeGitWorkspace();
+  const refused = {};
+  const plugin = await setup({
+    autoDiagram: false,
+    reviewCoverageRetries: 0,
+    fetch: diagramFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      const revision = revisionOf(await executeTool('review_get', {}, agent));
+      try {
+        await executeTool('review_update_diagram', { revision, applicable: true, title: 't', views: DIAGRAM_VIEWS }, agent);
+      } catch (error) {
+        refused.message = error.message;
+      }
+    },
+  });
+  try {
+    await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
+    await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
+    const done = await plugin.waitFor(1, (review) => review.status !== 'reviewing', 8000);
+    assert.equal(done.diagram, null);
+    assert.equal(done.status, 'done');
+    assert.match(String(refused.message), /本轮未计划变更图/);
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+/** A fake child process with the surface runTestCommand uses. */
+function fakeTestChild() {
+  const child = new EventEmitter();
+  child.pid = undefined;
+  child.exitCode = null;
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.killed = false;
+  child.kill = () => {
+    child.killed = true;
+    queueMicrotask(() => child.emit('close', null, 'SIGKILL'));
+    return true;
+  };
+  return child;
+}
+
+function fakeTestSpawn(onSpawn) {
+  return (command, args, options) => {
+    const child = fakeTestChild();
+    queueMicrotask(() => onSpawn({ child, command, args, options }));
+    return child;
+  };
+}
+
+/** Start one review round on a git workspace and wait until it stops reviewing. */
+async function runRound(plugin, workspace, number = 1, timeout = 8000) {
+  await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
+  await plugin.call('/pr-review-api/review', 'POST', { number, force: true });
+  return plugin.waitFor(number, (review) => review.status !== 'reviewing', timeout);
+}
+
+test('the review agent writes the diagram into the round', async () => {
+  const workspace = await makeGitWorkspace();
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    fetch: diagramFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      const got = await executeTool('review_get', {}, agent);
+      await executeTool('review_update_diagram', {
+        revision: revisionOf(got),
+        applicable: true,
+        title: '账本接入',
+        summary: '结算改走账本',
+        views: DIAGRAM_VIEWS,
+      }, agent);
+    },
+  });
+  try {
+    const done = await runRound(plugin, workspace);
+    assert.equal(done.status, 'done');
+    assert.equal(done.diagram.status, 'done');
+    assert.equal(done.diagram.title, '账本接入');
+    assert.equal(done.diagram.summary, '结算改走账本');
+    assert.equal(done.diagram.views[0].spec.nodes.length, 3);
+    assert.equal(done.diagram.views[0].id, 'flow');
+    // The derived change list is asserted where the payload is read; this test only covers the write.
+    assert.ok(done.audit.some((entry) => entry.tool === 'review_update_diagram'));
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('a planned diagram that is never written leaves the round incomplete', async () => {
+  const workspace = await makeGitWorkspace();
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    fetch: diagramFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+    },
+  });
+  try {
+    const done = await runRound(plugin, workspace);
+    assert.equal(done.status, 'incomplete');
+    assert.deepEqual(done.run.missingSections, ['变更图（review_update_diagram）']);
+    assert.equal(done.diagram.status, 'pending');
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('the agent can close the diagram step as not applicable', async () => {
+  const workspace = await makeGitWorkspace();
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    fetch: diagramFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      const got = await executeTool('review_get', {}, agent);
+      await executeTool('review_update_diagram', {
+        revision: revisionOf(got),
+        applicable: false,
+        reason: '只是把一处常量换了名字，没有结构性变化',
+      }, agent);
+    },
+  });
+  try {
+    const done = await runRound(plugin, workspace);
+    assert.equal(done.status, 'done');
+    assert.equal(done.diagram.status, 'not-applicable');
+    assert.equal(done.diagram.reason, '只是把一处常量换了名字，没有结构性变化');
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('a stale revision and evidence outside the PR diff are both refused, then the retry lands', async () => {
+  const workspace = await makeGitWorkspace();
+  const stale = {};
+  const outside = {};
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    fetch: diagramFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      const revision = revisionOf(await executeTool('review_get', {}, agent));
+      const badView = JSON.parse(JSON.stringify(DIAGRAM_VIEWS));
+      badView[0].diagram.nodes[1].evidence.line = 99;
+      try {
+        await executeTool('review_update_diagram', { revision: revision - 1, applicable: true, title: 't', views: DIAGRAM_VIEWS }, agent);
+      } catch (error) {
+        stale.message = error.message;
+      }
+      try {
+        await executeTool('review_update_diagram', { revision, applicable: true, title: 't', views: badView }, agent);
+      } catch (error) {
+        outside.message = error.message;
+      }
+      await executeTool('review_update_diagram', { revision, applicable: true, title: '账本接入', views: DIAGRAM_VIEWS }, agent);
+    },
+  });
+  try {
+    const done = await runRound(plugin, workspace);
+    assert.match(String(stale.message), /审查数据已被更新/);
+    assert.equal(
+      outside.message,
+      'views/flow/nodes[1]（ledger）：evidence.line 99 不在该文件 diff 的新侧 hunk 范围内（1–5）',
+    );
+    assert.equal(done.diagram.status, 'done');
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('an oversized diagram submission is refused with a limit error, then a smaller one lands', async () => {
+  const workspace = await makeGitWorkspace();
+  const oversized = {};
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    fetch: diagramFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      const revision = revisionOf(await executeTool('review_get', {}, agent));
+      try {
+        await executeTool('review_update_diagram', {
+          revision,
+          applicable: true,
+          title: 't',
+          summary: 'x'.repeat(41000),
+          views: DIAGRAM_VIEWS,
+        }, agent);
+      } catch (error) {
+        oversized.message = error.message;
+      }
+      await executeTool('review_update_diagram', { revision, applicable: true, title: '账本接入', views: DIAGRAM_VIEWS }, agent);
+    },
+  });
+  try {
+    const done = await runRound(plugin, workspace);
+    assert.match(String(oversized.message), /变更图超过 40000 字符/);
+    assert.equal(done.diagram.status, 'done');
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('only the running review agent may write the diagram, and only when planned', async () => {
+  const workspace = await makeGitWorkspace();
+  const unplanned = {};
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    fetch: agentFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      const revision = revisionOf(await executeTool('review_get', {}, agent));
+      try {
+        await executeTool('review_update_diagram', { revision, applicable: true, title: 't', views: DIAGRAM_VIEWS }, agent);
+      } catch (error) {
+        unplanned.message = error.message;
+      }
+    },
+  });
+  try {
+    await runRound(plugin, workspace);
+    assert.match(String(unplanned.message), /本轮未计划变更图/);
+    await assert.rejects(
+      () => plugin.runTool('review_update_diagram', { revision: 1, applicable: false, reason: '没有结构性变化' }, { session: { id: 'session-main' } }),
+      /只能由审查 Agent 写入/,
+    );
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+/** One round entry carrying a diagram, for restore tests. */
+function diagramRound(diagram) {
+  return {
+    round: 1,
+    headSha: 'abc',
+    startedAt: 1,
+    finishedAt: 2,
+    baseline: { round: 0, headSha: '', findings: [], dismissed: [] },
+    snapshots: [],
+    published: [],
+    feedback: null,
+    diagram,
+  };
+}
+
+/** A planned diagram, as the tool leaves it on the round entry. */
+function plannedDiagram(overrides = {}) {
+  return {
+    gate: { decision: 'material', reasons: ['material-change'], forced: false },
+    status: 'pending',
+    error: null,
+    headSha: 'abc',
+    title: '',
+    summary: '',
+    reason: '',
+    views: [],
+    updatedAt: 1,
+    source: 'model',
+    ...overrides,
+  };
+}
+
+test('a persisted diagram is served with its derived change list', async () => {
+  const diagram = plannedDiagram({
+    status: 'done',
+    title: '账本接入',
+    views: [{
+      id: 'flow',
+      type: 'architecture',
+      title: '结算链路',
+      caption: '',
+      spec: {
+        type: 'architecture',
+        title: '结算链路',
+        nodes: [{ id: 'orders', label: 'orders', change: 'modified', evidence: { path: 'src/a.js', line: 1 } }],
+        edges: [],
+      },
+    }],
+  });
+  const plugin = await setup({ reviews: { 1: newShapeRecord({ rounds: [diagramRound(diagram)] }) } });
+  try {
+    const review = await plugin.review(1);
+    assert.equal(review.diagram.status, 'done');
+    assert.equal(review.diagram.title, '账本接入');
+    assert.deepEqual(review.diagram.views[0].changes, [
+      { subject: 'orders', nodeId: 'orders', change: 'modified', path: 'src/a.js', line: 1, side: 'head' },
+    ]);
+    // The round list carries no diagram in v1; the current one is served at the top level with its changes.
+    assert.equal(review.rounds[0].diagram, undefined, 'the round list carries no diagram; the top level does');
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('a persisted diagram with no displayable view is an explicit error', async () => {
+  const plugin = await setup({
+    reviews: { 1: newShapeRecord({ rounds: [diagramRound(plannedDiagram({ status: 'done', views: [{ id: 'x', type: 'erd', title: 'x' }] }))], status: 'done' }) },
+  });
+  try {
+    const review = await plugin.review(1);
+    assert.equal(review.diagram.status, 'error');
+    assert.match(review.diagram.error, /没有可显示的视图/);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('a written diagram reaches the cache with its round', async () => {
+  const workspace = await makeGitWorkspace();
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    fetch: diagramFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      const got = await executeTool('review_get', {}, agent);
+      await executeTool('review_update_diagram', { revision: revisionOf(got), applicable: true, title: '账本接入', views: DIAGRAM_VIEWS }, agent);
+    },
+  });
+  try {
+    const done = await runRound(plugin, workspace);
+    assert.deepEqual(done.diagram.views[0].changes, DIAGRAM_CHANGES);
+    const cachePath = path.join(plugin.home, '.dsh', 'pr-review', CACHE_SLUG);
+    let persisted = null;
+    for (let attempt = 0; attempt < 60 && persisted === null; attempt += 1) {
+      try {
+        const entry = JSON.parse(await readFile(cachePath, 'utf8')).reviews?.['1'];
+        const round = entry?.rounds?.[entry.rounds.length - 1];
+        if (round?.diagram?.status === 'done') persisted = round.diagram;
+      } catch {
+        // The cache file still holds the previous state; save is debounced.
+      }
+      if (persisted === null) await delay(50);
+    }
+    assert.ok(persisted !== null, 'the diagram is written to the cache');
+    assert.equal(persisted.views[0].spec.nodes.length, 3);
+    assert.equal('changes' in persisted.views[0], false, 'the derived list is not persisted');
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('a same-head retry keeps the diagram the earlier attempt planned', async () => {
+  const workspace = await makeGitWorkspace();
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    fetch: diagramFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+    },
+  });
+  try {
+    await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
+    await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
+    const first = await plugin.waitFor(1, (review) => review.status !== 'reviewing', 8000);
+    await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: false });
+    const second = await plugin.waitFor(1, (review) => review.status !== 'reviewing' && review.startedAt !== first.startedAt, 8000);
+    assert.equal(second.diagram.updatedAt, first.diagram.updatedAt, 'the planned diagram is reused, not re-evaluated');
+    assert.equal(second.diagram.gate.forced, false);
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('a record restored from an older cache has no diagram', async () => {
+  const plugin = await setup({ reviews: { 1: newShapeRecord() } });
+  try {
+    const review = await plugin.review(1);
+    assert.equal(review.diagram, null);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('a restored diagram with a malformed element still serves a change list', async () => {
+  const diagram = plannedDiagram({
+    status: 'done',
+    views: [{
+      id: 'flow',
+      type: 'architecture',
+      title: 'T',
+      caption: '',
+      spec: {
+        type: 'architecture',
+        title: 'T',
+        nodes: [{ id: 'a', change: 'added', evidence: { path: 'src/a.js', line: 1 } }],
+        edges: [],
+      },
+    }],
+  });
+  const plugin = await setup({ reviews: { 1: newShapeRecord({ rounds: [diagramRound(diagram)] }) } });
+  try {
+    const review = await plugin.review(1);
+    assert.equal(review.diagram.status, 'done');
+    assert.deepEqual(review.diagram.views[0].changes, [
+      { subject: 'a', nodeId: 'a', change: 'added', path: 'src/a.js', line: 1, side: 'head' },
+    ]);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('diagram writes reject a verdict-worded reason, too many views, and a stale follow-up write', async () => {
+  const workspace = await makeGitWorkspace();
+  const verdict = {};
+  const many = {};
+  const stale = {};
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    fetch: diagramFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      const revision = revisionOf(await executeTool('review_get', {}, agent));
+      try {
+        await executeTool('review_update_diagram', { revision, applicable: false, reason: '可以合并' }, agent);
+      } catch (error) {
+        verdict.message = error.message;
+      }
+      try {
+        await executeTool('review_update_diagram', { revision, applicable: true, title: 't', views: [DIAGRAM_VIEWS[0], DIAGRAM_VIEWS[0], DIAGRAM_VIEWS[0], DIAGRAM_VIEWS[0], DIAGRAM_VIEWS[0]] }, agent);
+      } catch (error) {
+        many.message = error.message;
+      }
+      await executeTool('review_update_diagram', { revision, applicable: true, title: '账本接入', views: DIAGRAM_VIEWS }, agent);
+      try {
+        await executeTool('review_update_conclusion', { revision, summary: '太旧了', entries: [], nextSteps: [], resolutions: [] }, agent);
+      } catch (error) {
+        stale.message = error.message;
+      }
+    },
+  });
+  try {
+    const done = await runRound(plugin, workspace);
+    assert.match(String(verdict.message), /含有判定字样/);
+    assert.match(String(many.message), /须有 1–4 张视图/);
+    assert.match(String(stale.message), /审查数据已被更新/);
+    assert.equal(done.diagram.status, 'done');
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('review_run_tests runs the configured command and audits without bumping revision', async () => {
+  const workspace = await makeGitWorkspace();
+  let spawned = null;
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    testCommand: ['fake', 'test'],
+    testSpawn: fakeTestSpawn(({ child, command, args, options }) => {
+      spawned = { command, args, options };
+      child.stdout.write('1 passed\n');
+      child.exitCode = 0;
+      child.emit('close', 0, null);
+    }),
+    fetch: agentFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      const before = revisionOf(await executeTool('review_get', {}, agent));
+      const text = await executeTool('review_run_tests', { filter: 'ime_' }, agent);
+      const after = revisionOf(await executeTool('review_get', {}, agent));
+      assert.match(text, /命令：fake test ime_/);
+      assert.match(text, /退出码：0/);
+      assert.match(text, /1 passed/);
+      assert.equal(after, before, 'a test run must not bump the revision');
+    },
+  });
+  try {
+    const done = await runRound(plugin, workspace);
+    assert.equal(done.status, 'done');
+    assert.deepEqual(spawned.command, 'fake');
+    assert.deepEqual(spawned.args, ['test', 'ime_']);
+    assert.equal(spawned.options.cwd.includes('dsh-pr-review-head-'), true);
+    assert.ok(done.audit.some((entry) => entry.tool === 'review_run_tests'));
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('review_run_tests refuses callers outside the running review session', async () => {
+  const plugin = await setup();
+  try {
+    await assert.rejects(
+      () => plugin.runTool('review_run_tests', {}, { session: { id: 'session-main' } }),
+      /只能由审查 Agent 在本轮审查轮次内运行/,
+    );
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('review_run_tests refuses a request for another PR from a bound runner', async () => {
+  const workspace = await makeGitWorkspace();
+  const plugin = await setup({
+    reviews: { 1: legacyReview(), 2: legacyReview({ number: 2 }) },
+    reviewCoverageRetries: 0,
+    testCommand: ['fake', 'test'],
+    testSpawn: fakeTestSpawn(({ child }) => {
+      child.exitCode = 0;
+      child.emit('close', 0, null);
+    }),
+    fetch: agentFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      await assert.rejects(
+        () => executeTool('review_run_tests', { number: 2 }, agent),
+        /绑定的是其他 PR/,
+      );
+    },
+  });
+  try {
+    const done = await runRound(plugin, workspace);
+    assert.equal(done.status, 'done');
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('review_run_tests refuses a session from a finished round', async () => {
+  const workspace = await makeGitWorkspace();
+  let agentId = '';
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    testCommand: ['fake', 'test'],
+    testSpawn: fakeTestSpawn(({ child }) => {
+      child.exitCode = 0;
+      child.emit('close', 0, null);
+    }),
+    fetch: agentFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      agentId = agent.id;
+      await writeReportAndConclusion(executeTool, agent);
+    },
+  });
+  try {
+    await runRound(plugin, workspace);
+    await assert.rejects(
+      () => plugin.runTool('review_run_tests', {}, { session: { id: agentId } }),
+      /已被新一轮替换或已结束/,
+    );
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('review_run_tests refuses when disabled, with an invalid filter, or without a command', async () => {
+  const workspace = await makeGitWorkspace();
+  const messages = [];
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    runTests: true,
+    testSpawn: fakeTestSpawn(({ child }) => {
+      child.exitCode = 0;
+      child.emit('close', 0, null);
+    }),
+    fetch: agentFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      try {
+        await executeTool('review_run_tests', { filter: 'bad; rm -rf /' }, agent);
+      } catch (error) {
+        messages.push(error.message);
+      }
+    },
+  });
+  try {
+    await runRound(plugin, workspace);
+    assert.match(String(messages[0]), /filter 只允许/);
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+
+  const offWorkspace = await makeGitWorkspace();
+  const offMessages = [];
+  const offPlugin = await setup({
+    reviewCoverageRetries: 0,
+    runTests: false,
+    testCommand: ['fake', 'test'],
+    testSpawn: fakeTestSpawn(({ child }) => {
+      child.exitCode = 0;
+      child.emit('close', 0, null);
+    }),
+    fetch: agentFetch(offWorkspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      try {
+        await executeTool('review_run_tests', {}, agent);
+      } catch (error) {
+        offMessages.push(error.message);
+      }
+    },
+  });
+  try {
+    await runRound(offPlugin, offWorkspace);
+    assert.match(String(offMessages[0]), /测试执行已关闭/);
+  } finally {
+    await offPlugin.dispose();
+    await rm(offWorkspace.dir, { recursive: true, force: true });
+  }
+
+  const bareWorkspace = await makeGitWorkspace();
+  const bareMessages = [];
+  const barePlugin = await setup({
+    reviewCoverageRetries: 0,
+    testSpawn: fakeTestSpawn(({ child }) => {
+      child.exitCode = 0;
+      child.emit('close', 0, null);
+    }),
+    fetch: agentFetch(bareWorkspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      try {
+        await executeTool('review_run_tests', {}, agent);
+      } catch (error) {
+        bareMessages.push(error.message);
+      }
+    },
+  });
+  try {
+    await runRound(barePlugin, bareWorkspace);
+    assert.match(String(bareMessages[0]), /未配置测试命令/);
+  } finally {
+    await barePlugin.dispose();
+    await rm(bareWorkspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('review_run_tests refuses a second run while one is in flight', async () => {
+  const workspace = await makeGitWorkspace();
+  let pending = null;
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    testCommand: ['fake', 'test'],
+    testSpawn: fakeTestSpawn(({ child }) => {
+      pending = child;
+    }),
+    fetch: agentFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      const first = executeTool('review_run_tests', {}, agent);
+      await delay(20);
+      let message = '';
+      try {
+        await executeTool('review_run_tests', {}, agent);
+      } catch (error) {
+        message = error.message;
+      }
+      assert.match(String(message), /已有测试在运行/);
+      pending.exitCode = 0;
+      pending.emit('close', 0, null);
+      await first;
+    },
+  });
+  try {
+    const done = await runRound(plugin, workspace);
+    assert.equal(done.status, 'done');
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('review_run_tests reports a timeout and kills the process', async () => {
+  const workspace = await makeGitWorkspace();
+  let timeoutChild = null;
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    testCommand: ['fake', 'test'],
+    testTimeoutMs: 1000,
+    testSpawn: fakeTestSpawn(({ child }) => {
+      timeoutChild = child;
+    }),
+    fetch: agentFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+      const text = await executeTool('review_run_tests', {}, agent);
+      assert.match(text, /已超时/);
+    },
+  });
+  try {
+    const done = await runRound(plugin, workspace, 1, 12000);
+    assert.equal(done.status, 'done');
+    assert.equal(timeoutChild.killed, true, 'the timeout killed the process');
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('cancelling the review kills a running test process', async () => {
+  const workspace = await makeGitWorkspace();
+  let pendingChild = null;
+  let firstRun = null;
+  let calls = 0;
+  const plugin = await setup({
+    reviewCoverageRetries: 0,
+    testCommand: ['fake', 'test'],
+    testSpawn: fakeTestSpawn(({ child }) => {
+      pendingChild = child;
+    }),
+    fetch: agentFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      calls += 1;
+      await writeReportAndConclusion(executeTool, agent);
+      if (calls === 1) {
+        firstRun = executeTool('review_run_tests', {}, agent);
+        // Keep the first round alive until the host cancel aborts the test process.
+        await firstRun;
+      }
+    },
+  });
+  let disposed = false;
+  try {
+    await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
+    await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
+    for (let attempt = 0; attempt < 500 && pendingChild === null; attempt += 1) await delay(10);
+    assert.ok(pendingChild !== null, 'the test process started');
+    // Host disposal cancels the runner; its finally must stop the test before cleanup.
+    await plugin.dispose();
+    disposed = true;
+    for (let attempt = 0; attempt < 200 && pendingChild.killed === false; attempt += 1) await delay(10);
+    assert.equal(pendingChild.killed, true, 'the round cancel killed the test process');
+    const text = await firstRun;
+    assert.match(text, /已取消/);
+  } finally {
+    if (!disposed) await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
   }
 });

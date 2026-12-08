@@ -230,7 +230,10 @@ window.__ModuleLoader__.load({
           setMode('file');
           setSidebarPane('diff');
           void loadFileDiff(number, path);
-        }, [review, loadFileDiff]);
+          // The file may be opened before its analysis lands; pull the record so a late
+          // walkthrough shows up without waiting for another poll.
+          void loadReview(number);
+        }, [review, loadFileDiff, loadReview]);
 
         const startReview = React.useCallback(async (force) => {
           const number = stateRef.current.prNumber;
@@ -347,6 +350,17 @@ window.__ModuleLoader__.load({
           loadReview,
           loadList,
         });
+
+        // Polling stops when the round leaves "reviewing"; one last read catches an analysis
+        // written between the final poll and the status flip.
+        React.useEffect(() => {
+          if (review === null || review.status !== 'done' || prNumber === null) return undefined;
+          const timer = setTimeout(() => {
+            const current = stateRef.current;
+            if (current.review !== null && current.review.status === 'done') void loadReview(prNumber);
+          }, 1500);
+          return () => clearTimeout(timer);
+        }, [review?.status, prNumber, loadReview]);
 
         // Escape closes the publish preview dialog (same cleanup as its Cancel button). A quiet
         // prefetch keeps `preview` around without a dialog, so the flag gates the listener too.

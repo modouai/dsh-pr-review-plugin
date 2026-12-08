@@ -24,7 +24,11 @@
 
 读取：`review_list_prs`、`review_get`、`review_get_report`、`review_list_files`、`review_get_analysis`、`review_get_findings`、`review_get_diff`、`review_get_file`、`review_list_rounds`、`review_get_round`、`review_get_comments`
 
-写入：`review_update_analysis`、`review_update_report`、`review_add_finding`、`review_update_finding`、`review_remove_finding`、`review_update_conclusion`（乐观锁保护），以及面板动作 `review_publish`、`review_get_links`。finding 是唯一事实源，severity 只有 `block` / `suggest`；总览、结论与发布评论的 verdict 都由 finding 派生。
+写入：`review_update_analysis`、`review_update_report`、`review_add_finding`、`review_update_finding`、`review_remove_finding`、`review_update_conclusion`、`review_update_diagram`（乐观锁保护），以及面板动作 `review_publish`、`review_get_links`。finding 是唯一事实源，severity 只有 `block` / `suggest`；总览、结论与发布评论的 verdict 都由 finding 派生。
+
+变更图（`review_update_diagram`）只在审查 Agent 的任务要求出图时写入：改动是实质性的才出图，带变更的元素都要指向 PR diff 里真实存在的一行。面板里的「变更图」一节在「改动概述」与「审查发现」之间：三种图（architecture / sequence / erd）以原生 SVG 渲染，支持页签、悬停高亮、单击聚焦、缩放与拖拽；图下方是服务端派生的变更清单，点击可打开对应 diff。
+
+审查 Agent 还可以用 `review_run_tests` 在 PR head 的临时 worktree 里运行项目测试（配置的 `testCommand`，或按仓库 manifest 探测），返回退出码、耗时和输出尾部；它不写审查数据，只用于在报 block 前复现。
 
 ## 环境要求
 
@@ -105,6 +109,11 @@ dsh --profile <name>
     pollSeconds: 60
     autoReview: true
     autoAnalyze: true
+    autoDiagram: true
+    runTests: true
+    testCommand: []
+    testTimeoutMs: 300000
+    testOutputChars: 20000
     commentLanguage: zh
     provider: ''
     model: ''
@@ -148,7 +157,14 @@ dsh --profile <name> --dump-config
 | `pollSeconds` | 数字，≥ 15 | `60` | 轮询 open PR 的间隔，也决定新提交多久被发现；最小 15 秒。 |
 | `autoReview` | 布尔 | `true` | PR 首次出现或 head sha 变化时自动开启一轮审查。设为 `false` 后只在点「立即审查」时审查。失败的轮次 5 分钟后重试。 |
 | `autoAnalyze` | 布尔 | `true` | Agent 任务是否包含逐文件分析；关闭时 Agent 只写总体报告与结论。 |
+| `autoDiagram` | 布尔 | `true` | 审查轮次是否自动出变更图。关闭之后开始的轮次既不要求审查 Agent 出图，也不下发变更图数据。 |
+| `runTests` | 布尔 | `true` | 是否允许审查 Agent 跑测试；关闭后 `review_run_tests` 直接拒绝。 |
+| `testCommand` | 字符串数组 | `[]` | 显式测试命令（argv 数组，不经 shell），如 `["cargo", "test"]`；为空时按仓库 manifest 探测。 |
+| `testTimeoutMs` | 数字，≥ 1000 | `300000` | 单次测试超时毫秒数；超时杀整个进程组。 |
+| `testOutputChars` | 数字，≥ 1000 | `20000` | stdout、stderr 各保留尾部这么多字符。 |
 | `commentLanguage` | `zh`、`en` | `zh` | 发布评论的语言（固定标签、标题、附录、署名行），也是内置提示词要求模型使用的输出语言：逐文件分析、最终结论、讨论回答、反馈解析。默认 `zh`，英文仓库需要显式设置 `commentLanguage: en`。语言只在生成时生效，已生成的内容不会被重写。 |
+
+运行测试会以当前用户权限执行 PR 的测试代码。v1 的边界只有临时 worktree、无 shell、环境变量清洗、超时和单并发，没有网络/文件系统沙箱；不想跑测试的仓库设 `runTests: false`。Node/Python 仓库的临时 worktree 没有安装依赖，需要时把 `testCommand` 指向仓库内的 wrapper 脚本。
 
 ### 模型与上限
 
@@ -206,6 +222,11 @@ export CODEUP_TOKEN=...    # Codeup（也认 YUNXIAO_TOKEN）
     pollSeconds: 60
     autoReview: true
     autoAnalyze: true
+    autoDiagram: true
+    runTests: true
+    testCommand: []
+    testTimeoutMs: 300000
+    testOutputChars: 20000
     commentLanguage: zh
     provider: ''
     model: ''
@@ -226,6 +247,11 @@ export CODEUP_TOKEN=...    # Codeup（也认 YUNXIAO_TOKEN）
     pollSeconds: 60
     autoReview: true
     autoAnalyze: true
+    autoDiagram: true
+    runTests: true
+    testCommand: []
+    testTimeoutMs: 300000
+    testOutputChars: 20000
     commentLanguage: en
     provider: ''
     model: ''
@@ -246,6 +272,11 @@ export CODEUP_TOKEN=...    # Codeup（也认 YUNXIAO_TOKEN）
     pollSeconds: 60
     autoReview: true
     autoAnalyze: true
+    autoDiagram: true
+    runTests: true
+    testCommand: []
+    testTimeoutMs: 300000
+    testOutputChars: 20000
     commentLanguage: en
     provider: ''
     model: ''
@@ -270,6 +301,11 @@ export CODEUP_TOKEN=...    # Codeup（也认 YUNXIAO_TOKEN）
     pollSeconds: 60
     autoReview: true
     autoAnalyze: true
+    autoDiagram: true
+    runTests: true
+    testCommand: []
+    testTimeoutMs: 300000
+    testOutputChars: 20000
     commentLanguage: zh
     provider: ''
     model: ''

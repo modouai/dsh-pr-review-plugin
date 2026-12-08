@@ -9,7 +9,7 @@ window.__ModuleLoader__.load({
 
     /** Pane content: file list, diff and full-file views, overview and the diff column. */
     return function createViews({
-      core, components, conclusion,
+      core, components, conclusion, diagram,
     }) {
       const {
         Btn, FileRow, VerdictPill, isAnalyzing, fill, text, cleanStepTitle,
@@ -25,6 +25,9 @@ window.__ModuleLoader__.load({
         ConclusionBlock, FeedbackBlock, PublishedBlock,
         conclusionMetaLine, overviewFooter,
       } = conclusion;
+      const {
+        DiagramSection,
+      } = diagram;
 
       /**
        * Left column: the overview entry, the changed-file header, the file list, and — on the
@@ -594,6 +597,7 @@ window.__ModuleLoader__.load({
           ),
           h('div', { className: 'prr-h2' }, t('digestTitle')),
           h('div', { className: 'prr-card' }, h('div', { className: 'prr-text' }, review.report?.summary ?? '')),
+          h(DiagramSection, { review, t, onOpenFile: props.onOpenFile }),
           h('div', { className: 'prr-h2' }, `${t('findingList')} · ${findings.length}`),
           h(FindingList, { findings, t, onOpenFile: props.onOpenFile }),
           h('div', { className: 'prr-h2' }, t('completenessTitle')),
@@ -769,10 +773,10 @@ window.__ModuleLoader__.load({
         const selectedFile = review?.files?.find((file) => file.path === filePath) ?? null;
 
         if (prNumber === null && (list === null || (list.prs ?? []).length === 0)) {
-          return h('div', { className: 'prr-zero' }, list === null ? t('loading') : t('emptyPr'));
+          return h('div', { className: 'prr-zero prr-diffcol' }, list === null ? t('loading') : t('emptyPr'));
         }
-        if (reviewing) {
-          return h('div', { className: 'prr-zero' }, t('reviewing'));
+        if (reviewing && filePath === '') {
+          return h('div', { className: 'prr-zero prr-diffcol' }, t('reviewing'));
         }
         if (review !== null && (review.status === 'error' || review.status === 'incomplete')) {
           const missing = Array.isArray(review.run?.missingFiles) ? review.run.missingFiles : [];
@@ -781,7 +785,7 @@ window.__ModuleLoader__.load({
             || (review.status === 'error' && (review.run?.status === 'incomplete' || review.run?.status === 'cancelled'));
           return h(
             'div',
-            { className: 'prr-zero' },
+            { className: 'prr-zero prr-diffcol' },
             h(
               'div',
               { className: 'prr-banner', style: { margin: '0 0 8px' } },
@@ -798,7 +802,7 @@ window.__ModuleLoader__.load({
           );
         }
         if (filePath === '') {
-          return h('div', { className: 'prr-zero' }, review === null || review.report === null ? t('emptyReview') : t('emptyFile'));
+          return h('div', { className: 'prr-zero prr-diffcol' }, review === null || review.report === null ? t('emptyReview') : t('emptyFile'));
         }
 
         const head = h(

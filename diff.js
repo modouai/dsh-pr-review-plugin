@@ -89,3 +89,24 @@ export function diffExcerpts(diffFiles, order, maxCharsPerFile, totalBudget) {
   }
   return parts.join('\n\n');
 }
+
+/**
+ * New-side (`head`) and old-side (`base`) line ranges a unified diff shows, one range per
+ * hunk. Ranges are inclusive `[first, last]`; an omitted count means 1. A side with zero
+ * lines in a hunk yields no range for it, and lines that only start like a hunk header
+ * (combined diffs, malformed counts) yield nothing rather than a wrong range.
+ */
+export function diffHunkRanges(diffText) {
+  const head = [];
+  const base = [];
+  const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+  for (const line of String(diffText ?? '').split('\n')) {
+    if (!line.startsWith('@@')) continue;
+    const match = header.exec(line);
+    if (match === null) continue;
+    const [, baseStart, baseCount, headStart, headCount] = match;
+    if (Number(baseCount ?? 1) > 0) base.push([Number(baseStart), Number(baseStart) + Number(baseCount ?? 1) - 1]);
+    if (Number(headCount ?? 1) > 0) head.push([Number(headStart), Number(headStart) + Number(headCount ?? 1) - 1]);
+  }
+  return { head, base };
+}
