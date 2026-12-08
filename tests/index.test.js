@@ -3727,7 +3727,7 @@ test('review_run_tests runs the configured command and audits without bumping re
         true,
         'the PR head worktree reuses the workspace dependencies',
       );
-      child.stdout.write('1 passed\n');
+      child.stdout.write('# pass 1\n1 passed\n');
       child.exitCode = 0;
       child.emit('close', 0, null);
     }),

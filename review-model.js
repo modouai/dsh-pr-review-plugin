@@ -30,7 +30,7 @@ export function normalizeProblem(text) {
 
 /** 「路径:行」或「路径:起-止」引用（block 证据与 resolutions 证据共用）。 */
 const CITATION_PATTERN = /([A-Za-z0-9_@./+~-]+\.[A-Za-z0-9]+):(\d+)(?:-(\d+))?/g;
-const SNIPPET_PATTERN = /`([^`\n]{4,400})`/g;
+const SNIPPET_PATTERN = /`([^`]{4,400})`/g;
 
 /** 把一段证据文本拆成「路径:行」引用与反引号代码片段。 */
 export function evidencePartsOf(text) {

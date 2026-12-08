@@ -125,18 +125,42 @@ export function dependencyTreesOf(root) {
   return rels;
 }
 
+/** The lockfile that describes an installed dependency tree, when one exists. */
+const LOCKFILES = ['pnpm-lock.yaml', 'package-lock.json', 'yarn.lock', 'bun.lockb', 'bun.lock'];
+
+function lockfileOf(root) {
+  for (const name of LOCKFILES) {
+    const file = path.join(root, name);
+    if (existsSync(file)) return { name, text: readFileSync(file, 'utf8') };
+  }
+  return null;
+}
+
+/** Only reuse dependencies when both trees describe the same dependency set. */
+function lockfilesMatch(sourceRoot, targetRoot) {
+  const source = lockfileOf(sourceRoot);
+  const target = lockfileOf(targetRoot);
+  if (source === null || target === null) return source === target;
+  return source.name === target.name && source.text === target.text;
+}
+
 /**
  * 把主工作区的依赖目录软链进 PR head 的临时 worktree。
  *
  * `git worktree add` 只检出源码，不生成 node_modules；任何 `pnpm test` / `npm test`
  * 都会在启动阶段直接失败（Gwork 的 test-preflight 会报 better-sqlite3 缺失），审查
  * Agent 拿不到任何可用的复现手段，只能靠推演报 finding——这正是 #858 误报的起点。
- * 软链是 best-effort：失败只告警，测试工具会如实报告环境不可用。
+ * 软链是 best-effort：失败只告警，测试工具会如实报告环境不可用。只有两边的
+ * lockfile 一致时才复用，避免拿主工作区的旧依赖去跑改了依赖的 PR。
  */
 export async function linkDependencyTrees(sourceRoot, targetRoot) {
   if (typeof sourceRoot !== 'string' || typeof targetRoot !== 'string') return [];
   if (sourceRoot === '' || targetRoot === '') return [];
   if (!existsSync(sourceRoot) || !existsSync(targetRoot)) return [];
+  if (!lockfilesMatch(sourceRoot, targetRoot)) {
+    console.warn('[pr-review] 主工作区与 PR head 的依赖清单不一致，跳过依赖软链；review_run_tests 会报环境不可用');
+    return [];
+  }
   const linked = [];
   for (const rel of dependencyTreesOf(sourceRoot)) {
     const linkPath = path.join(targetRoot, rel);
@@ -190,8 +214,9 @@ const STARTUP_FAILURE = /(Cannot find module|MODULE_NOT_FOUND|ERR_MODULE_NOT_FOU
 export function classifyTestResult(result) {
   if (result?.aborted) return 'aborted';
   if (result?.timedOut) return 'timeout';
-  if (result?.exitCode === 0) return 'passed';
   const output = `${result?.stdout ?? ''}\n${result?.stderr ?? ''}`;
+  // Exit 0 alone is not proof a test ran: an empty or no-op test script also exits 0.
+  if (result?.exitCode === 0) return TEST_FRAMEWORK_OUTPUT.test(output) ? 'passed' : 'unknown';
   if (TEST_FRAMEWORK_OUTPUT.test(output)) return 'failed';
   if (result?.exitCode === null || STARTUP_FAILURE.test(output)) return 'environment';
   return 'unknown';

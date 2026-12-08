@@ -281,7 +281,7 @@ test('formatTestResult names the command, cwd, exit and tails', () => {
     timedOut: false,
     aborted: false,
     durationMs: 12,
-    stdout: 'ok',
+    stdout: 'ok  pkg  0.1s\n',
     stderr: '',
     truncated: false,
   });
@@ -304,7 +304,8 @@ test('classifyTestResult separates a real test run from a startup failure', () =
     durationMs: 1,
     truncated: false,
   };
-  assert.equal(classifyTestResult({ ...base, exitCode: 0, stdout: '', stderr: '' }), 'passed');
+  assert.equal(classifyTestResult({ ...base, exitCode: 0, stdout: '', stderr: '' }), 'unknown', 'a no-op command did not run a test');
+  assert.equal(classifyTestResult({ ...base, exitCode: 0, stdout: '# pass 1\n', stderr: '' }), 'passed');
   assert.equal(
     classifyTestResult({ ...base, exitCode: 1, stdout: 'RUN v3.2.7\nTest Files  1 failed (1)\n', stderr: '' }),
     'failed',
@@ -377,3 +378,17 @@ test('linkDependencyTrees links the workspace dependency trees into the head wor
   }
 });
 
+test('linkDependencyTrees refuses a mismatched lockfile', async () => {
+  const source = await mkdtemp(path.join(tmpdir(), 'prr-deps-src-'));
+  const target = await mkdtemp(path.join(tmpdir(), 'prr-deps-head-'));
+  try {
+    await mkdir(path.join(source, 'node_modules'), { recursive: true });
+    await writeFile(path.join(source, 'pnpm-lock.yaml'), 'source');
+    await writeFile(path.join(target, 'pnpm-lock.yaml'), 'target');
+    assert.deepEqual(await linkDependencyTrees(source, target), []);
+    assert.equal(existsSync(path.join(target, 'node_modules')), false);
+  } finally {
+    await rm(source, { recursive: true, force: true });
+    await rm(target, { recursive: true, force: true });
+  }
+});

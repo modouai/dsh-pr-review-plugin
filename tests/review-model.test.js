@@ -434,3 +434,9 @@ test('resolveEntries treats an explicit empty array as no entries', () => {
   assert.deepEqual(resolved.blockers, []);
   assert.deepEqual(resolved.suggestions, []);
 });
+
+test('evidence helpers accept a multi-line code quote', () => {
+  const parts = evidencePartsOf('读了 src/a.ts:1-3 的 `if (x) {\n  grant.entries.splice(readIdx, 1);\n}` 才确认');
+  assert.equal(parts.snippets.length, 1);
+  assert.equal(snippetInLines('if (x) {\n  grant.entries.splice(readIdx, 1);\n}', parts.snippets[0], 1, 3), true);
+});
