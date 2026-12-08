@@ -318,7 +318,7 @@ window.__ModuleLoader__.load({
     }
 
     /** The SVG for one laid-out view. Focus dims everything but the node and its neighbours. */
-    function DiagramCanvas({ layout, focusedId = null, hoverId = null, onFocus, onHover = null, onOpenFile, t, zoom = 1, pan = { x: 0, y: 0 } }) {
+    function DiagramCanvas({ layout, focusedId = null, hoverId = null, onFocus, onHover = null, onOpenFile, t, zoom = 1, pan = { x: 0, y: 0 }, markerId = 'prr-dg-arrow' }) {
       if (layout === null || layout === undefined) return null;
       const focus = focusedId === null || focusedId === undefined ? null : focusedId;
       const active = focus ?? (hoverId ?? null);
@@ -341,7 +341,7 @@ window.__ModuleLoader__.load({
         },
         h('defs', null,
           h('marker', {
-            id: 'prr-dg-arrow', viewBox: '0 0 10 10', refX: 9, refY: 5,
+            id: markerId, viewBox: '0 0 10 10', refX: 9, refY: 5,
             markerWidth: 6, markerHeight: 6, orient: 'auto-start-reverse',
           }, h('path', { d: 'M 0 0 L 10 5 L 0 10 z', className: 'prr-dg-arrow' }))),
         h('g', { transform: `translate(${pan.x} ${pan.y}) scale(${zoom})` },
@@ -355,7 +355,7 @@ window.__ModuleLoader__.load({
             'data-change': edge.change ?? '',
             'data-kind': edge.kind ?? '',
           },
-          h('path', { d: edge.path, markerEnd: 'url(#prr-dg-arrow)' }),
+          h('path', { d: edge.path, markerEnd: `url(#${markerId})` }),
           edge.label ? h('text', { x: edge.labelX, y: edge.labelY, className: 'prr-dg-edge-label' }, clipText(defaultMeasure, edge.label, 180)) : null)),
           layout.nodes.map((node) => h('g', {
             key: `n:${node.id}`,
@@ -406,12 +406,31 @@ window.__ModuleLoader__.load({
       const [hoverId, setHoverId] = React.useState(null);
       const [stageWidth, setStageWidth] = React.useState(1200);
       const stageRef = React.useRef(null);
+      const panelRef = React.useRef(null);
+      const closeRef = React.useRef(null);
+      const previousFocusRef = React.useRef(null);
       const dragRef = React.useRef(null);
       const suppressClickRef = React.useRef(false);
       const measure = React.useMemo(() => defaultMeasure, []);
       React.useEffect(() => {
+        previousFocusRef.current = typeof document === 'undefined' ? null : document.activeElement;
+        if (typeof document !== 'undefined' && document.body) {
+          const previousOverflow = document.body.style.overflow;
+          document.body.style.overflow = 'hidden';
+          closeRef.current?.focus?.();
+          return () => {
+            document.body.style.overflow = previousOverflow;
+            previousFocusRef.current?.focus?.();
+          };
+        }
+        closeRef.current?.focus?.();
+        return () => previousFocusRef.current?.focus?.();
+      }, []);
+      React.useEffect(() => {
         const onKeyDown = (event) => {
-          if (event.key === 'Escape') onClose();
+          if (event.key !== 'Escape') return;
+          event.stopPropagation();
+          onClose();
         };
         window.addEventListener('keydown', onKeyDown);
         return () => window.removeEventListener('keydown', onKeyDown);
@@ -427,9 +446,24 @@ window.__ModuleLoader__.load({
         return () => observer.disconnect();
       }, []);
       const layout = React.useMemo(
-        () => layoutDiagram(view.type, view.spec, measure, Math.max(stageWidth, 1100)),
+        () => layoutDiagram(view.type, view.spec, measure, stageWidth),
         [view, measure, stageWidth],
       );
+      const onPanelKeyDown = (event) => {
+        if (event.key !== 'Tab' || panelRef.current === null) return;
+        const focusables = [...panelRef.current.querySelectorAll('button, [role="button"], [tabindex]:not([tabindex="-1"])')]
+          .filter((element) => !element.disabled);
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first.focus();
+        } else if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault();
+          last.focus();
+        }
+      };
       const zoomBy = (factor) => setZoom((value) => Math.min(3, Math.max(0.4, Math.round(value * factor * 10) / 10)));
       const onPointerDown = (event) => {
         if (event.button !== 0) return;
@@ -446,17 +480,21 @@ window.__ModuleLoader__.load({
       };
       return h('div', {
         className: 'prr-dg-modal',
-        role: 'dialog',
-        'aria-modal': 'true',
         onClick: onClose,
       },
       h('div', {
         className: 'prr-dg-modal-panel',
+        ref: panelRef,
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-label': view.title ?? t('diagramTitle'),
+        tabIndex: -1,
         onClick: (event) => event.stopPropagation(),
+        onKeyDown: onPanelKeyDown,
       },
       h('div', { className: 'prr-dg-modal-head' },
         h('div', { className: 'prr-dg-modal-title' }, view.title ?? ''),
-        h('button', { type: 'button', className: 'prr-btn prr-btn-sm', onClick: onClose }, t('close')),
+        h('button', { ref: closeRef, type: 'button', className: 'prr-btn prr-btn-sm', onClick: onClose }, t('close')),
       ),
       h('div', { className: 'prr-dg-modal-toolbar' },
         h('button', { type: 'button', className: 'prr-btn prr-btn-sm', onClick: () => zoomBy(0.8) }, t('diagramZoomOut')),
@@ -483,7 +521,21 @@ window.__ModuleLoader__.load({
           }
           setFocusedId(null);
         },
-      }, h(DiagramCanvas, { layout, focusedId, hoverId, onFocus: setFocusedId, onHover: setHoverId, onOpenFile, t, zoom, pan })),
+      }, h(DiagramCanvas, {
+        layout,
+        focusedId,
+        hoverId,
+        onFocus: setFocusedId,
+        onHover: setHoverId,
+        onOpenFile: (path, line) => {
+          onClose();
+          onOpenFile(path, line);
+        },
+        t,
+        zoom,
+        pan,
+        markerId: `prr-dg-arrow-modal-${view.id ?? 'view'}`,
+      })),
       ));
     }
 

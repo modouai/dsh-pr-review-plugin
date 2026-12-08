@@ -3922,14 +3922,26 @@ test('DiagramModal opens the large view with zoom and close', () => {
   const { parts, fake } = loadClient();
   const t = translator(parts);
   const view = diagramReview().diagram.views[0];
+  let closed = 0;
   const rendered = fake.render(fake.React.createElement(parts.DiagramModal, {
-    view, t, onOpenFile: () => {}, onClose: () => {},
+    view, t, onOpenFile: () => {}, onClose: () => { closed += 1; },
   }));
   assert.match(rendered.textOnly, /模块变化/);
   assert.match(rendered.textOnly, /关闭/);
   assert.match(rendered.textOnly, /放大/);
   assert.ok(rendered.elements.some((element) => element.type === 'svg'), 'the large canvas renders');
-  assert.ok(rendered.elements.some((element) => element.props?.className === 'prr-dg-modal'));
+  const overlay = rendered.elements.find((element) => element.props?.className === 'prr-dg-modal');
+  const panel = rendered.elements.find((element) => element.props?.className === 'prr-dg-modal-panel');
+  assert.equal(panel.props.role, 'dialog');
+  assert.equal(panel.props['aria-modal'], 'true');
+  assert.equal(panel.props['aria-label'], '模块变化');
+  const stopped = [];
+  panel.props.onClick({ stopPropagation: () => stopped.push(true) });
+  assert.deepEqual(stopped, [true]);
+  const close = rendered.elements.find((element) => element.type === 'button' && fake.textOf(element) === '关闭');
+  close.props.onClick();
+  overlay.props.onClick();
+  assert.equal(closed, 2);
 });
 
 test('DiagramSection offers the large-view button', () => {
