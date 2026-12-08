@@ -29,6 +29,7 @@ const EXPOSED = [
   'DiagramCanvas',
   'DiagramSection',
   'DiagramModal',
+  'modalTabTarget',
   'CSS',
   'api',
   'OverviewPage',
@@ -3966,4 +3967,21 @@ test('the modal closes before it opens evidence', () => {
   const open = rendered.elements.find((element) => element.type === 'button' && fake.textOf(element) === '打开 diff');
   open.props.onClick();
   assert.deepEqual(calls, ['close', ['open', 'src/a.ts', 3]]);
+});
+
+test('modalTabTarget wraps the focus ring and never leaves the panel', () => {
+  const { parts } = loadClient();
+  const first = { disabled: false };
+  const middle = { disabled: false };
+  const last = { disabled: false };
+  const panel = {
+    querySelectorAll: () => [first, middle, last],
+    contains: (element) => element === panel || element === first || element === middle || element === last,
+  };
+  assert.equal(parts.modalTabTarget(panel, panel, false), first);
+  assert.equal(parts.modalTabTarget(panel, {}, false), first, 'focus outside the panel is pulled back');
+  assert.equal(parts.modalTabTarget(panel, last, false), first);
+  assert.equal(parts.modalTabTarget(panel, first, true), last);
+  assert.equal(parts.modalTabTarget(panel, middle, false), null);
+  assert.equal(parts.modalTabTarget({ querySelectorAll: () => [] }, null, false), null);
 });
