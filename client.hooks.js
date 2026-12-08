@@ -714,6 +714,8 @@ window.__ModuleLoader__.load({
           const orderIndex = new Map(orderList.map((item, index) => [item.file, index]));
           const reasonMap = new Map(orderList.map((item) => [item.file, item.reason]));
           const verdicts = review.fileVerdicts ?? {};
+          const analyzing = review.status === 'reviewing';
+          const analysisByFile = new Map((review.analyses ?? []).map((entry) => [entry.file, entry]));
           const paths = [];
           const seen = new Set();
           for (const item of orderList) {
@@ -737,7 +739,11 @@ window.__ModuleLoader__.load({
               deletions: file.deletions ?? 0,
               order: (orderIndex.get(path) ?? orderIndex.size) + 1,
               reason: reasonMap.get(path) ?? '',
-              severity: verdicts[path] ?? '',
+              // A file still being analyzed has no verdict yet: a grey dot, not the
+              // green pass that an empty findings list would otherwise imply.
+              severity: analyzing && analysisByFile.get(path)?.status !== 'done'
+                ? 'pending'
+                : (verdicts[path] ?? ''),
             };
           });
         }, [review]);

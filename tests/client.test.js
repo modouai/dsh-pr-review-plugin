@@ -1570,6 +1570,24 @@ test('useWorkspaceDerived reads file verdicts from the server payload', () => {
   assert.equal(derived.currentAnalysis, null);
 });
 
+test('useWorkspaceDerived keeps unanalysed files grey while the review runs', () => {
+  const client = loadClient();
+  const reviewing = {
+    status: 'reviewing',
+    files: [{ path: 'src/a.js' }, { path: 'src/b.js' }],
+    analyses: [{ file: 'src/a.js', status: 'done' }],
+    fileVerdicts: { 'src/a.js': 'block', 'src/b.js': 'pass' },
+    report: { summary: '', order: [] },
+  };
+  const derived = useWorkspaceDerivedForTest(client, reviewing, '');
+  assert.equal(derived.orderedFiles.find((item) => item.path === 'src/a.js').severity, 'block');
+  assert.equal(derived.orderedFiles.find((item) => item.path === 'src/b.js').severity, 'pending');
+  const after = useWorkspaceDerivedForTest(client, { ...reviewing, status: 'done' }, '');
+  assert.equal(after.orderedFiles.find((item) => item.path === 'src/b.js').severity, 'pass');
+  const pending = cssRule(client.parts.CSS, '.prr-sev[data-sev="pending"]');
+  assert.match(pending, /label-secondary/);
+});
+
 test('the pass dot uses the same green as the verdict pill', () => {
   const { parts } = loadClient();
   const base = cssRule(parts.CSS, '.prr-sev');
