@@ -262,6 +262,7 @@ async function setup(options = {}) {
   const llmState = { handler: options.llm ?? llmFromText('{}') };
 
   const routes = new Map();
+  const routesByPath = new Map();
   const cleanups = [];
   const toolRegistry = new Map();
   const promptContexts = [];
@@ -305,7 +306,6 @@ async function setup(options = {}) {
           },
         },
         tools: {
-          schemas: () => [{ name: 'bash' }, { name: 'review_publish' }, { name: 'review_get' }],
           restrict(filter) {
             agentState.restrictions.push(filter);
             return () => {};
@@ -354,15 +354,14 @@ async function setup(options = {}) {
     on() {
       return () => {};
     },
-    connection: {
-      requestRejection() {
-        return undefined;
-      },
-    },
     webServer: {
       register(entry) {
         routes.set(entry.path, entry.handler);
-        return () => routes.delete(entry.path);
+        routesByPath.set(entry.path, entry);
+        return () => {
+          routes.delete(entry.path);
+          routesByPath.delete(entry.path);
+        };
       },
     },
     llm: {
@@ -392,12 +391,14 @@ async function setup(options = {}) {
     ...(options.testSpawn === undefined ? {} : { testSpawn: options.testSpawn }),
   });
 
+  const ownerPeer = { principal: { kind: 'owner' } };
+
   async function call(pathname, method = 'GET', body) {
     const url = new URL(pathname, 'http://localhost');
     const handler = routes.get(url.pathname);
     assert.ok(handler !== undefined, `route ${url.pathname} is registered`);
     const res = makeRes();
-    await handler(makeReq(method, pathname, body), res);
+    await handler(makeReq(method, pathname, body), res, ownerPeer);
     return { status: res.statusCode, json: res.body === '' ? null : JSON.parse(res.body) };
   }
 
@@ -422,6 +423,7 @@ async function setup(options = {}) {
     home,
     ctx,
     call,
+    routesByPath,
     review,
     tools: toolRegistry,
     promptContexts,
@@ -430,7 +432,7 @@ async function setup(options = {}) {
     promptContext(sessionId = 'session-a', name = 'pr-review: focus') {
       const provider = promptContexts.find((entry) => entry.name === name);
       assert.ok(provider, `runtime context ${name} is registered`);
-      return provider.text({ agent: { session: { id: sessionId } } });
+      return provider.text({ session: { id: sessionId } });
     },
     async runTool(name, args = {}, agent = { session: { id: 'session-a' } }) {
       const definition = toolRegistry.get(name);
@@ -471,6 +473,29 @@ async function setup(options = {}) {
     },
   };
 }
+
+test('review routes declare required auth and only answer the owner peer', async () => {
+  const plugin = await setup({ reviews: { 1: newShapeRecord() } });
+  try {
+    for (const entry of plugin.routesByPath.values()) assert.equal(entry.auth, 'required');
+    const entry = plugin.routesByPath.get('/pr-review-api/prs');
+    assert.ok(entry, 'prs route is registered');
+    for (const peer of [undefined, { principal: { kind: 'guest' } }]) {
+      const res = {
+        statusCode: 200,
+        body: '',
+        setHeader() {},
+        end(chunk) {
+          if (chunk !== undefined) this.body += String(chunk);
+        },
+      };
+      await entry.handler({ method: 'GET', url: '/pr-review-api/prs' }, res, peer);
+      assert.equal(res.statusCode, 403);
+    }
+  } finally {
+    await plugin.dispose();
+  }
+});
 
 test('chat finding ops map to finding ids and dismiss/remove semantics', async () => {
   const plugin = await setup({ reviews: { 1: newShapeRecord({ revision: 0 }) } });
@@ -2336,7 +2361,9 @@ test('agent engine runs through the plugin, binds writes to its PR, and refuses 
     assert.ok(publishError !== null, 'publish from the runner session is rejected');
     assert.match(String(publishError.message), /不能发布/);
     assert.deepEqual(plugin.agentState.mounts, ['pr-review-readonly']);
-    assert.deepEqual(plugin.agentState.restrictions, [{ deny: ['bash', 'review_publish'] }]);
+    assert.deepEqual(plugin.agentState.restrictions, [{
+      deny: ['bash', 'write', 'edit', 'apply_patch', 'create_worktree', 'working_directory', 'load_workspace_dependencies', 'arch_map', 'review_publish', 'review_run_agent'],
+    }]);
     assert.equal(plugin.agentState.disposed.length, 1);
   } finally {
     await plugin.dispose();

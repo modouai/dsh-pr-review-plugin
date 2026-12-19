@@ -37,16 +37,16 @@
     "prepublishOnly": "node scripts/stamp.js --check && node --test tests/*.test.js"
   },
   "engines": {
-    "dsh": ">=0.2.2-rc.1 <0.3.0"
+    "dsh": ">=0.3.0-rc.1 <0.4.0"
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "^3.19.0"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.1 <0.3.0"
+    "@deepseek-ai/dsh-llm": ">=0.3.0-rc.1 <0.4.0"
   },
   "devDependencies": {
-    "@deepseek-ai/dsh-llm": "0.2.2-rc.1"
+    "@deepseek-ai/dsh-llm": "0.3.0-rc.1"
   },
   "files": [
     "index.js",

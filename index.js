@@ -1734,14 +1734,6 @@ export function apply(ctx, config) {
 
   // ---------- HTTP routes ----------
 
-  const rejected = (req, res) => {
-    const rejection = ctx.connection.requestRejection(req);
-    if (rejection === undefined) return false;
-    res.statusCode = rejection;
-    res.end();
-    return true;
-  };
-
   const pathOf = (req) => new URL(String(req.url), 'http://localhost');
 
   function route(pathname, handlers) {
@@ -1749,8 +1741,15 @@ export function apply(ctx, config) {
     ctx.effect(() => ctx.webServer.register({
       kind: 'exact',
       path: pathname,
-      handler: async (req, res) => {
-        if (rejected(req, res)) return;
+      auth: 'required',
+      handler: async (req, res, peer) => {
+        // The WebServer admits the request before dispatch; this plugin's routes are
+        // administrative and only answer the owner Peer.
+        if (peer?.principal?.kind !== 'owner') {
+          res.statusCode = 403;
+          res.end();
+          return;
+        }
         const handler = handlers[req.method];
         try {
           if (handler === undefined) {
@@ -3577,7 +3576,7 @@ export function apply(ctx, config) {
         name: 'pr-review: focus',
         order: CONTEXT_ORDER,
         interpolate: false,
-        text: (context) => reviewContextText(agentSessionId(context?.agent)),
+        text: (context) => reviewContextText(context?.session?.id ?? agentSessionId(context?.agent)),
       });
     } catch (error) {
       console.warn('[pr-review] 注册运行时上下文失败', error);
