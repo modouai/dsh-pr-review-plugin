@@ -34,7 +34,7 @@
 
 ## 环境要求
 
-- 已安装 DeepSeek Harness（DSH）Web UI，版本 0.2.2-rc.1 起、0.2 线内（见 `engines.dsh`；不满足时安装/启动会拒绝）。插件以 Cordis function-plugin 形式运行，模型调用走 Harness 的 `llm` 服务（无需单独 API key，默认用 Harness 当前模型，也可通过 `provider` / `model` 指定）。
+- 已安装 DeepSeek Harness（DSH）Web UI，版本 0.3.0-rc.1 起、0.3 线内（见 `engines.dsh`；不满足时安装/启动会拒绝）。插件以 Cordis function-plugin 形式运行，模型调用走 Harness 的 `llm` 服务（无需单独 API key，默认用 Harness 当前模型，也可通过 `provider` / `model` 指定）。
 - 本机装有 `git` 命令行，用于解析工作区的 `origin` remote。
 - 受支持的代码平台（见[支持的代码平台](#支持的代码平台)）。Gogs、Bitbucket、SVN **不支持**。
 - 代码平台的 token，需有读取 PR 与发布评论的权限。

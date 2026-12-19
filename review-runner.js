@@ -250,15 +250,43 @@ export function registerReadOnlyPrompt(agentCtx) {
 /** Restrict the agent's global tool mask; scoped preset tools stay visible. */
 export function restrictAgentTools(agentCtx) {
   const tools = agentCtx?.tools;
-  if (tools === undefined || tools === null || typeof tools.schemas !== 'function' || typeof tools.restrict !== 'function') {
+  if (tools === undefined || tools === null || typeof tools.restrict !== 'function') {
     // Without the global mask, a Host profile could expose bash/write/review_publish to the
     // review agent. Fail the run instead of relying on the prompt for a security boundary.
-    throw new Error('审查 Agent 的工具面不可用（缺少 tools.schemas/tools.restrict），为避免只读边界失效已停止。');
+    throw new Error('审查 Agent 的工具面不可用（缺少 tools.restrict），为避免只读边界失效已停止。');
   }
-  const schemas = tools.schemas(agentCtx);
-  const known = new Set((Array.isArray(schemas) ? schemas : []).map((schema) => schema.name));
-  const deny = DANGEROUS_GLOBAL_TOOLS.filter((name) => known.has(name));
-  if (deny.length > 0) tools.restrict({ deny });
+  // Host 0.3 accepts deny names before anything offers them; no schema-list probe is needed.
+  tools.restrict({ deny: DANGEROUS_GLOBAL_TOOLS });
+}
+
+/**
+ * Pick the reasoning effort the selected model actually accepts. Host 0.3 validates the effort
+ * before the first step and fails the turn when it is unsupported, so drop an unsupported level
+ * (matching the legacy direct-call retry) instead of letting every review turn fail.
+ */
+export async function resolveAgentEffort(ctx, selection, configured) {
+  const requested = typeof configured === 'string' && configured !== ''
+    ? configured
+    : (typeof selection?.reasoningEffort === 'string' ? selection.reasoningEffort : '');
+  if (requested === '') return undefined;
+  const fetched = typeof ctx?.get === 'function' ? ctx.get('llm') : undefined;
+  const llm = fetched ?? ctx?.llm;
+  if (llm === undefined || llm === null || typeof llm.resolveModelInfo !== 'function') return undefined;
+  try {
+    const info = await llm.resolveModelInfo(selection.provider, selection.model);
+    const efforts = info?.reasoning?.efforts;
+    if (!Array.isArray(efforts)) return undefined;
+    return efforts.some((effort) => effort?.id === requested) ? requested : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Model-facing text of a Host agent error payload. */
+function agentErrorText(error) {
+  if (error instanceof Error) return error.message;
+  if (error !== null && typeof error === 'object' && typeof error.message === 'string') return error.message;
+  return typeof error === 'string' ? error : String(error ?? '');
 }
 
 export function createReviewRunner({ ctx, settings, record, selection, cwd, analyze = true, cwdNote = '', headIsolated = false, priorRun, onAgent, onChange }) {
@@ -343,14 +371,18 @@ export function createReviewRunner({ ctx, settings, record, selection, cwd, anal
       finish('error', [], [], '宿主没有提供 ctx.agents.create；无法启动 Agent 审查。');
       return;
     }
+    let agentError = null;
+    let agentId = '';
+    let stopAgentError = null;
     try {
+      const reasoningEffort = await resolveAgentEffort(ctx, selection, settings.reasoningEffort);
       handle = await service.create({
         sessionId: randomUUID(),
         meta: { cwd, agentPreset: settings.reviewAgentPreset ?? 'pr-review-readonly' },
         agentOptions: {
           provider: selection.provider,
           model: selection.model,
-          reasoningEffort: settings.reasoningEffort,
+          ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
           maxTokens: settings.reviewAgentMaxTokens ?? 8000,
         },
         // meta.agentPreset only records the selection; the preset composition must be
@@ -365,6 +397,17 @@ export function createReviewRunner({ ctx, settings, record, selection, cwd, anal
         },
       });
       const { agent } = handle;
+      agentId = typeof agent?.session?.id === 'string' && agent.session.id !== '' ? agent.session.id : String(agent?.id ?? '');
+      if (typeof ctx?.on === 'function') {
+        stopAgentError = ctx.on('agent/error', (payload) => {
+          const failedId = typeof payload?.agent?.session?.id === 'string' && payload.agent.session.id !== ''
+            ? payload.agent.session.id
+            : String(payload?.agent?.id ?? '');
+          if (agentId === '' || failedId !== agentId) return;
+          const text = agentErrorText(payload?.error);
+          if (text !== '') agentError = text;
+        });
+      }
       const sessionId = typeof agent?.session?.id === 'string' && agent.session.id !== '' ? agent.session.id : agent.id;
       activeRun.agentSessionId = sessionId;
       changed();
@@ -398,6 +441,10 @@ export function createReviewRunner({ ctx, settings, record, selection, cwd, anal
       agent.followup(userMessage(taskPrompt(record, cwd, analyze, cwdNote, retryNote, settings.runTests !== false)));
       await waitIdle(agent);
       if (cancelled) return;
+      if (agentError !== null) {
+        finish('error', activeRun.missingFiles, activeRun.missingSections, `审查 Agent 运行失败：${agentError}`);
+        return;
+      }
 
       const retries = Number.isInteger(settings.reviewCoverageRetries) ? settings.reviewCoverageRetries : 2;
       if (!analyze) {
@@ -408,6 +455,10 @@ export function createReviewRunner({ ctx, settings, record, selection, cwd, anal
           agent.followup(userMessage(gapPrompt([], sections, [], diagramPending(record) ? fragment('diagram-rules') : '')));
           await waitIdle(agent);
           if (cancelled) return;
+          if (agentError !== null) {
+            finish('error', [], sections, `审查 Agent 运行失败：${agentError}`);
+            return;
+          }
           sections = missingSectionsOf(record, beforeReportAt, beforeConclusionAt, headSha);
         }
         finish(
@@ -428,6 +479,10 @@ export function createReviewRunner({ ctx, settings, record, selection, cwd, anal
         agent.followup(userMessage(gapPrompt(files, sections, failedFilesOf(record), diagramPending(record) ? fragment('diagram-rules') : '')));
         await waitIdle(agent);
         if (cancelled) return;
+        if (agentError !== null) {
+          finish('error', files, sections, `审查 Agent 运行失败：${agentError}`);
+          return;
+        }
         files = missingFilesOf(record, before, reusedSet);
         sections = missingSectionsOf(record, beforeReportAt, beforeConclusionAt, headSha);
       }
@@ -444,6 +499,13 @@ export function createReviewRunner({ ctx, settings, record, selection, cwd, anal
     } catch (error) {
       finish('error', activeRun?.missingFiles ?? [], activeRun?.missingSections ?? [], error instanceof Error ? error.message : String(error));
     } finally {
+      if (typeof stopAgentError === 'function') {
+        try {
+          stopAgentError();
+        } catch {
+          // Event unsubscription is best-effort when the owning context is already unwinding.
+        }
+      }
       await dispose();
       // A runner may be reused by a test or a retry path; a stale resolved promise would
       // make the next run's whenIdle return immediately after any cancel.

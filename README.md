@@ -34,7 +34,7 @@ Re-review verdicts are evidence-bound: a `fixed` or `still-open` resolution need
 
 ## Requirements
 
-- A DeepSeek Harness (DSH) installation with the Web UI, 0.2.2-rc.1 or later in the 0.2 line (declared as `engines.dsh`; incompatible versions are rejected at install/start). The plugin runs as a Cordis function plugin and uses the Harness `llm` service for model calls (no separate API key — it uses your Harness model, or the `provider` / `model` you configure).
+- A DeepSeek Harness (DSH) installation with the Web UI, 0.3.0-rc.1 or later in the 0.3 line (declared as `engines.dsh`; incompatible versions are rejected at install/start). The plugin runs as a Cordis function plugin and uses the Harness `llm` service for model calls (no separate API key — it uses your Harness model, or the `provider` / `model` you configure).
 - The `git` CLI, so the plugin can resolve a workspace's `origin` remote.
 - A supported code host (see [Supported code hosts](#supported-code-hosts)). Gogs, Bitbucket and SVN are **not** supported.
 - A code host token with permission to read pull requests and post comments.

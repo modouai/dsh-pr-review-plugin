@@ -2657,6 +2657,22 @@ test('the zh and en tables expose the same keys', () => {
   assert.deepEqual(Object.keys(DICT.zh).sort(), Object.keys(DICT.en).sort());
 });
 
+test('every literal t(...) key used by the client chunks exists in both tables', () => {
+  const client = loadClient();
+  const { DICT } = client.parts;
+  const root = new URL('../', import.meta.url);
+  const missing = new Set();
+  for (const name of readdirSync(root)) {
+    if (!/^client(\..+)?\.js$/.test(name)) continue;
+    const source = readFileSync(new URL(name, root), 'utf8');
+    for (const match of source.matchAll(/\bt\(\s*'([a-zA-Z][\w.]*)'\s*\)/g)) {
+      const key = match[1];
+      if (!(key in DICT.zh) || !(key in DICT.en)) missing.add(key);
+    }
+  }
+  assert.deepEqual([...missing].sort(), []);
+});
+
 test('the overview no longer renders a reading-order section', () => {
   const client = loadClient();
   const review = makeReview({

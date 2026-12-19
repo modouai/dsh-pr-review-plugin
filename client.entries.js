@@ -105,8 +105,11 @@ window.__ModuleLoader__.load({
             setCount(total);
             setStatus('ready');
             return 'ready';
-          } catch {
-            if (request === requestRef.current) setStatus('error');
+          } catch (error) {
+            if (request === requestRef.current) {
+              setStatus('error');
+              console.warn('[pr-review] 无法连接审查服务', error);
+            }
             return 'error';
           }
         }, []);
@@ -279,6 +282,11 @@ window.__ModuleLoader__.load({
             state.retry();
             return;
           }
+          // The hint says "点击重试": a failed connection retries the service lookup, not opening.
+          if (state.status === 'error' && openError === '') {
+            state.retry();
+            return;
+          }
           setOpenError('');
           const result = requestReviewTab(ctx, sessionId, state.cwd);
           if (result === 'pending') {
@@ -310,7 +318,11 @@ window.__ModuleLoader__.load({
             ? h(
                 'span',
                 { key: 'status', className: 'prr-entry-status', 'data-tone': failed ? 'warn' : 'info' },
-                opening ? t('heroOpeningHint') : (openError === 'unsupported' ? t('heroUnsupportedHint') : t('heroOpenFailedHint')),
+                opening
+                  ? t('heroOpeningHint')
+                  : (openError === 'unsupported'
+                    ? t('heroUnsupportedHint')
+                    : (openError === 'failed' ? t('heroOpenFailedHint') : t('heroRetryHint'))),
               )
             : null,
         );

@@ -101,7 +101,6 @@ function fakeCtx(onFollowup, whenIdle = async () => {}) {
             },
           },
           tools: {
-            schemas: () => [{ name: 'create_worktree' }, { name: 'review_get' }, { name: 'review_publish' }],
             restrict: (filter) => {
               restrictions.push(filter);
               return () => {};
@@ -164,7 +163,9 @@ test('the runner creates a read-only review agent and sends the task prompt', as
   assert.equal(ctx.created[0].agentOptions.model, 'm');
   assert.equal(ctx.mounts.length, 1);
   assert.equal(ctx.mounts[0].id, 'pr-review-readonly');
-  assert.deepEqual(ctx.restrictions, [{ deny: ['create_worktree', 'review_publish'] }]);
+  assert.deepEqual(ctx.restrictions, [{
+    deny: ['bash', 'write', 'edit', 'apply_patch', 'create_worktree', 'working_directory', 'load_workspace_dependencies', 'arch_map', 'review_publish', 'review_run_agent'],
+  }]);
   assert.equal(ctx.promptSections.length, 1);
   assert.equal(ctx.promptSections[0].name, 'pr-review: readonly-agent');
   assert.equal(ctx.promptSections[0].order, 70);
@@ -414,6 +415,65 @@ test('analyze=false asks only for report and conclusion', async () => {
   assert.match(prompts[0], /本轮只要求 `review_update_report` 与 `review_update_conclusion`/);
   assert.equal(record.run.status, 'done');
   assert.deepEqual(record.run.missingFiles, []);
+});
+
+test('an unsupported reasoning effort is omitted instead of failing every review turn', async () => {
+  const record = fakeRecord(['src/a.js']);
+  const ctx = fakeCtx(() => {
+    record.analyses.set('src/a.js', { status: 'done', updatedAt: Date.now() });
+    completeReview(record);
+  });
+  ctx.llm = {
+    async resolveModelInfo(provider, model) {
+      assert.equal(provider, 'p');
+      assert.equal(model, 'm');
+      return {
+        provider,
+        id: model,
+        name: model,
+        reasoning: { efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }] },
+      };
+    },
+  };
+  await runnerFor(record, ctx, { reasoningEffort: 'off' }).start();
+  assert.equal(record.run.status, 'done');
+  assert.equal(Object.hasOwn(ctx.created[0].agentOptions, 'reasoningEffort'), false);
+});
+
+test('a supported reasoning effort is passed to the review agent', async () => {
+  const record = fakeRecord(['src/a.js']);
+  const ctx = fakeCtx(() => {
+    record.analyses.set('src/a.js', { status: 'done', updatedAt: Date.now() });
+    completeReview(record);
+  });
+  ctx.llm = {
+    async resolveModelInfo(provider, model) {
+      return {
+        provider,
+        id: model,
+        name: model,
+        reasoning: { efforts: [{ id: 'off', name: 'Off' }, { id: 'high', name: 'High' }] },
+      };
+    },
+  };
+  await runnerFor(record, ctx, { reasoningEffort: 'off' }).start();
+  assert.equal(record.run.status, 'done');
+  assert.equal(ctx.created[0].agentOptions.reasoningEffort, 'off');
+});
+
+test('an agent turn error fails the run with the model error instead of an incomplete report', async () => {
+  const record = fakeRecord(['src/a.js']);
+  let onError = null;
+  const ctx = fakeCtx((_message, agent) => {
+    onError?.({ agent, turn: 1, step: 1, error: new Error('provider "ss" model "m" does not support reasoning effort "off"') });
+  });
+  ctx.on = (name, listener) => {
+    if (name === 'agent/error') onError = listener;
+    return () => { onError = null; };
+  };
+  await runnerFor(record, ctx).start();
+  assert.equal(record.run.status, 'error');
+  assert.match(record.run.error, /审查 Agent 运行失败.*does not support reasoning effort/);
 });
 
 test('cancel resolves a pending whenIdle instead of hanging the run', async () => {
