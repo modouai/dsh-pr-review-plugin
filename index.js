@@ -15,6 +15,7 @@
  */
 
 import { execFile } from 'node:child_process';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, lstat, readFile, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
@@ -587,26 +588,95 @@ function setCurrentRoundFeedback(record, feedback) {
 
 export function apply(ctx, config) {
   const settings = { ...DEFAULTS, ...(typeof config === 'object' && config !== null ? config : {}) };
-  let provider = resolveProviderConfig(settings);
-  const state = {
-    repoKey: `${provider.platform}:${provider.repo}`,
-    prs: [],
-    prsTruncated: false,
-    reviews: new Map(),
-    lastPollAt: 0,
-    lastPollError: null,
-    tokenMissing: false,
-    pollRunning: false,
-    client: null,
-    persisted: false,
-    cacheError: '',
-    saveError: '',
-    saveTimer: null,
-    // Last workspace directory that activated a repository; evidence lookup greps there.
-    workspaceCwd: '',
-  };
+  const initialProvider = resolveProviderConfig(settings);
 
-  let cachePath = cacheFile(provider);
+  // One bucket per repository. Each workspace panel scopes its requests with
+  // ?repo=&platform=&baseUrl=, and every handler + review run executes inside `bucketScope`.
+  // Two open DSH workspaces (for example gwork and x) therefore never overwrite each other's
+  // provider, review map, cache file or workspace directory.
+  const bucketScope = new AsyncLocalStorage();
+  const repoBuckets = new Map();
+
+  function bucketKeyOf(p) {
+    return `${p.platform}:${p.repo}`;
+  }
+
+  function newBucket(p) {
+    return {
+      repoKey: bucketKeyOf(p),
+      provider: p,
+      cachePath: cacheFile(p),
+      prs: [],
+      prsTruncated: false,
+      reviews: new Map(),
+      lastPollAt: 0,
+      lastPollError: null,
+      tokenMissing: false,
+      pollRunning: false,
+      client: null,
+      persisted: false,
+      cacheError: '',
+      saveError: '',
+      saveTimer: null,
+      // Workspace directory of this repository; worktrees and evidence lookups start there.
+      workspaceCwd: '',
+      loaded: Promise.resolve(),
+    };
+  }
+
+  const initialBucket = newBucket(initialProvider);
+  repoBuckets.set(initialBucket.repoKey, initialBucket);
+  // Last workspace that activated a repository: fallback for tool calls whose session has no
+  // review binding and no cwd we can match.
+  let lastActivatedBucket = initialBucket;
+
+  function currentBucket() {
+    return bucketScope.getStore() ?? initialBucket;
+  }
+
+  function currentProvider() {
+    return currentBucket().provider;
+  }
+
+  /** The bucket a record belongs to, even when the caller runs outside its request scope. */
+  function bucketOfRecord(record) {
+    const key = record?.repoKey;
+    return (typeof key === 'string' && repoBuckets.get(key)) || currentBucket();
+  }
+
+  async function ensureBucket(nextProvider) {
+    const key = bucketKeyOf(nextProvider);
+    let bucket = repoBuckets.get(key);
+    if (bucket === undefined) {
+      bucket = newBucket(nextProvider);
+      repoBuckets.set(key, bucket);
+      bucket.loaded = loadCache(bucket);
+    } else if (bucket.provider.baseUrl !== nextProvider.baseUrl) {
+      // Same repository path on another host: drop the old client and cache binding.
+      bucket.provider = nextProvider;
+      bucket.cachePath = cacheFile(nextProvider);
+      bucket.client = null;
+    }
+    await bucket.loaded;
+    return bucket;
+  }
+
+  // Field facade over the current bucket: every existing `state.*` read/write inside a
+  // request or review-run scope lands on that repository's bucket.
+  const state = {};
+  for (const field of ['repoKey', 'provider', 'prs', 'prsTruncated', 'reviews', 'lastPollAt',
+    'lastPollError', 'tokenMissing', 'pollRunning', 'client', 'persisted', 'cacheError',
+    'saveError', 'saveTimer', 'workspaceCwd']) {
+    Object.defineProperty(state, field, {
+      enumerable: true,
+      get() {
+        return currentBucket()[field];
+      },
+      set(value) {
+        currentBucket()[field] = value;
+      },
+    });
+  }
 
   /** Workspace cwd → resolved repository (the same workspace always maps to the same repo). */
   const repoByCwd = new Map();
@@ -761,11 +831,11 @@ export function apply(ctx, config) {
   // ---------- persistence ----------
 
   /** Persist the lightweight review state (no diff text). */
-  function scheduleSave() {
-    if (state.saveTimer !== null) return;
-    state.saveTimer = setTimeout(() => {
-      state.saveTimer = null;
-      void saveNow();
+  function scheduleSave(bucket = currentBucket()) {
+    if (bucket.saveTimer !== null) return;
+    bucket.saveTimer = setTimeout(() => {
+      bucket.saveTimer = null;
+      void bucketScope.run(bucket, () => saveNow(bucket));
     }, 800);
   }
 
@@ -781,9 +851,9 @@ export function apply(ctx, config) {
   }
 
   /** Serialize the lightweight review state (no diff text). */
-  function buildCachePayload() {
+  function buildCachePayload(bucket = currentBucket()) {
     const payload = { version: 2, savedAt: Date.now(), reviews: {} };
-    for (const [number, record] of state.reviews) {
+    for (const [number, record] of bucket.reviews) {
       // Persist reviewing records too: the partial round is marked stale on restore, but
       // dropping the whole record would lose its history and conclusion if the app restarts
       // mid-review.
@@ -793,8 +863,8 @@ export function apply(ctx, config) {
   }
 
   /** Temp path next to the cache file: same directory keeps the rename atomic. */
-  function cacheTempPath() {
-    return `${cachePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  function cacheTempPath(bucket = currentBucket()) {
+    return `${bucket.cachePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
   }
 
   /** Rename with short retries: Windows sync tools can briefly lock the target (EBUSY/EPERM). */
@@ -815,19 +885,19 @@ export function apply(ctx, config) {
    * Persist through a temp file + rename: a crash mid-write can never leave a
    * truncated cache behind, because the previous file stays intact until the rename.
    */
-  async function saveNow() {
+  async function saveNow(bucket = currentBucket()) {
     // Nothing to persist before a workspace (or explicit config) names the repository.
-    if (provider.repo === '') return;
-    const tempPath = cacheTempPath();
+    if (bucket.provider.repo === '') return;
+    const tempPath = cacheTempPath(bucket);
     try {
-      const text = JSON.stringify(buildCachePayload());
+      const text = JSON.stringify(buildCachePayload(bucket));
       await mkdir(cacheDir(), { recursive: true });
       await writeFile(tempPath, text, 'utf8');
-      await renameWithRetry(tempPath, cachePath);
-      state.saveError = '';
+      await renameWithRetry(tempPath, bucket.cachePath);
+      bucket.saveError = '';
     } catch (error) {
       console.warn('[pr-review] 保存审查缓存失败', error);
-      state.saveError = `保存审查缓存失败：${error instanceof Error ? error.message : String(error)}`;
+      bucket.saveError = `保存审查缓存失败：${error instanceof Error ? error.message : String(error)}`;
       try {
         await unlink(tempPath);
       } catch {
@@ -837,13 +907,13 @@ export function apply(ctx, config) {
   }
 
   /** Synchronous best-effort save for teardown, when async work may not get another turn. */
-  function saveNowSync() {
-    if (provider.repo === '') return;
-    const tempPath = cacheTempPath();
+  function saveNowSync(bucket = currentBucket()) {
+    if (bucket.provider.repo === '') return;
+    const tempPath = cacheTempPath(bucket);
     try {
       mkdirSync(cacheDir(), { recursive: true });
-      writeFileSync(tempPath, JSON.stringify(buildCachePayload()), 'utf8');
-      renameSync(tempPath, cachePath);
+      writeFileSync(tempPath, JSON.stringify(buildCachePayload(bucket)), 'utf8');
+      renameSync(tempPath, bucket.cachePath);
     } catch (error) {
       console.warn('[pr-review] 退出前保存审查缓存失败', error);
       try {
@@ -855,7 +925,7 @@ export function apply(ctx, config) {
   }
 
   /** Rebuild one persisted record; old-shape caches are ignored. */
-  function restoreReviewRecord(saved, key) {
+  function restoreReviewRecord(saved, key, repoKey) {
     if (saved === null || typeof saved !== 'object') return null;
     if (!Array.isArray(saved.findings) || !Array.isArray(saved.analyses) || !Array.isArray(saved.rounds)) return null;
     const number = Number(saved.number ?? key);
@@ -868,6 +938,7 @@ export function apply(ctx, config) {
     }
     return {
       number,
+      repoKey,
       round: saved.round ?? 1,
       status: saved.status === 'reviewing' ? 'error' : (saved.status ?? 'done'),
       startedAt: saved.startedAt ?? 0,
@@ -900,99 +971,92 @@ export function apply(ctx, config) {
     };
   }
 
-  async function loadCache() {
+  async function loadCache(bucket = currentBucket()) {
     try {
-      const text = await readFile(cachePath, 'utf8');
+      const text = await readFile(bucket.cachePath, 'utf8');
       const payload = JSON.parse(text);
       const reviews = payload.reviews ?? {};
       for (const key of Object.keys(reviews)) {
-        const record = restoreReviewRecord(reviews[key], key);
-        if (record !== null) state.reviews.set(record.number, record);
+        const record = restoreReviewRecord(reviews[key], key, bucket.repoKey);
+        if (record === null) continue;
+        // Older builds shared one state across workspaces and could save a foreign
+        // repository's review into this cache file; keep each file's own repository only.
+        const pullRepo = record.pull?.repo;
+        if (typeof pullRepo === 'string' && pullRepo !== '' && bucket.provider.repo !== '' && pullRepo !== bucket.provider.repo) continue;
+        bucket.reviews.set(record.number, record);
       }
-      state.persisted = true;
+      bucket.persisted = true;
     } catch (error) {
-      state.persisted = false;
+      bucket.persisted = false;
       // First run for this repository: no cache to read, start empty.
       if (error?.code === 'ENOENT') return;
       // Never let the next save overwrite a cache we could not read: keep it for recovery.
-      const archivedPath = `${cachePath}.corrupt-${Date.now()}`;
+      const archivedPath = `${bucket.cachePath}.corrupt-${Date.now()}`;
       try {
-        await rename(cachePath, archivedPath);
-        state.cacheError = `审查缓存读取失败，原文件已另存为 ${path.basename(archivedPath)}（${error instanceof Error ? error.message : String(error)}）`;
+        await rename(bucket.cachePath, archivedPath);
+        bucket.cacheError = `审查缓存读取失败，原文件已另存为 ${path.basename(archivedPath)}（${error instanceof Error ? error.message : String(error)}）`;
       } catch (renameError) {
-        state.cacheError = `审查缓存读取失败：${error instanceof Error ? error.message : String(error)}`;
+        bucket.cacheError = `审查缓存读取失败：${error instanceof Error ? error.message : String(error)}`;
         console.warn('[pr-review] 缓存留档失败', renameError);
       }
       console.warn('[pr-review] 审查缓存读取失败', error);
     }
   }
 
-  /** Switch the active repository: flush the previous cache, reload this repo's cache, start polling. */
-  async function activateRepo(nextProvider) {
-    const key = `${nextProvider.platform}:${nextProvider.repo}`;
-    if (state.repoKey === key) return false;
-    if (state.saveTimer !== null) {
-      clearTimeout(state.saveTimer);
-      state.saveTimer = null;
-    }
-    await saveNow();
-    provider = nextProvider;
-    cachePath = cacheFile(provider);
-    state.repoKey = key;
-    state.prs = [];
-    state.prsTruncated = false;
-    state.reviews = new Map();
-    state.lastPollAt = 0;
-    state.lastPollError = null;
-    state.pollRunning = false;
-    state.client = null;
-    state.tokenMissing = false;
-    state.persisted = false;
-    state.cacheError = '';
-    state.saveError = '';
-    await loadCache();
-    void refreshPulls();
-    return true;
-  }
-
-  /** Honor the workspace-scoped ?repo=&platform=&baseUrl= query (browser half always sends it). */
-  async function ensureRepoFor(req) {
+  /** Provider config named by the workspace-scoped ?repo=&platform=&baseUrl= query, or null. */
+  function requestRepoConfig(req) {
     const url = pathOf(req);
     const repo = url.searchParams.get('repo') ?? '';
     const platform = url.searchParams.get('platform') ?? '';
-    if (repo === '' || platform === '') return;
+    if (repo === '' || platform === '') return null;
     const baseUrl = platform === 'github'
       ? 'https://api.github.com'
       : (url.searchParams.get('baseUrl') ?? settings.baseUrl);
-    await activateRepo(resolveProviderConfig({
+    return resolveProviderConfig({
       ...settings,
       platform: platform === 'github' ? 'github' : 'forgejo',
       repo,
       baseUrl,
-    }));
+    });
+  }
+
+  /** Resolve this request's repository bucket (the route wrapper already scopes it). */
+  async function ensureRepoFor(req) {
+    const next = requestRepoConfig(req);
+    return next === null ? currentBucket() : ensureBucket(next);
+  }
+
+  /** Run `task` inside the repository bucket named by the request, when it names one. */
+  async function withRequestBucket(req, task) {
+    const next = requestRepoConfig(req);
+    if (next === null) return bucketScope.run(currentBucket(), task);
+    const known = repoBuckets.has(bucketKeyOf(next));
+    const bucket = await ensureBucket(next);
+    if (!known) void refreshPullsIn(bucket);
+    return bucketScope.run(bucket, task);
   }
 
   // ---------- provider client ----------
 
-  async function ensureClient() {
-    if (state.client !== null) return state.client;
-    const token = await resolveToken(settings, provider);
+  async function ensureClient(bucket = currentBucket()) {
+    if (bucket.client !== null) return bucket.client;
+    const token = await resolveToken(settings, bucket.provider);
     if (token === null || token === undefined) {
-      state.tokenMissing = true;
+      bucket.tokenMissing = true;
       throw new HarnessError(
-        missingTokenMessage(provider.platform),
+        missingTokenMessage(bucket.provider.platform),
         'MISSING_CREDENTIAL',
       );
     }
-    state.tokenMissing = false;
-    state.client = createClient(settings, provider, token);
-    return state.client;
+    bucket.tokenMissing = false;
+    bucket.client = createClient(settings, bucket.provider, token);
+    return bucket.client;
   }
 
   /** Refetch the diff for a review whose in-memory copy is gone (e.g. after restart). */
   async function ensureDiffFiles(record) {
     if (record.diffFiles !== undefined) return record.diffFiles;
-    const client = await ensureClient();
+    const client = await ensureClient(bucketOfRecord(record));
     const diff = await client.pullDiff(record.number);
     record.diffFiles = parseDiff(diff);
     if (!Array.isArray(record.files) || record.files.length === 0) {
@@ -1007,7 +1071,7 @@ export function apply(ctx, config) {
     record.fileContents = cache;
     const cached = cache.get(filePath);
     if (cached !== undefined) return cached;
-    const client = await ensureClient();
+    const client = await ensureClient(bucketOfRecord(record));
     const ref = record.pull?.headSha ?? record.headSha ?? '';
     const result = await client.pullFileContent(filePath, ref);
     cache.set(filePath, result);
@@ -1069,7 +1133,7 @@ export function apply(ctx, config) {
     const candidates = [...state.reviews.entries()]
       .filter(([number, record]) => record.status !== 'reviewing'
         && record.run?.status !== 'running'
-        && !agentRuns.has(number)
+        && !agentRuns.has(`${record.repoKey ?? state.repoKey}#${number}`)
         && allPublished(record).length === 0)
       .sort((left, right) => (left[1].finishedAt ?? 0) - (right[1].finishedAt ?? 0));
     let pruned = 0;
@@ -1084,10 +1148,15 @@ export function apply(ctx, config) {
     }
   }
 
+  /** Poll one repository bucket from its own async scope. */
+  function refreshPullsIn(bucket) {
+    return bucketScope.run(bucket, () => refreshPulls());
+  }
+
   async function refreshPulls() {
     if (state.pollRunning) return;
     // No configured repository yet: workspace sessions activate one from their git origin.
-    if (provider.repo === '' || provider.baseUrl === '') return;
+    if (state.provider.repo === '' || state.provider.baseUrl === '') return;
     state.pollRunning = true;
     try {
       const client = await ensureClient();
@@ -1134,6 +1203,7 @@ export function apply(ctx, config) {
   function newReviewRecord(number, now) {
     const record = {
       number,
+      repoKey: currentBucket().repoKey,
       round: 1,
       status: 'reviewing',
       startedAt: now,
@@ -1221,18 +1291,21 @@ export function apply(ctx, config) {
 
   /** Create the record shell and kick off the report; safe to call repeatedly. */
   function startReview(number, force) {
+    const bucket = currentBucket();
+    const runKey = `${bucket.repoKey}#${number}`;
     const existing = state.reviews.get(number);
     // A live runner owns the record even if a previous failure already wrote a terminal
     // status; never roll a new round underneath it.
     if (existing !== undefined && (existing.status === 'reviewing'
       || existing.run?.status === 'running'
-      || agentRuns.has(number))) return false;
+      || agentRuns.has(runKey))) return false;
     const now = Date.now();
     let record;
     if (existing === undefined) {
       record = newReviewRecord(number, now);
     } else {
       record = existing;
+      if (typeof record.repoKey !== 'string' || record.repoKey === '') record.repoKey = bucket.repoKey;
       if (force) rollNewRound(record, now);
       record.status = 'reviewing';
       record.startedAt = now;
@@ -1256,24 +1329,94 @@ export function apply(ctx, config) {
     return true;
   }
 
-  /** Long-running git call with the same PATH fallback as `runGit`; null on failure. */
-  function runGitLong(cwd, args) {
+  /** Process-local key for one record's running agent / test process. */
+  function runKeyFor(record) {
+    return `${record.repoKey ?? currentBucket().repoKey}#${record.number}`;
+  }
+
+  /**
+   * Long-running git call with the same PATH fallback as `runGit`. Resolves with
+   * `{ ok, stdout, stderr, error }` so callers can report why git refused.
+   */
+  function runGitResult(cwd, args, { timeout = 60000, env } = {}) {
     return new Promise((resolve) => {
       const attempt = (at) => {
         if (at >= GIT_CANDIDATES.length) {
-          resolve(null);
+          resolve({ ok: false, stdout: '', stderr: '', error: new Error('git binary not found') });
           return;
         }
-        execFile(GIT_CANDIDATES[at], ['-C', cwd, ...args], { timeout: 60000, maxBuffer: 4 * 1024 * 1024 }, (error, stdout) => {
+        execFile(GIT_CANDIDATES[at], ['-C', cwd, ...args], {
+          timeout,
+          maxBuffer: 4 * 1024 * 1024,
+          env: env ?? process.env,
+        }, (error, stdout, stderr) => {
           if (error !== null && error !== undefined && error.code === 'ENOENT') {
             attempt(at + 1);
             return;
           }
-          resolve(error === null ? String(stdout) : null);
+          resolve({
+            ok: error === null || error === undefined,
+            stdout: String(stdout ?? ''),
+            stderr: String(stderr ?? ''),
+            error: error ?? null,
+          });
         });
       };
       attempt(0);
     });
+  }
+
+  /** Long-running git call with the same PATH fallback as `runGit`; null on failure. */
+  async function runGitLong(cwd, args) {
+    const result = await runGitResult(cwd, args);
+    return result.ok ? result.stdout : null;
+  }
+
+  /** One-line reason from a failed git result, preferring stderr over the spawn error. */
+  function gitFailureDetail(result) {
+    const lines = String(result?.stderr ?? '').split('\n').map((line) => line.trim()).filter((line) => line !== '');
+    if (lines.length > 0) return lines[lines.length - 1].slice(0, 240);
+    const message = result?.error instanceof Error ? result.error.message : String(result?.error ?? '');
+    return message.slice(0, 240) || '未知错误';
+  }
+
+  /** Whether the workspace repository has the commit object locally. */
+  async function hasLocalCommit(workspace, sha) {
+    const result = await runGitResult(workspace, ['cat-file', '-e', `${sha}^{commit}`]);
+    return result.ok;
+  }
+
+  /**
+   * Fetch a PR head the local clone does not have yet. Tries the platform's pull ref, the
+   * branch name from the PR, the merge-request ref (GitLab family) and the raw SHA; stops at
+   * the first candidate that lands the commit, or early on an unreachable remote.
+   */
+  async function fetchReviewHead(workspace, record, headSha) {
+    if (await hasLocalCommit(workspace, headSha)) return { ok: true, detail: '' };
+    const platform = bucketOfRecord(record).provider.platform;
+    const number = record.number;
+    const headRef = typeof record.pull?.headRef === 'string' ? record.pull.headRef.trim() : '';
+    const candidates = [];
+    if (['github', 'forgejo', 'gitee', 'gitcode', 'atomgit'].includes(platform)) candidates.push(`refs/pull/${number}/head`);
+    if (headRef !== '') candidates.push(headRef);
+    if (['gitlab', 'codeup'].includes(platform)) candidates.push(`refs/merge-requests/${number}/head`);
+    if (!candidates.includes(`refs/pull/${number}/head`)) candidates.push(`refs/pull/${number}/head`);
+    if (!candidates.includes(`refs/merge-requests/${number}/head`)) candidates.push(`refs/merge-requests/${number}/head`);
+    candidates.push(headSha);
+    const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+    let detail = '';
+    for (const ref of candidates) {
+      const fetched = await runGitResult(workspace, ['fetch', '--no-tags', 'origin', ref], { timeout: 20000, env });
+      if (fetched.ok && await hasLocalCommit(workspace, headSha)) return { ok: true, detail: '' };
+      detail = fetched.ok ? `fetched ${ref} but ${headSha.slice(0, 8)} is still missing` : gitFailureDetail(fetched);
+      const lower = detail.toLowerCase();
+      if (!fetched.ok && (lower.includes('could not resolve host') || lower.includes('unable to access')
+        || lower.includes('authentication failed') || lower.includes('permission denied')
+        || lower.includes('could not read from remote repository'))) {
+        break;
+      }
+    }
+    return { ok: false, detail };
   }
 
   /**
@@ -1282,11 +1425,12 @@ export function apply(ctx, config) {
    * which may be on another branch and produces cross-version findings.
    */
   async function prepareReviewWorktree(record) {
-    const workspace = state.workspaceCwd;
+    const bucket = bucketOfRecord(record);
+    const workspace = bucket.workspaceCwd;
     const headSha = record.headSha ?? record.pull?.headSha ?? '';
     const unavailable = (message) => ({ cwd: null, note: '', isolated: false, message, cleanup: async () => {} });
     if (workspace === '') {
-      return unavailable('没有可用的本地工作区；请从已打开的工作区会话启动审查。');
+      return unavailable(`没有可用的本地工作区（${bucket.provider.repo}）；请从已打开的工作区会话启动审查。`);
     }
     if (headSha === '') {
       return unavailable('没有拿到 PR head SHA，无法创建隔离工作区。');
@@ -1298,11 +1442,18 @@ export function apply(ctx, config) {
       console.warn('[pr-review] 创建 PR head 工作区失败', error);
       return unavailable('无法创建临时工作区目录（tmpdir）。');
     }
-    const added = await runGitLong(workspace, ['worktree', 'add', '--detach', dir, headSha]);
-    if (added === null) {
+    const args = ['worktree', 'add', '--detach', dir, headSha];
+    let added = await runGitResult(workspace, args);
+    if (!added.ok) {
+      const fetched = await fetchReviewHead(workspace, record, headSha);
+      if (fetched.ok) added = await runGitResult(workspace, args);
+      else if (fetched.detail !== '') added = { ...added, stderr: added.stderr || fetched.detail };
+    }
+    if (!added.ok) {
       await rm(dir, { recursive: true, force: true });
-      console.warn(`[pr-review] 无法为 PR #${record.number} head ${headSha.slice(0, 8)} 创建 worktree`);
-      return unavailable('git worktree add 失败；请确认本地已拉取该 head 且 git 可用。');
+      const detail = gitFailureDetail(added);
+      console.warn(`[pr-review] 无法为 PR #${record.number} head ${headSha.slice(0, 8)} 在 ${workspace} 创建 worktree：${detail}`);
+      return unavailable(`无法在 ${workspace} 为 PR #${record.number} 创建 head 工作区（${headSha.slice(0, 8)}）：git worktree add 失败（${detail}）；请确认本地仓库已拉取该 head 且 git 可用。`);
     }
     // `git worktree add` 只检出源码：没有 node_modules 时 review_run_tests 每次都在启动
     // 阶段失败（Gwork 的 test-preflight 直接报 better-sqlite3 缺失），审查 Agent 失去
@@ -1345,7 +1496,7 @@ export function apply(ctx, config) {
 
   /** Fetch the PR head, changed files and parsed diff; shared by both review engines. */
   async function prepareReviewContext(record) {
-    const client = await ensureClient();
+    const client = await ensureClient(bucketOfRecord(record));
     const pull = await client.pullDetail(record.number);
     record.pull = pull;
     record.headSha = pull.headSha;
@@ -1409,7 +1560,8 @@ export function apply(ctx, config) {
     // runner so a same-round retry can reuse its analyses.
     const priorRun = record.run;
     record.run = null;
-    const previous = agentRuns.get(record.number);
+    const runKey = runKeyFor(record);
+    const previous = agentRuns.get(runKey);
     if (previous !== undefined) {
       try {
         await previous.cancel();
@@ -1417,7 +1569,7 @@ export function apply(ctx, config) {
         failAgentRun(record, error instanceof Error ? error.message : String(error), generation);
         return;
       }
-      if (agentRuns.get(record.number) === previous) agentRuns.delete(record.number);
+      if (agentRuns.get(runKey) === previous) agentRuns.delete(runKey);
     }
     if (record.reviewGeneration !== generation) return;
     try {
@@ -1462,16 +1614,16 @@ export function apply(ctx, config) {
             onAgent: (agent, sessionId) => {
               const bound = typeof sessionId === 'string' && sessionId !== '' ? sessionId : agentSessionId(agent);
               if (bound === '') return;
-              agentReviewBinding.set(bound, record.number);
+              agentReviewBinding.set(bound, { repoKey: record.repoKey ?? currentBucket().repoKey, number: record.number });
             },
             analyze: settings.autoAnalyze !== false,
             onChange: () => scheduleSave(),
           });
-          agentRuns.set(record.number, runner);
+          agentRuns.set(runKey, runner);
           await runner.start();
         } finally {
-          if (runner !== undefined && agentRuns.get(record.number) === runner) agentRuns.delete(record.number);
-          await stopTestRun(record.number);
+          if (runner !== undefined && agentRuns.get(runKey) === runner) agentRuns.delete(runKey);
+          await stopTestRun(runKey);
           if (record.reviewCwd === worktree.cwd) record.reviewCwd = null;
           await worktree.cleanup();
         }
@@ -1500,14 +1652,14 @@ export function apply(ctx, config) {
   /** Agent session id → PR number, so review_* calls from a runner cannot resolve another PR. */
   const agentReviewBinding = new Map();
 
-  /** PR number → the test process currently running for it; one at a time per PR. */
+  /** Process-local key → the test process currently running for it; one at a time per PR. */
   const activeTestRuns = new Map();
 
   /** Stop the PR's running test process and wait briefly for it to release the worktree. */
-  async function stopTestRun(number) {
-    const entry = activeTestRuns.get(number);
+  async function stopTestRun(key) {
+    const entry = activeTestRuns.get(key);
     if (entry === undefined) return;
-    activeTestRuns.delete(number);
+    activeTestRuns.delete(key);
     try {
       entry.abort();
     } catch {
@@ -1558,7 +1710,7 @@ export function apply(ctx, config) {
     const entry = filePath === '' ? null : (record.analyses.get(filePath) ?? null);
     const history = entry === null ? record.pullChat : entry.chat;
     const prompt = buildChatPrompt(
-      record.pull ?? { number, title: '', repo: provider.repo, platform: provider.platform },
+      record.pull ?? { number, title: '', repo: currentProvider().repo, platform: currentProvider().platform },
       file,
       record.findings,
       record.report,
@@ -1607,7 +1759,7 @@ export function apply(ctx, config) {
             res.end();
             return;
           }
-          await handler(req, res);
+          await withRequestBucket(req, () => handler(req, res));
         } catch (error) {
           console.warn('[pr-review]', error);
           sendError(res, 500, 'internal', error instanceof Error ? error.message : String(error));
@@ -1631,14 +1783,19 @@ export function apply(ctx, config) {
         });
         return;
       }
-      await activateRepo(resolveProviderConfig({
+      const nextProvider = resolveProviderConfig({
         ...settings,
         platform: info.platform,
         repo: info.repo,
         baseUrl: info.baseUrl,
-      }));
-      // Only a workspace whose origin matches the active repository may seed evidence lookups.
-      state.workspaceCwd = typeof info.cwd === 'string' && info.repo === provider.repo ? info.cwd : '';
+      });
+      const known = repoBuckets.has(bucketKeyOf(nextProvider));
+      const bucket = await ensureBucket(nextProvider);
+      lastActivatedBucket = bucket;
+      // The workspace directory is stored on this repository's own bucket, so another open
+      // workspace activating its repository cannot replace it.
+      bucket.workspaceCwd = typeof info.cwd === 'string' && info.repo === bucket.provider.repo ? info.cwd : '';
+      if (!known) void refreshPullsIn(bucket);
       sendJson(res, 200, {
         ok: true,
         supported: true,
@@ -1650,6 +1807,7 @@ export function apply(ctx, config) {
   route(`${PREFIX}/prs`, {
     GET: async (req, res) => {
       await ensureRepoFor(req);
+      const current = currentProvider();
       const reviews = {};
       for (const [number, record] of state.reviews) reviews[number] = reviewSummary(record);
       let modelLabel = '';
@@ -1662,9 +1820,9 @@ export function apply(ctx, config) {
       }
       sendJson(res, 200, {
         ok: true,
-        platform: provider.platform,
-        repo: provider.repo,
-        baseUrl: provider.baseUrl,
+        platform: current.platform,
+        repo: current.repo,
+        baseUrl: current.baseUrl,
         autoReview: settings.autoReview !== false,
         autoAnalyze: settings.autoAnalyze === true,
         autoDiagram: settings.autoDiagram !== false,
@@ -2084,7 +2242,7 @@ export function apply(ctx, config) {
 
   // ---------- review tools (the main conversation agent reads review data) ----------
 
-  /** Session → PR the reviewer currently has open in the right-side review panel. */
+  /** Session → { repoKey, number } the reviewer currently has open in the review panel. */
   const activeReviewBySession = new Map();
 
   /** The session id a tool call runs for, when the runtime exposes one. */
@@ -2095,25 +2253,48 @@ export function apply(ctx, config) {
     return typeof id === 'string' ? id : '';
   }
 
+  /** Resolve one `{ repoKey, number }` binding to its live record, across repository buckets. */
+  function recordFromBinding(binding) {
+    if (binding === null || binding === undefined || typeof binding !== 'object') return null;
+    const bucket = repoBuckets.get(binding.repoKey);
+    const record = bucket?.reviews.get(binding.number);
+    return record ?? null;
+  }
+
+  /** The record a session is bound to, whether as a review runner or as the panel's viewer. */
+  function boundRecordForAgent(agent) {
+    const sessionId = agentSessionId(agent);
+    if (sessionId === '') return null;
+    return recordFromBinding(agentReviewBinding.get(sessionId))
+      ?? recordFromBinding(activeReviewBySession.get(sessionId));
+  }
+
+  /** The repository bucket a tool call runs for: its bound record, its session cwd, or the last activation. */
+  function bucketForAgent(agent) {
+    const bound = boundRecordForAgent(agent);
+    if (bound !== null) return bucketOfRecord(bound);
+    const cwd = agent?.session?.cwd ?? agent?.cwd ?? '';
+    if (typeof cwd === 'string' && cwd !== '') {
+      const info = repoByCwd.get(cwd);
+      if (info?.supported === true) {
+        const bucket = repoBuckets.get(bucketKeyOf(info));
+        if (bucket !== undefined) return bucket;
+      }
+    }
+    return lastActivatedBucket ?? currentBucket();
+  }
+
   /** Resolve the record a tool call means: explicit number → session binding → newest review. */
   function resolveToolReview(agent, explicitNumber) {
     if (Number.isInteger(explicitNumber) && explicitNumber > 0) {
-      return state.reviews.get(explicitNumber) ?? null;
+      const scoped = state.reviews.get(explicitNumber);
+      if (scoped !== undefined) return scoped;
+      const boundRecord = boundRecordForAgent(agent);
+      if (boundRecord !== null && boundRecord.number === explicitNumber) return boundRecord;
+      return null;
     }
-    const sessionId = agentSessionId(agent);
-    if (sessionId !== '') {
-      // A review runner is bound to exactly one PR; never fall through to "latest".
-      const boundNumber = agentReviewBinding.get(sessionId);
-      if (Number.isInteger(boundNumber)) {
-        const boundRecord = state.reviews.get(boundNumber);
-        if (boundRecord !== undefined) return boundRecord;
-      }
-      const bound = activeReviewBySession.get(sessionId);
-      if (Number.isInteger(bound)) {
-        const boundRecord = state.reviews.get(bound);
-        if (boundRecord !== undefined) return boundRecord;
-      }
-    }
+    const boundRecord = boundRecordForAgent(agent);
+    if (boundRecord !== null) return boundRecord;
     if (state.reviews.size === 1) return [...state.reviews.values()][0];
     let latest = null;
     let latestAt = -1;
@@ -2201,7 +2382,7 @@ export function apply(ctx, config) {
     if (sessionId !== '' && record.run?.status === 'running' && record.run.agentSessionId === sessionId) return;
     if (sessionId !== '' && agentReviewBinding.has(sessionId)) {
       const bound = agentReviewBinding.get(sessionId);
-      if (bound !== record.number) {
+      if (bound?.number !== record.number || bound?.repoKey !== record.repoKey) {
         throw toolError(TOOL_ERROR.conflict, '该审查会话绑定的是其他 PR，不能运行本 PR 的测试；请使用绑定本 PR 的审查会话。');
       }
       throw toolError(TOOL_ERROR.conflict, '该审查会话已被新一轮替换或已结束，不能再运行测试；请使用当前审查会话。');
@@ -2256,7 +2437,7 @@ export function apply(ctx, config) {
     const coverage = toolCoverage(record);
     const lines = [
       '<review-context>',
-      `${provider.repo} · PR #${record.number} · ${record.pull?.title ?? ''}`,
+      `${bucketOfRecord(record).provider.repo} · PR #${record.number} · ${record.pull?.title ?? ''}`,
       `head ${String(record.headSha ?? record.pull?.headSha ?? '').slice(0, 8)} · 第 ${round} 轮 · 结论：${snapshot === null ? '尚未生成' : `${snapshot.verdict ?? verdictOf(record.findings) ?? ''}（v${snapshot.version ?? '?'}，${published ? '已发布' : '未发布'}）`}`,
       `覆盖率：已分析 ${coverage.analyzed ?? 0}/${coverage.total ?? (record.files ?? []).length} 个文件${staleOf(record) ? ' · 结论之后有新的改动' : ''}`,
     ];
@@ -2288,10 +2469,8 @@ export function apply(ctx, config) {
    */
   function reviewContextText(sessionId) {
     if (typeof sessionId !== 'string' || sessionId === '') return '';
-    const bound = activeReviewBySession.get(sessionId);
-    if (!Number.isInteger(bound)) return '';
-    const record = state.reviews.get(bound);
-    if (record === undefined || record === null) return '';
+    const record = recordFromBinding(activeReviewBySession.get(sessionId));
+    if (record === null) return '';
     try {
       return reviewSnapshotText(record, focusBySession.get(sessionId) ?? null);
     } catch (error) {
@@ -2322,7 +2501,8 @@ export function apply(ctx, config) {
         output: textOutput,
         async execute() {
           const prs = Array.isArray(state.prs) ? state.prs : [];
-          const lines = [`${provider.repo}（${provider.platform}）open PR：${prs.length} 个`];
+          const current = currentProvider();
+          const lines = [`${current.repo}（${current.platform}）open PR：${prs.length} 个`];
           for (const pr of prs) {
             const record = state.reviews.get(pr.number);
             const summary = record === undefined ? null : reviewSummary(record);
@@ -2471,7 +2651,7 @@ export function apply(ctx, config) {
           if (typeof current !== 'string' || current === '') {
             return toolText(['没有本轮 head，无法生成增量 diff。']);
           }
-          const cwd = record.reviewCwd || state.workspaceCwd;
+          const cwd = record.reviewCwd || bucketOfRecord(record).workspaceCwd;
           if (typeof cwd !== 'string' || cwd === '') {
             return toolText(['没有可用的本地工作区，无法生成增量 diff；请用 review_get_file 读当前 head。']);
           }
@@ -2709,7 +2889,8 @@ export function apply(ctx, config) {
           if (filter !== '' && resolved.command[0] === 'go') {
             throw toolError(TOOL_ERROR.invalidArgs, 'go test 不支持把 filter 作为位置参数；请不加 filter，或把过滤条件写进 testCommand。');
           }
-          if (activeTestRuns.has(record.number)) {
+          const testKey = runKeyFor(record);
+          if (activeTestRuns.has(testKey)) {
             throw toolError(TOOL_ERROR.conflict, '已有测试在运行，等它结束再试。');
           }
           const controller = new AbortController();
@@ -2726,13 +2907,13 @@ export function apply(ctx, config) {
             signal: controller.signal,
             spawn: typeof settings.testSpawn === 'function' ? settings.testSpawn : undefined,
           });
-          activeTestRuns.set(record.number, { abort: () => controller.abort(), done: run });
+          activeTestRuns.set(testKey, { abort: () => controller.abort(), done: run });
           let result;
           try {
             result = await run;
           } finally {
             exec.signal?.removeEventListener('abort', onExecAbort);
-            activeTestRuns.delete(record.number);
+            activeTestRuns.delete(testKey);
           }
           const outcome = result.timedOut ? '超时' : result.aborted ? '取消' : `exit ${result.exitCode ?? result.signal ?? '?'}`;
           const label = `${resolved.source === 'config' ? '配置' : '探测'}：${resolved.command.join(' ')}${filter === '' ? '' : ` ${filter}`} → ${outcome}`;
@@ -3334,8 +3515,16 @@ export function apply(ctx, config) {
     ownerCtx.effect(() => {
       const disposers = [];
       for (const definition of definitions) {
+        // Tool calls arrive outside any HTTP request: scope them to the bucket of the record
+        // the calling session is bound to, so review_* sees its own repository's state.
+        const wrapped = {
+          ...definition,
+          execute(args, exec) {
+            return bucketScope.run(bucketForAgent(exec?.agent), () => definition.execute(args, exec));
+          },
+        };
         try {
-          const dispose = toolsService.register(definition);
+          const dispose = toolsService.register(wrapped);
           if (typeof dispose === 'function') disposers.push(dispose);
         } catch (error) {
           console.warn(`[pr-review] 注册工具 ${definition.name} 失败`, error);
@@ -3410,6 +3599,7 @@ export function apply(ctx, config) {
   // the runtime-context snapshot follows the panel; see `pr-review: focus` above.
   route(`${PREFIX}/active`, {
     POST: async (req, res) => {
+      await ensureRepoFor(req);
       const text = await readBoundedBody(req);
       const body = text === null ? null : parseBody(text);
       const sessionId = typeof body?.sessionId === 'string' ? body.sessionId : '';
@@ -3420,7 +3610,7 @@ export function apply(ctx, config) {
       }
       const focus = focusOfBody(body);
       if (Number.isInteger(number) && number > 0) {
-        activeReviewBySession.set(sessionId, number);
+        activeReviewBySession.set(sessionId, { repoKey: currentBucket().repoKey, number });
         recordReviewFocus(sessionId, focus);
       } else {
         activeReviewBySession.delete(sessionId);
@@ -3433,6 +3623,7 @@ export function apply(ctx, config) {
   // View/file changes update the recorded focus; the host re-reads it on the next step.
   route(`${PREFIX}/focus`, {
     POST: async (req, res) => {
+      await ensureRepoFor(req);
       const text = await readBoundedBody(req);
       const body = text === null ? null : parseBody(text);
       const sessionId = typeof body?.sessionId === 'string' ? body.sessionId : '';
@@ -3443,7 +3634,7 @@ export function apply(ctx, config) {
       }
       // Focus is also a binding report: a late `/active` release must not leave the panel
       // invisible to the agent, so a focus event re-binds the session to the PR on screen.
-      activeReviewBySession.set(sessionId, number);
+      activeReviewBySession.set(sessionId, { repoKey: currentBucket().repoKey, number });
       recordReviewFocus(sessionId, focusOfBody(body));
       sendJson(res, 200, { ok: true, active: number });
     },
@@ -3451,25 +3642,29 @@ export function apply(ctx, config) {
 
   // ---------- lifecycle ----------
 
-  void loadCache().then(() => {
-    void refreshPulls();
-  });
+  initialBucket.loaded = loadCache(initialBucket);
+  void initialBucket.loaded.then(() => refreshPullsIn(initialBucket));
 
   const pollSeconds = Math.max(15, Number(settings.pollSeconds) || DEFAULTS.pollSeconds);
   ctx.effect(() => {
     const timer = setInterval(() => {
-      void refreshPulls();
+      for (const bucket of repoBuckets.values()) void refreshPullsIn(bucket);
     }, pollSeconds * 1000);
     return () => clearInterval(timer);
   }, `pr-review: poll every ${pollSeconds}s`);
 
   ctx.effect(() => () => {
-    if (state.saveTimer !== null) clearTimeout(state.saveTimer);
-    // Synchronous flush: teardown may be the last turn the event loop gets.
-    saveNowSync();
+    // Synchronous flush for every repository: teardown may be the last turn the event loop gets.
+    for (const bucket of repoBuckets.values()) {
+      if (bucket.saveTimer !== null) {
+        clearTimeout(bucket.saveTimer);
+        bucket.saveTimer = null;
+      }
+      saveNowSync(bucket);
+    }
   }, 'pr-review: flush cache on unload');
 
-  console.log(provider.repo === ''
+  console.log(initialProvider.repo === ''
     ? '[pr-review] ready: 未配置仓库，等待工作区会话从 git origin 识别（也可在插件配置中填写 baseUrl/repo）'
-    : `[pr-review] ready: ${provider.label} → ${provider.baseUrl}`);
+    : `[pr-review] ready: ${initialProvider.label} → ${initialProvider.baseUrl}`);
 }

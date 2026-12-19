@@ -1050,6 +1050,35 @@ test('/active binds the panel focus to the runtime-context snapshot', async () =
   }
 });
 
+test('/active and /focus bind each session to its own repository review', async () => {
+  const plugin = await setup();
+  try {
+    const otherRecord = legacyReview({
+      pull: { ...legacyReview().pull, number: 1, title: 'PR other', repo: 'other/proj', url: 'https://git.example/other/proj/pulls/1' },
+    });
+    await writeFile(
+      path.join(plugin.home, '.dsh', 'pr-review', 'forgejo-other__proj.json'),
+      JSON.stringify({ savedAt: 1, reviews: { 1: otherRecord } }),
+      'utf8',
+    );
+    const otherQuery = 'repo=other%2Fproj&platform=forgejo&baseUrl=https%3A%2F%2Fgit.example';
+    const ownQuery = 'repo=acme%2Fdemo&platform=forgejo&baseUrl=https%3A%2F%2Fgit.example';
+    const boundOther = await plugin.call(`/pr-review-api/active?${otherQuery}`, 'POST', { sessionId: 'session-other', number: 1 });
+    assert.equal(boundOther.json.active, 1);
+    const boundOwn = await plugin.call(`/pr-review-api/focus?${ownQuery}`, 'POST', { sessionId: 'session-own', number: 1 });
+    assert.equal(boundOwn.json.active, 1);
+    const otherText = plugin.promptContext('session-other');
+    const ownText = plugin.promptContext('session-own');
+    assert.match(otherText, /other\/proj · PR #1 · PR other/);
+    assert.match(ownText, /acme\/demo · PR #1 · PR 标题/);
+    await plugin.call(`/pr-review-api/active?${otherQuery}`, 'POST', { sessionId: 'session-other' });
+    assert.equal(plugin.promptContext('session-other'), '');
+    assert.match(plugin.promptContext('session-own'), /acme\/demo · PR #1/);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
 test('/focus makes the snapshot follow the panel', async () => {
   const plugin = await setup();
   try {
@@ -2063,18 +2092,32 @@ function llmTriageThenVerify(triage, verify) {
 // ---------- agent engine (plugin level) ----------
 
 /** A real git workspace whose HEAD is the PR head, so the runner can create a worktree. */
-async function makeGitWorkspace() {
+async function makeGitWorkspace(repo = 'acme/demo') {
   const dir = await mkdtemp(path.join(tmpdir(), 'dsh-pr-review-ws-'));
   await execFileAsync('git', ['init', '-q', dir]);
   await execFileAsync('git', ['-C', dir, 'config', 'user.email', 'test@example.com']);
   await execFileAsync('git', ['-C', dir, 'config', 'user.name', 'Test']);
-  await execFileAsync('git', ['-C', dir, 'remote', 'add', 'origin', 'https://git.example/acme/demo.git']);
+  await execFileAsync('git', ['-C', dir, 'remote', 'add', 'origin', `https://git.example/${repo}.git`]);
   await mkdir(path.join(dir, 'src'), { recursive: true });
   await writeFile(path.join(dir, 'src', 'a.js'), 'const value = 1;\n', 'utf8');
   await execFileAsync('git', ['-C', dir, 'add', '.']);
-  await execFileAsync('git', ['-C', dir, 'commit', '-qm', 'head']);
+  await execFileAsync('git', ['-C', dir, 'commit', '-qm', `head ${repo}`]);
   const { stdout } = await execFileAsync('git', ['-C', dir, 'rev-parse', 'HEAD']);
-  return { dir, headSha: stdout.trim() };
+  return { dir, headSha: stdout.trim(), repo };
+}
+
+/** A bare repository at <root>/<repo>.git, addressable as file://<root>/ for git url.<base>.insteadOf. */
+async function makeBareRemote(repo = 'acme/demo') {
+  const root = await mkdtemp(path.join(tmpdir(), 'dsh-pr-review-remote-'));
+  const dir = path.join(root, `${repo}.git`);
+  await mkdir(path.dirname(dir), { recursive: true });
+  await execFileAsync('git', ['init', '-q', '--bare', dir]);
+  return { root, dir, repo };
+}
+
+/** Route https://git.example/... fetches to a local bare remote without touching the network. */
+async function mapRemoteToLocal(dir, remote) {
+  await execFileAsync('git', ['-C', dir, 'config', `url.file://${remote.root}/.insteadOf`, 'https://git.example/']);
 }
 
 function agentFetch(headSha) {
@@ -2319,6 +2362,174 @@ test('agent engine fails closed when the PR head worktree cannot be created', as
     assert.equal(plugin.agentState.followups.length, 0);
   } finally {
     await plugin.dispose();
+  }
+});
+
+test('review worktree stays on its own repository workspace when another workspace activates', async () => {
+  const own = await makeGitWorkspace();
+  const other = await makeGitWorkspace('other/proj');
+  let pluginRef = null;
+  let switched = false;
+  const base = agentFetch(own.headSha);
+  const plugin = await setup({
+    fetch: async (url) => {
+      // Another window's panel polling /context must not hijack this review's workspace.
+      if (!switched && /\/pulls\/1(?:\?.*)?$/.test(String(url))) {
+        switched = true;
+        const context = await pluginRef.call(`/pr-review-api/context?cwd=${encodeURIComponent(other.dir)}`);
+        assert.equal(context.json.supported, true);
+      }
+      return base(url);
+    },
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+    },
+  });
+  pluginRef = plugin;
+  try {
+    const context = await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(own.dir)}`);
+    assert.equal(context.json.supported, true);
+    const started = await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
+    assert.equal(started.json.started, true);
+    const done = await plugin.waitFor(1, (review) => review.status !== 'reviewing', 8000);
+    assert.equal(done.status, 'done', JSON.stringify(done.run));
+    assert.equal(done.run.headIsolated, true);
+    assert.equal(switched, true);
+  } finally {
+    await plugin.dispose();
+    await rm(own.dir, { recursive: true, force: true });
+    await rm(other.dir, { recursive: true, force: true });
+  }
+});
+
+test('an in-flight review keeps writing back after another repository activates', async () => {
+  const own = await makeGitWorkspace();
+  const other = await makeGitWorkspace('other/proj');
+  let pluginRef = null;
+  const plugin = await setup({
+    fetch: agentFetch(own.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      const context = await pluginRef.call(`/pr-review-api/context?cwd=${encodeURIComponent(other.dir)}`);
+      assert.equal(context.json.supported, true);
+      await writeReportAndConclusion(executeTool, agent);
+    },
+  });
+  pluginRef = plugin;
+  try {
+    const context = await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(own.dir)}`);
+    assert.equal(context.json.supported, true);
+    const started = await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
+    assert.equal(started.json.started, true);
+    const done = await plugin.waitFor(1, (review) => review.status !== 'reviewing', 8000);
+    assert.equal(done.status, 'done', JSON.stringify(done.run));
+    assert.equal(done.report.summary, 'Agent 报告');
+    assert.equal(done.conclusion.summary, 'Agent 结论');
+  } finally {
+    await plugin.dispose();
+    await rm(own.dir, { recursive: true, force: true });
+    await rm(other.dir, { recursive: true, force: true });
+  }
+});
+
+test('one repository activating does not write another repository records into its cache', async () => {
+  const own = await makeGitWorkspace();
+  const other = await makeGitWorkspace('other/proj');
+  const plugin = await setup({
+    fetch: agentFetch(own.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await delay(250);
+      await writeReportAndConclusion(executeTool, agent);
+    },
+  });
+  try {
+    await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(own.dir)}`);
+    const started = await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
+    assert.equal(started.json.started, true);
+    await plugin.call('/pr-review-api/prs?repo=other%2Fproj&platform=forgejo&baseUrl=https%3A%2F%2Fgit.example');
+    const done = await plugin.waitFor(1, (review) => review.status !== 'reviewing', 8000);
+    assert.equal(done.status, 'done', JSON.stringify(done.run));
+    await delay(1200);
+    const otherPath = path.join(plugin.home, '.dsh', 'pr-review', 'forgejo-other__proj.json');
+    let otherText = '';
+    try {
+      otherText = await readFile(otherPath, 'utf8');
+    } catch {
+      otherText = '';
+    }
+    assert.ok(!otherText.includes('Agent 报告'), 'other repository cache must not receive acme/demo reviews');
+    const ownData = JSON.parse(await readFile(path.join(plugin.home, '.dsh', 'pr-review', CACHE_SLUG), 'utf8'));
+    assert.equal(ownData.reviews?.['1']?.report?.summary, 'Agent 报告');
+  } finally {
+    await plugin.dispose();
+    await rm(own.dir, { recursive: true, force: true });
+    await rm(other.dir, { recursive: true, force: true });
+  }
+});
+
+test('worktree creation failure reports the workspace path and the git reason', async () => {
+  const workspace = await makeGitWorkspace();
+  const remote = await makeBareRemote();
+  const missing = '0123456789abcdef0123456789abcdef01234567';
+  const plugin = await setup({
+    fetch: agentFetch(missing),
+    onAgentFollowup: async () => {
+      throw new Error('the agent must not start without an isolated head worktree');
+    },
+  });
+  try {
+    const context = await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
+    assert.equal(context.json.supported, true);
+    await mapRemoteToLocal(workspace.dir, remote);
+    const started = await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
+    assert.equal(started.json.started, true);
+    const failed = await plugin.waitFor(1, (review) => review.status !== 'reviewing', 15000);
+    assert.equal(failed.status, 'error');
+    assert.ok(failed.error.includes(workspace.dir), `error names the workspace: ${failed.error}`);
+    assert.ok(failed.error.includes(missing.slice(0, 8)), `error names the head: ${failed.error}`);
+    assert.match(failed.error, /worktree/i);
+    assert.ok(!/请确认本地已拉取该 head 且 git 可用。$/.test(failed.error), 'error carries git detail');
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+    await rm(remote.root, { recursive: true, force: true });
+  }
+});
+
+test('review fetches a PR head that is missing locally before creating the worktree', async () => {
+  const remote = await makeBareRemote();
+  const seed = await makeGitWorkspace();
+  await execFileAsync('git', ['-C', seed.dir, 'remote', 'set-url', 'origin', `file://${remote.dir}`]);
+  await execFileAsync('git', ['-C', seed.dir, 'checkout', '-qb', 'feature']);
+  await writeFile(path.join(seed.dir, 'src', 'b.js'), 'export const b = 2;\n', 'utf8');
+  await execFileAsync('git', ['-C', seed.dir, 'add', '.']);
+  await execFileAsync('git', ['-C', seed.dir, 'commit', '-qm', 'feature head']);
+  const headSha = (await execFileAsync('git', ['-C', seed.dir, 'rev-parse', 'HEAD'])).stdout.trim();
+  await execFileAsync('git', ['-C', seed.dir, 'push', '-q', 'origin', 'feature']);
+
+  const workspace = await makeGitWorkspace();
+  const plugin = await setup({
+    fetch: agentFetch(headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+    },
+  });
+  try {
+    const context = await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
+    assert.equal(context.json.supported, true);
+    await mapRemoteToLocal(workspace.dir, remote);
+    const started = await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
+    assert.equal(started.json.started, true);
+    const done = await plugin.waitFor(1, (review) => review.status !== 'reviewing', 15000);
+    assert.equal(done.status, 'done', JSON.stringify(done.run));
+    assert.equal(done.run.headIsolated, true);
+    // The missing head object was fetched into the workspace repository.
+    const objectType = (await execFileAsync('git', ['-C', workspace.dir, 'cat-file', '-t', headSha])).stdout.trim();
+    assert.equal(objectType, 'commit');
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+    await rm(seed.dir, { recursive: true, force: true });
+    await rm(remote.root, { recursive: true, force: true });
   }
 });
 
