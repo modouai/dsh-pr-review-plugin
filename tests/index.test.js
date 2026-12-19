@@ -2495,6 +2495,65 @@ test('worktree creation failure reports the workspace path and the git reason', 
   }
 });
 
+test('a GitLab workspace and its panel requests share one repository bucket', async () => {
+  const workspace = await makeGitWorkspace();
+  await execFileAsync('git', ['-C', workspace.dir, 'remote', 'set-url', 'origin', 'https://gitlab.com/acme/demo.git']);
+  const remote = await makeBareRemote();
+  const missing = '0123456789abcdef0123456789abcdef01234567';
+  const plugin = await setup({
+    fetch: async (url) => {
+      const target = String(url);
+      if (/\/merge_requests\/1$/.test(target)) {
+        return jsonResponse(200, {
+          iid: 1,
+          title: 'GL PR',
+          description: '',
+          author: { username: 'dev' },
+          state: 'opened',
+          source_branch: 'feature',
+          target_branch: 'main',
+          diff_refs: { head_sha: missing, base_sha: 'base' },
+          web_url: '',
+        });
+      }
+      if (target.includes('/merge_requests?state=opened')) return jsonResponse(200, []);
+      if (target.includes('/diffs')) return jsonResponse(200, []);
+      throw new Error(`unexpected fetch in test: ${target}`);
+    },
+    onAgentFollowup: async () => {
+      throw new Error('the agent must not start without an isolated head worktree');
+    },
+  });
+  try {
+    const context = await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
+    assert.equal(context.json.supported, true);
+    assert.equal(context.json.repo.platform, 'gitlab');
+    await execFileAsync('git', ['-C', workspace.dir, 'config', `url.file://${remote.root}/.insteadOf`, 'https://gitlab.com/']);
+    const query = 'repo=acme%2Fdemo&platform=gitlab&baseUrl=https%3A%2F%2Fgitlab.com';
+    const prs = await plugin.call(`/pr-review-api/prs?${query}`);
+    assert.equal(prs.status, 200);
+    assert.equal(prs.json.platform, 'gitlab');
+    const started = await plugin.call(`/pr-review-api/review?${query}`, 'POST', { number: 1, force: true });
+    assert.equal(started.json.started, true);
+    let failed = null;
+    for (let attempt = 0; attempt < 300; attempt += 1) {
+      const current = await plugin.call(`/pr-review-api/review?${query}&number=1`);
+      if (current.json.review !== null && current.json.review.status !== 'reviewing') {
+        failed = current.json.review;
+        break;
+      }
+      await delay(20);
+    }
+    assert.ok(failed !== null, 'review reached a terminal state');
+    assert.equal(failed.status, 'error');
+    assert.ok(failed.error.includes(workspace.dir), `panel request uses the workspace recorded by /context: ${failed.error}`);
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+    await rm(remote.root, { recursive: true, force: true });
+  }
+});
+
 test('review fetches a PR head that is missing locally before creating the worktree', async () => {
   const remote = await makeBareRemote();
   const seed = await makeGitWorkspace();

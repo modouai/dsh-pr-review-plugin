@@ -1014,7 +1014,7 @@ export function apply(ctx, config) {
       : (url.searchParams.get('baseUrl') ?? settings.baseUrl);
     return resolveProviderConfig({
       ...settings,
-      platform: platform === 'github' ? 'github' : 'forgejo',
+      platform,
       repo,
       baseUrl,
     });
