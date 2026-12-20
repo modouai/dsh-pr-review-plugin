@@ -4035,6 +4035,10 @@ test('top bar renders a settings gear that opens the settings dialog', () => {
     (node) => node.type === 'button' && node.props['aria-label'] === '设置',
   );
   assert.ok(gear, 'settings gear missing');
+  assert.ok(
+    view.html.indexOf('aria-label="设置"') < view.html.indexOf('prr-select'),
+    'settings gear sits first in the top bar',
+  );
   gear.props.onClick();
   assert.equal(opened, 1);
 });

@@ -387,6 +387,16 @@ window.__ModuleLoader__.load({
         return h(
           'div',
           { className: 'prr-top' },
+          typeof onSettings === 'function'
+            ? h(Btn, {
+                icon: h(SettingsIcon),
+                iconOnly: true,
+                ariaLabel: t('settings'),
+                title: t('settings'),
+                small: true,
+                onClick: onSettings,
+              })
+            : null,
           showTitle === false ? null : h('span', { className: 'prr-title' }, t('title')),
           h(
             'select',
@@ -411,16 +421,6 @@ window.__ModuleLoader__.load({
             disabled: listBusy === true,
             onClick: onRefresh,
           }),
-          typeof onSettings === 'function'
-            ? h(Btn, {
-                icon: h(SettingsIcon),
-                iconOnly: true,
-                ariaLabel: t('settings'),
-                title: t('settings'),
-                small: true,
-                onClick: onSettings,
-              })
-            : null,
           showRounds === true
             ? h(RoundPills, {
                 rounds,
