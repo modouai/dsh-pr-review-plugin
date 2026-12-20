@@ -378,7 +378,7 @@ export function createReviewRunner({ ctx, settings, record, selection, cwd, anal
       const reasoningEffort = await resolveAgentEffort(ctx, selection, settings.reasoningEffort);
       handle = await service.create({
         sessionId: randomUUID(),
-        meta: { cwd, agentPreset: settings.reviewAgentPreset ?? 'pr-review-readonly' },
+        meta: { cwd, agentPreset: settings.reviewAgentPreset || 'pr-review-readonly' },
         agentOptions: {
           provider: selection.provider,
           model: selection.model,
@@ -390,7 +390,7 @@ export function createReviewRunner({ ctx, settings, record, selection, cwd, anal
         setup: async (agentCtx) => {
           const presets = typeof ctx?.get === 'function' ? ctx.get('agentPresets') : undefined;
           if (presets !== undefined && presets !== null && typeof presets.mount === 'function') {
-            await presets.mount(agentCtx, settings.reviewAgentPreset ?? 'pr-review-readonly');
+            await presets.mount(agentCtx, settings.reviewAgentPreset || 'pr-review-readonly');
           }
           restrictAgentTools(agentCtx);
           registerReadOnlyPrompt(agentCtx);

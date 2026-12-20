@@ -4558,6 +4558,8 @@ test('settings route rejects unknown, forbidden and invalid values without touch
       [`/pr-review-api/settings${query}`, { scope: 'project', overrides: { pollSeconds: 5 } }],
       ['/pr-review-api/settings', { scope: 'global', overrides: { pollSeconds: null } }],
       ['/pr-review-api/settings', { scope: 'global', overrides: { testCommand: [null] } }],
+      ['/pr-review-api/settings', { scope: 'global', overrides: { pollSeconds: Number.MAX_VALUE } }],
+      ['/pr-review-api/settings', { scope: 'global', overrides: { testTimeoutMs: Number.POSITIVE_INFINITY } }],
       [`/pr-review-api/settings${query}`, { scope: 'other', overrides: {} }],
       ['/pr-review-api/settings', { scope: 'project', overrides: { autoReview: false } }],
     ];
@@ -4785,7 +4787,57 @@ test('project baseUrl change clears cached PRs after identity change', async () 
   }
 });
 
-/** Full coverage for the two files agentFetch() reports, then report and conclusion. */
+test('project baseUrl identity change clears reviews and overwrites the cache', async () => {
+  const plugin = await setup();
+  const query = '?repo=acme/demo&platform=forgejo&baseUrl=https%3A%2F%2Fgit.example';
+  try {
+    const before = await plugin.call(`/pr-review-api/prs${query}`);
+    assert.ok(before.json.reviews['1'], 'legacy review loaded before identity change');
+    const saved = await plugin.call(`/pr-review-api/settings${query}`, 'POST', {
+      scope: 'project',
+      overrides: { baseUrl: 'https://other.example' },
+    });
+    assert.equal(saved.status, 200);
+    const review = await plugin.call(`/pr-review-api/review?number=1&repo=acme/demo&platform=forgejo&baseUrl=https%3A%2F%2Fgit.example`);
+    assert.equal(review.status, 200);
+    assert.equal(review.json.review, null);
+    const after = await plugin.call(`/pr-review-api/prs${query}`);
+    assert.equal(after.json.baseUrl, 'https://other.example');
+    assert.deepEqual(after.json.reviews, {});
+
+    let cached = null;
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      cached = JSON.parse(await readFile(path.join(plugin.home, '.dsh', 'pr-review', CACHE_SLUG), 'utf8'));
+      if (Object.keys(cached.reviews).length === 0) break;
+      await delay(10);
+    }
+    assert.deepEqual(cached.reviews, {});
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('codeup effective organizationId reflects the provider-derived value and project override', async () => {
+  const plugin = await setup({
+    settings: {
+      projects: { 'codeup:acme/demo': { organizationId: 'custom' } },
+    },
+  });
+  try {
+    const three = await plugin.call(
+      '/pr-review-api/settings?repo=acme/group/demo&platform=codeup&baseUrl=https%3A%2F%2Fopenapi-rdc.aliyuncs.com',
+    );
+    assert.equal(three.status, 200);
+    assert.equal(three.json.project.effective.organizationId, 'acme');
+    const two = await plugin.call(
+      '/pr-review-api/settings?repo=acme/demo&platform=codeup&baseUrl=https%3A%2F%2Fopenapi-rdc.aliyuncs.com',
+    );
+    assert.equal(two.status, 200);
+    assert.equal(two.json.project.effective.organizationId, 'custom');
+  } finally {
+    await plugin.dispose();
+  }
+});
 async function writeCompleteReview(executeTool, agent) {
   for (const file of ['src/a.js', 'src/b.js']) {
     await executeTool('review_update_analysis', {

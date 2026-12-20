@@ -685,7 +685,13 @@ export function apply(ctx, config) {
     try {
       const validated = Config(candidate);
       const clean = {};
-      for (const key of Object.keys(candidate)) clean[key] = validated[key];
+      for (const key of Object.keys(candidate)) {
+        const value = validated[key];
+        if (typeof value === 'number' && !Number.isFinite(value)) {
+          throw new Error(`不支持的设置值：${key}`);
+        }
+        clean[key] = value;
+      }
       return clean;
     } catch (error) {
       console.warn('[pr-review] 设置覆盖含非法值，已忽略', error);
@@ -726,6 +732,7 @@ export function apply(ctx, config) {
       prs: [],
       prsTruncated: false,
       reviews: new Map(),
+      refreshGeneration: 0,
       lastPollAt: 0,
       lastPollError: null,
       tokenMissing: false,
@@ -783,6 +790,11 @@ export function apply(ctx, config) {
       repo: bucket.provider.repo,
       baseUrl: bucket.provider.baseUrl,
     };
+    if (bucket.provider.platform === 'codeup'
+      && typeof bucket.provider.organizationId === 'string'
+      && bucket.provider.organizationId !== '') {
+      bucket.settings.organizationId = bucket.provider.organizationId;
+    }
     return bucket.settings;
   }
 
@@ -807,6 +819,12 @@ export function apply(ctx, config) {
     bucket.lastPollError = null;
     bucket.prs = [];
     bucket.prsTruncated = false;
+    bucket.reviews = new Map();
+    bucket.lastPollAt = 0;
+    bucket.persisted = false;
+    bucket.cacheError = '';
+    bucket.refreshGeneration = (bucket.refreshGeneration ?? 0) + 1;
+    scheduleSave(bucket);
   }
 
   /** Retarget the workspace-less initial bucket after a global platform/repo change. */
@@ -1273,13 +1291,15 @@ export function apply(ctx, config) {
   }
 
   function scheduleBucketPoll(bucket) {
+    if (bucket.retired === true) return;
     clearPollTimer(bucket);
-    const seconds = Math.max(15, Number(bucket.settings?.pollSeconds) || DEFAULTS.pollSeconds);
+    const maxSeconds = Math.floor(2147483647 / 1000);
+    const seconds = Math.min(maxSeconds, Math.max(15, Number(bucket.settings?.pollSeconds) || DEFAULTS.pollSeconds));
     const timer = setTimeout(() => {
       if (pollTimers.get(bucket) !== timer) return;
       pollTimers.delete(bucket);
       void refreshPullsIn(bucket);
-      if (pollActive) scheduleBucketPoll(bucket);
+      if (pollActive && bucket.retired !== true) scheduleBucketPoll(bucket);
     }, seconds * 1000);
     pollTimers.set(bucket, timer);
   }
@@ -1407,11 +1427,14 @@ export function apply(ctx, config) {
     // No configured repository yet: workspace sessions activate one from their git origin.
     if (state.provider.repo === '' || state.provider.baseUrl === '') return;
     state.pollRunning = true;
+    const bucket = currentBucket();
+    const generation = bucket.refreshGeneration ?? 0;
     try {
       const client = await ensureClient();
       // The provider asks for one extra entry: a full page means older PRs were cut off,
       // and the panel says so instead of silently hiding them.
       const fetched = await client.listOpenPulls();
+      if (bucket.retired === true || (bucket.refreshGeneration ?? 0) !== generation) return;
       const prs = fetched.slice(0, MAX_LISTED_PRS);
       state.prs = prs;
       state.prsTruncated = fetched.length > MAX_LISTED_PRS;
@@ -2116,6 +2139,7 @@ export function apply(ctx, config) {
       if (!allowed.includes(key)) throw new Error(`不支持的设置字段：${key}`);
       const value = overrides[key];
       if (value === null) throw new Error(`不支持的设置值：${key}`);
+      if (typeof value === 'number' && !Number.isFinite(value)) throw new Error(`不支持的设置值：${key}`);
       if (key === 'testCommand'
         && (!Array.isArray(value) || value.some((item) => typeof item !== 'string' || item.trim() === ''))) {
         throw new Error('testCommand 必须是字符串数组');
@@ -2127,8 +2151,16 @@ export function apply(ctx, config) {
       ...overrides,
     };
     const validated = Config(merged);
+    for (const [key, value] of Object.entries(validated)) {
+      if (typeof value === 'number' && !Number.isFinite(value)) throw new Error(`不支持的设置值：${key}`);
+    }
     const normalized = {};
-    for (const key of Object.keys(overrides)) normalized[key] = validated[key];
+    for (const key of Object.keys(overrides)) {
+      if (key === 'pollSeconds' && typeof validated[key] === 'number' && validated[key] > 2147483) {
+        throw new Error('pollSeconds 过大');
+      }
+      normalized[key] = validated[key];
+    }
     return normalized;
   }
 
@@ -2196,10 +2228,10 @@ export function apply(ctx, config) {
             baseUrl: baseSettings.baseUrl,
           }));
       const identityChanged = providerIdentity(bucket.provider) !== providerIdentity(nextProvider);
-      if (identityChanged) resetBucketForIdentityChange(bucket);
       const baseUrlChanged = bucket.provider.baseUrl !== nextProvider.baseUrl;
       bucket.provider = nextProvider;
       if (baseUrlChanged) bucket.cachePath = cacheFile(nextProvider);
+      if (identityChanged) resetBucketForIdentityChange(bucket);
       ensureBucketSettings(bucket);
       if (pollActive && (identityChanged || previousPollSeconds !== bucket.settings?.pollSeconds)) {
         scheduleBucketPoll(bucket);
@@ -2481,12 +2513,12 @@ export function apply(ctx, config) {
   /** After a complete round, publish the fresh conclusion when the project enables autoPublish. */
   async function maybeAutoPublish(record, generation) {
     const bucket = bucketOfRecord(record);
-    if (bucket.retired === true) return;
+    if (bucket.retired === true || bucket.reviews.get(record.number) !== record) return;
     const startRound = record.round ?? 1;
     const startEntry = currentRoundEntry(record);
     try {
       await bucketScope.run(bucket, async () => {
-        if (bucket.retired === true) return;
+        if (bucket.retired === true || bucket.reviews.get(record.number) !== record) return;
         if (currentSettings().autoPublish !== true) return;
         if (record.status !== 'done') return;
         const snapshot = latestSnapshotOf(record);
