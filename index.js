@@ -1149,7 +1149,9 @@ export function apply(ctx, config) {
       finishedAt: saved.finishedAt ?? 0,
       headSha: saved.status === 'error' ? '' : (saved.headSha ?? ''),
       error: saved.status === 'reviewing' ? '应用重启，上一轮审查中断。' : (saved.error ?? null),
-      autoPublishError: typeof saved.autoPublishError === 'string' && saved.autoPublishError !== '' ? saved.autoPublishError : null,
+      autoPublishError: saved.status === 'reviewing'
+        ? null
+        : (typeof saved.autoPublishError === 'string' && saved.autoPublishError !== '' ? saved.autoPublishError : null),
       pull: saved.pull ?? null,
       files: Array.isArray(saved.files) ? saved.files : [],
       filesTruncated: saved.filesTruncated === true,
@@ -1560,6 +1562,7 @@ export function apply(ctx, config) {
       record.startedAt = now;
       record.finishedAt = 0;
       record.error = null;
+      record.autoPublishError = null;
       // Both caches are keyed by path only; a new head (or a retry after new commits)
       // must fetch again or the analysis would read the previous head's code.
       record.diffFiles = undefined;
@@ -1895,7 +1898,13 @@ export function apply(ctx, config) {
     record.finishedAt = Date.now();
     currentRoundEntry(record).finishedAt = record.finishedAt;
     scheduleSave();
-    if (record.status === 'done') await maybeAutoPublish(record);
+    if (record.status === 'done') {
+      try {
+        await maybeAutoPublish(record, generation);
+      } catch (error) {
+        console.warn(`[pr-review] PR #${record.number} 自动发布流程异常`, error);
+      }
+    }
   }
 
   /** PR number → active agent review runner (one per PR). */
@@ -2441,53 +2450,74 @@ export function apply(ctx, config) {
       selection: { total: nonHidden.length, included: selected.length },
     });
     record.publishing = true;
+    const targetEntry = currentRoundEntry(record);
+    const targetRound = record.round ?? 1;
     try {
       const client = await ensureClient();
       const result = await client.createComment(record.number, markdown);
       const entry = {
         id: result.id,
         url: typeof result.url === 'string' ? result.url : '',
-        round,
+        round: targetRound,
         snapshotVersion: versionNumber,
         includeIds: includeIds === null ? null : [...includeIds],
         publishedAt: Date.now(),
         itemCount: selected.length,
       };
-      record.comment = { id: result.id, url: entry.url, publishedAt: entry.publishedAt };
-      currentRoundEntry(record).published.push(entry);
-      setCurrentRoundFeedback(record, null);
-      record.autoPublishError = null;
+      const created = { id: result.id, url: entry.url, publishedAt: entry.publishedAt };
+      targetEntry.published.push(entry);
+      if (currentRoundEntry(record) === targetEntry) {
+        record.comment = created;
+        setCurrentRoundFeedback(record, null);
+        record.autoPublishError = null;
+      }
       scheduleSave();
-      return { comment: record.comment, published: allPublished(record) };
+      return { comment: created, published: allPublished(record) };
     } finally {
       record.publishing = false;
     }
   }
 
   /** After a complete round, publish the fresh conclusion when the project enables autoPublish. */
-  async function maybeAutoPublish(record) {
+  async function maybeAutoPublish(record, generation) {
     const bucket = bucketOfRecord(record);
-    await bucketScope.run(bucket, async () => {
-      if (currentSettings().autoPublish !== true) return;
-      if (record.status !== 'done') return;
-      const snapshot = latestSnapshotOf(record);
-      if (snapshot === null) return;
-      const round = record.round ?? 1;
-      const versionNumber = Number(snapshot.version) || 0;
-      const already = allPublished(record)
-        .some((entry) => (entry.round ?? 1) === round && (Number(entry.snapshotVersion) || 0) === versionNumber);
-      if (already) return;
-      if (record.publishing === true) return;
-      try {
-        await publishReviewComment(record, { includeIds: null, force: false });
-      } catch (error) {
-        const code = typeof error?.code === 'string' ? error.code : '';
-        if (code === 'already-published' || code === 'publishing') return;
-        record.autoPublishError = error instanceof Error ? error.message : String(error);
-        scheduleSave();
-        console.warn(`[pr-review] PR #${record.number} 自动发布评论失败`, error);
-      }
-    });
+    if (bucket.retired === true) return;
+    const startRound = record.round ?? 1;
+    const startEntry = currentRoundEntry(record);
+    try {
+      await bucketScope.run(bucket, async () => {
+        if (bucket.retired === true) return;
+        if (currentSettings().autoPublish !== true) return;
+        if (record.status !== 'done') return;
+        const snapshot = latestSnapshotOf(record);
+        if (snapshot === null) return;
+        const round = record.round ?? 1;
+        const versionNumber = Number(snapshot.version) || 0;
+        const already = allPublished(record)
+          .some((entry) => (entry.round ?? 1) === round && (Number(entry.snapshotVersion) || 0) === versionNumber);
+        if (already) return;
+        if (record.publishing === true) return;
+        try {
+          await publishReviewComment(record, { includeIds: null, force: false });
+        } catch (error) {
+          const code = typeof error?.code === 'string' ? error.code : '';
+          if (code === 'already-published' || code === 'publishing') return;
+          const ownsRecord = (generation === undefined || record.reviewGeneration === generation)
+            && (record.round ?? 1) === startRound
+            && currentRoundEntry(record) === startEntry;
+          const message = error instanceof Error && error.message !== ''
+            ? error.message
+            : (typeof error === 'string' && error !== '' ? error : '自动发布评论失败');
+          if (ownsRecord) {
+            record.autoPublishError = message;
+            scheduleSave();
+          }
+          console.warn(`[pr-review] PR #${record.number} 自动发布评论失败`, error);
+        }
+      });
+    } catch (error) {
+      console.warn(`[pr-review] PR #${record.number} 自动发布流程异常`, error);
+    }
   }
 
   /** PR page and published-comment links for the "open on the platform" actions. */

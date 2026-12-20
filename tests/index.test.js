@@ -4785,10 +4785,25 @@ test('project baseUrl change clears cached PRs after identity change', async () 
   }
 });
 
+/** Full coverage for the two files agentFetch() reports, then report and conclusion. */
+async function writeCompleteReview(executeTool, agent) {
+  for (const file of ['src/a.js', 'src/b.js']) {
+    await executeTool('review_update_analysis', {
+      path: file,
+      revision: revisionOf(await executeTool('review_get', {}, agent)),
+      summary: '分析完成',
+      findings: [],
+    }, agent);
+  }
+  await writeReportAndConclusion(executeTool, agent);
+}
+
 test('autoPublish publishes the conclusion once a round finishes done', async () => {
   const workspace = await makeGitWorkspace();
+  let commentPosts = 0;
   const fetchWithComments = (url, init) => {
     if (String(url).includes('/issues/1/comments') && init?.method === 'POST') {
+      commentPosts += 1;
       return jsonResponse(201, { id: 901, html_url: 'https://git.example/comment/901' });
     }
     return agentFetch(workspace.headSha)(url, init);
@@ -4798,15 +4813,7 @@ test('autoPublish publishes the conclusion once a round finishes done', async ()
     skipLoadedCheck: true,
     fetch: fetchWithComments,
     onAgentFollowup: async ({ agent, executeTool }) => {
-      for (const file of ['src/a.js', 'src/b.js']) {
-        await executeTool('review_update_analysis', {
-          path: file,
-          revision: revisionOf(await executeTool('review_get', {}, agent)),
-          summary: '分析完成',
-          findings: [],
-        }, agent);
-      }
-      await writeReportAndConclusion(executeTool, agent);
+      await writeCompleteReview(executeTool, agent);
     },
   });
   try {
@@ -4826,6 +4833,9 @@ test('autoPublish publishes the conclusion once a round finishes done', async ()
     assert.equal(done.status, 'done');
     assert.equal(done.autoPublishError, null);
     assert.equal(done.report.summary, 'Agent 报告');
+    assert.equal(commentPosts, 1);
+    assert.equal(done.published.filter((entry) => entry.id === 901).length, 1);
+    await assert.rejects(() => plugin.runTool('review_publish'), /已经发布过/);
   } finally {
     await plugin.dispose();
   }
@@ -4844,15 +4854,7 @@ test('autoPublish stays off by default and does not publish incomplete rounds', 
     skipLoadedCheck: true,
     fetch: fetchWithComments,
     onAgentFollowup: async ({ agent, executeTool }) => {
-      for (const file of ['src/a.js', 'src/b.js']) {
-        await executeTool('review_update_analysis', {
-          path: file,
-          revision: revisionOf(await executeTool('review_get', {}, agent)),
-          summary: '分析完成',
-          findings: [],
-        }, agent);
-      }
-      await writeReportAndConclusion(executeTool, agent);
+      await writeCompleteReview(executeTool, agent);
     },
   });
   try {
@@ -4882,6 +4884,25 @@ test('autoPublish stays off by default and does not publish incomplete rounds', 
   }
 });
 
+test('autoPublish is scoped per project override', async () => {
+  const plugin = await setup({
+    settings: {
+      global: { autoPublish: true },
+      projects: { 'forgejo:acme/other': { autoPublish: false } },
+    },
+  });
+  try {
+    const own = await plugin.call('/pr-review-api/prs?repo=acme/demo&platform=forgejo&baseUrl=https%3A%2F%2Fgit.example');
+    assert.equal(own.status, 200);
+    assert.equal(own.json.autoPublish, true);
+    const other = await plugin.call('/pr-review-api/prs?repo=acme/other&platform=forgejo&baseUrl=https%3A%2F%2Fgit.example');
+    assert.equal(other.status, 200);
+    assert.equal(other.json.autoPublish, false);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
 test('autoPublish failure is recorded without changing round status and clears after publish', async () => {
   const workspace = await makeGitWorkspace();
   let failComments = true;
@@ -4898,15 +4919,7 @@ test('autoPublish failure is recorded without changing round status and clears a
     fetch: fetchWithComments,
     config: { autoPublish: true },
     onAgentFollowup: async ({ agent, executeTool }) => {
-      for (const file of ['src/a.js', 'src/b.js']) {
-        await executeTool('review_update_analysis', {
-          path: file,
-          revision: revisionOf(await executeTool('review_get', {}, agent)),
-          summary: '分析完成',
-          findings: [],
-        }, agent);
-      }
-      await writeReportAndConclusion(executeTool, agent);
+      await writeCompleteReview(executeTool, agent);
     },
   });
   try {
@@ -4923,6 +4936,14 @@ test('autoPublish failure is recorded without changing round status and clears a
     const cleared = await plugin.review();
     assert.equal(cleared.autoPublishError, null);
     assert.ok(cleared.published.some((entry) => entry.id === 901));
+
+    await plugin.call('/pr-review-api/settings', 'POST', {
+      scope: 'global',
+      overrides: { autoPublish: false },
+    });
+    await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
+    const second = await plugin.waitFor(1, (review) => review.status === 'done' && review.round === 2, 8000);
+    assert.equal(second.autoPublishError, null);
   } finally {
     await plugin.dispose();
   }
