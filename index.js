@@ -737,7 +737,7 @@ export function apply(ctx, config) {
     };
   }
 
-  const initialBucket = newBucket(initialProvider);
+  let initialBucket = newBucket(initialProvider);
   repoBuckets.set(initialBucket.repoKey, initialBucket);
   ensureBucketSettings(initialBucket);
   // Last workspace that activated a repository: fallback for tool calls whose session has no
@@ -758,10 +758,20 @@ export function apply(ctx, config) {
     return (typeof key === 'string' && repoBuckets.get(key)) || currentBucket();
   }
 
+  /** Project overrides with empty organization/project cleared so global/origin values show through. */
+  function projectOverridesFor(repoKey) {
+    const raw = projectOverrides.get(repoKey) ?? {};
+    const project = { ...raw };
+    for (const key of ['organizationId', 'projectId']) {
+      if (typeof project[key] === 'string' && project[key].trim() === '') delete project[key];
+    }
+    return project;
+  }
+
   function ensureBucketSettings(bucket) {
     const project = bucket.origin === null && bucket === initialBucket
       ? {}
-      : (projectOverrides.get(bucket.repoKey) ?? {});
+      : projectOverridesFor(bucket.repoKey);
     bucket.settings = {
       ...baseSettings,
       ...project,
@@ -779,10 +789,41 @@ export function apply(ctx, config) {
   function providerIdentity(provider) {
     return JSON.stringify([
       provider.platform,
+      provider.repo,
       provider.baseUrl,
       provider.organizationId ?? '',
       provider.projectId ?? '',
+      provider.repoPath ?? '',
     ]);
+  }
+
+  /** Retarget the workspace-less initial bucket after a global platform/repo change. */
+  function replaceInitialBucket(nextProvider) {
+    const nextKey = bucketKeyOf(nextProvider);
+    if (nextKey === initialBucket.repoKey) {
+      const baseUrlChanged = initialBucket.provider.baseUrl !== nextProvider.baseUrl;
+      const identityChanged = providerIdentity(initialBucket.provider) !== providerIdentity(nextProvider);
+      initialBucket.provider = nextProvider;
+      if (baseUrlChanged) initialBucket.cachePath = cacheFile(nextProvider);
+      if (identityChanged) {
+        initialBucket.client = null;
+        initialBucket.tokenMissing = false;
+        initialBucket.lastPollError = null;
+        initialBucket.prs = [];
+        initialBucket.prsTruncated = false;
+      }
+      ensureBucketSettings(initialBucket);
+      return;
+    }
+    clearPollTimer(initialBucket);
+    if (repoBuckets.get(initialBucket.repoKey) === initialBucket) repoBuckets.delete(initialBucket.repoKey);
+    const next = newBucket(nextProvider);
+    next.created = false;
+    next.loaded = loadCache(next);
+    repoBuckets.set(nextKey, next);
+    initialBucket = next;
+    ensureBucketSettings(initialBucket);
+    if (pollActive) scheduleBucketPoll(initialBucket);
   }
 
   async function ensureBucket(nextProvider, origin = null) {
@@ -801,13 +842,19 @@ export function apply(ctx, config) {
       if (baseUrlChanged) {
         bucket.cachePath = cacheFile(nextProvider);
       }
-      if (identityChanged) bucket.client = null;
+      if (identityChanged) {
+        bucket.client = null;
+        bucket.prs = [];
+        bucket.prsTruncated = false;
+      }
     }
+    const previousPollSeconds = bucket.settings?.pollSeconds;
     ensureBucketSettings(bucket);
     await bucket.loaded;
-    if (bucket.created === true) {
-      bucket.created = false;
-      if (pollActive) scheduleBucketPoll(bucket);
+    const created = bucket.created === true;
+    if (created) bucket.created = false;
+    if (pollActive && (created || previousPollSeconds !== bucket.settings?.pollSeconds)) {
+      scheduleBucketPoll(bucket);
     }
     return bucket;
   }
@@ -1142,7 +1189,7 @@ export function apply(ctx, config) {
 
   /** Apply the repository's project overrides (including a non-empty baseUrl override) to an origin provider. */
   function providerWithProjectOverrides(originProvider) {
-    const project = projectOverrides.get(bucketKeyOf(originProvider)) ?? {};
+    const project = projectOverridesFor(bucketKeyOf(originProvider));
     const overrideBase = typeof project.baseUrl === 'string' ? project.baseUrl.trim() : '';
     return resolveProviderConfig({
       ...baseSettings,
@@ -2033,8 +2080,19 @@ export function apply(ctx, config) {
     if (!isPlainObject(overrides)) throw new Error('overrides 必须是对象');
     for (const key of Object.keys(overrides)) {
       if (!allowed.includes(key)) throw new Error(`不支持的设置字段：${key}`);
+      const value = overrides[key];
+      if (value === null) throw new Error(`不支持的设置值：${key}`);
+      if (key === 'testCommand'
+        && (!Array.isArray(value) || value.some((item) => typeof item !== 'string' || item.trim() === ''))) {
+        throw new Error('testCommand 必须是字符串数组');
+      }
     }
-    const validated = Config(overrides);
+    const merged = {
+      ...baseSettings,
+      ...(scope === 'project' ? projectOverridesFor(currentBucket().repoKey) : {}),
+      ...overrides,
+    };
+    const validated = Config(merged);
     const normalized = {};
     for (const key of Object.keys(overrides)) normalized[key] = validated[key];
     return normalized;
@@ -2073,22 +2131,36 @@ export function apply(ctx, config) {
     };
   }
 
+  /** Serialize concurrent settings saves so each write and rollback sees a consistent state. */
+  let settingsWriteChain = Promise.resolve();
+  function withSettingsLock(task) {
+    const run = settingsWriteChain.then(task, task);
+    settingsWriteChain = run.then(() => {}, () => {});
+    return run;
+  }
+
   /** Recompute providers, effective settings and timers after saved overrides change. */
   function applySettingsChange(scope, changedBucket) {
     if (scope === 'global') Object.assign(baseSettings, DEFAULTS, configObject, globalOverrides);
     const affected = scope === 'global' ? [...repoBuckets.values()] : [changedBucket];
     for (const bucket of affected) {
+      const previousPollSeconds = bucket.settings?.pollSeconds;
+      if (bucket === initialBucket && bucket.origin === null) {
+        replaceInitialBucket(resolveProviderConfig(baseSettings));
+        if (initialBucket === bucket && pollActive && previousPollSeconds !== initialBucket.settings?.pollSeconds) {
+          scheduleBucketPoll(initialBucket);
+        }
+        continue;
+      }
       const origin = bucket.origin;
-      const nextProvider = origin === null && bucket === initialBucket
-        ? resolveProviderConfig(baseSettings)
-        : providerWithProjectOverrides(origin !== null
-          ? { platform: origin.platform, repo: origin.repo, baseUrl: origin.baseUrl }
-          : resolveProviderConfig({
-              ...baseSettings,
-              platform: bucket.provider.platform,
-              repo: bucket.provider.repo,
-              baseUrl: baseSettings.baseUrl,
-            }));
+      const nextProvider = providerWithProjectOverrides(origin !== null
+        ? { platform: origin.platform, repo: origin.repo, baseUrl: origin.baseUrl }
+        : resolveProviderConfig({
+            ...baseSettings,
+            platform: bucket.provider.platform,
+            repo: bucket.provider.repo,
+            baseUrl: baseSettings.baseUrl,
+          }));
       if (providerIdentity(bucket.provider) !== providerIdentity(nextProvider)) {
         bucket.client = null;
         bucket.tokenMissing = false;
@@ -2098,7 +2170,7 @@ export function apply(ctx, config) {
       bucket.provider = nextProvider;
       if (baseUrlChanged) bucket.cachePath = cacheFile(nextProvider);
       ensureBucketSettings(bucket);
-      if (pollActive) scheduleBucketPoll(bucket);
+      if (pollActive && previousPollSeconds !== bucket.settings?.pollSeconds) scheduleBucketPoll(bucket);
     }
   }
 
@@ -2122,36 +2194,45 @@ export function apply(ctx, config) {
         sendError(res, 400, 'bad-request', '没有当前项目，请先打开一个 git 工作区');
         return;
       }
-      let normalized;
-      try {
-        normalized = validateSettingsPatch(scope, body.overrides);
-      } catch (error) {
-        sendError(res, 400, 'bad-request', error instanceof Error ? error.message : String(error));
-        return;
-      }
-      const bucket = currentBucket();
-      const previousGlobal = { ...globalOverrides };
-      const previousProject = scope === 'project'
-        ? { ...(projectOverrides.get(bucket.repoKey) ?? {}) }
-        : null;
-      if (scope === 'global') Object.assign(globalOverrides, normalized);
-      else projectOverrides.set(bucket.repoKey, { ...previousProject, ...normalized });
-      try {
-        await writeSettingsFile({
-          global: globalOverrides,
-          projects: Object.fromEntries(projectOverrides),
-        });
-      } catch (error) {
-        for (const key of Object.keys(globalOverrides)) delete globalOverrides[key];
-        Object.assign(globalOverrides, previousGlobal);
-        if (scope === 'project' && previousProject !== null) {
-          projectOverrides.set(bucket.repoKey, previousProject);
+      const result = await withSettingsLock(async () => {
+        let normalized;
+        try {
+          normalized = validateSettingsPatch(scope, body.overrides);
+        } catch (error) {
+          return { status: 400, code: 'bad-request', message: error instanceof Error ? error.message : String(error) };
         }
-        sendError(res, 500, 'save-failed', `保存设置失败：${error instanceof Error ? error.message : String(error)}`);
-        return;
-      }
-      applySettingsChange(scope, bucket);
-      sendJson(res, 200, settingsResponseFor(req));
+        const bucket = currentBucket();
+        const previousGlobal = { ...globalOverrides };
+        const hadProjectOverride = projectOverrides.has(bucket.repoKey);
+        const previousProject = scope === 'project'
+          ? { ...(projectOverrides.get(bucket.repoKey) ?? {}) }
+          : null;
+        if (scope === 'global') Object.assign(globalOverrides, normalized);
+        else projectOverrides.set(bucket.repoKey, { ...previousProject, ...normalized });
+        const snapshot = {
+          global: { ...globalOverrides },
+          projects: Object.fromEntries([...projectOverrides].map(([key, value]) => [key, { ...value }])),
+        };
+        try {
+          await writeSettingsFile(snapshot);
+        } catch (error) {
+          for (const key of Object.keys(globalOverrides)) delete globalOverrides[key];
+          Object.assign(globalOverrides, previousGlobal);
+          if (scope === 'project') {
+            if (hadProjectOverride) projectOverrides.set(bucket.repoKey, previousProject);
+            else projectOverrides.delete(bucket.repoKey);
+          }
+          return {
+            status: 500,
+            code: 'save-failed',
+            message: `保存设置失败：${error instanceof Error ? error.message : String(error)}`,
+          };
+        }
+        applySettingsChange(scope, bucket);
+        return { status: 200, payload: settingsResponseFor(req) };
+      });
+      if (result.status === 200) sendJson(res, 200, result.payload);
+      else sendError(res, result.status, result.code, result.message);
     },
   });
 

@@ -4556,6 +4556,8 @@ test('settings route rejects unknown, forbidden and invalid values without touch
       [`/pr-review-api/settings${query}`, { scope: 'project', overrides: { repo: 'x/y' } }],
       [`/pr-review-api/settings${query}`, { scope: 'global', overrides: { reasoningEffort: 'ultra' } }],
       [`/pr-review-api/settings${query}`, { scope: 'project', overrides: { pollSeconds: 5 } }],
+      ['/pr-review-api/settings', { scope: 'global', overrides: { pollSeconds: null } }],
+      ['/pr-review-api/settings', { scope: 'global', overrides: { testCommand: [null] } }],
       [`/pr-review-api/settings${query}`, { scope: 'other', overrides: {} }],
       ['/pr-review-api/settings', { scope: 'project', overrides: { autoReview: false } }],
     ];
@@ -4645,6 +4647,43 @@ test('project override applies to a non-initial repository bucket', async () => 
     assert.equal(other.status, 200);
     assert.equal(other.json.baseUrl, 'https://other.example');
     assert.equal(other.json.commentLanguage, 'en');
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('global platform and repo change retargets the origin-less initial bucket', async () => {
+  const plugin = await setup({ config: { baseUrl: '' } });
+  try {
+    const saved = await plugin.call('/pr-review-api/settings', 'POST', {
+      scope: 'global',
+      overrides: { platform: 'github', repo: 'new/repo' },
+    });
+    assert.equal(saved.status, 200);
+    const prs = await plugin.call('/pr-review-api/prs');
+    assert.equal(prs.status, 200);
+    assert.equal(prs.json.platform, 'github');
+    assert.equal(prs.json.repo, 'new/repo');
+    assert.equal(prs.json.baseUrl, 'https://api.github.com');
+    assert.deepEqual(prs.json.reviews, {});
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('empty project organizationId falls back to the global override', async () => {
+  const plugin = await setup({
+    settings: {
+      global: { organizationId: 'global-org' },
+      projects: { 'codeup:acme/demo': { organizationId: '' } },
+    },
+  });
+  try {
+    const response = await plugin.call(
+      '/pr-review-api/settings?repo=acme/demo&platform=codeup&baseUrl=https%3A%2F%2Fopenapi-rdc.aliyuncs.com',
+    );
+    assert.equal(response.status, 200);
+    assert.equal(response.json.project.effective.organizationId, 'global-org');
   } finally {
     await plugin.dispose();
   }
