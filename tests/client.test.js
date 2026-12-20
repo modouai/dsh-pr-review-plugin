@@ -97,6 +97,9 @@ const EXPOSED = [
   'ConclusionPage',
   'PublishPreviewSection',
   'WorkspaceConclusionPane',
+  'SettingsModal',
+  'settingsDraftFromValues',
+  'buildSettingsPatch',
 ];
 
 // ---------- fake React ----------
@@ -539,6 +542,7 @@ function makeReview(options = {}) {
     concluding: options.concluding ?? null,
     analyzing: options.analyzing ?? null,
     concludeError: null,
+    autoPublishError: options.autoPublishError ?? null,
     publishing: false,
     pullChat: [],
     revision: options.revision ?? 0,
@@ -4000,4 +4004,276 @@ test('modalTabTarget wraps the focus ring and never leaves the panel', () => {
   assert.equal(parts.modalTabTarget(panel, first, true), last);
   assert.equal(parts.modalTabTarget(panel, middle, false), null);
   assert.equal(parts.modalTabTarget({ querySelectorAll: () => [] }, null, false), null);
+});
+
+test('top bar renders a settings gear that opens the settings dialog', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  let opened = 0;
+  const view = fake.render(fake.React.createElement(parts.TopBar, {
+    t,
+    prNumber: 1,
+    pullOptions: [],
+    onSelectPr: () => {},
+    prSelectDisabled: false,
+    showRounds: false,
+    rounds: [],
+    selectedRoundNumber: 1,
+    latestRoundNumber: 1,
+    latestRoundText: '',
+    latestRoundTone: 'idle',
+    onSelectRound: () => {},
+    published: [],
+    listBusy: false,
+    lastPoll: '',
+    onRefresh: () => {},
+    showReview: false,
+    onSettings: () => { opened += 1; },
+    onClose: null,
+  }));
+  const gear = view.elements.find(
+    (node) => node.type === 'button' && node.props['aria-label'] === '设置',
+  );
+  assert.ok(gear, 'settings gear missing');
+  gear.props.onClick();
+  assert.equal(opened, 1);
+});
+
+test('buildSettingsPatch only submits fields changed from the effective values', () => {
+  const { parts } = loadClient();
+  const effective = {
+    platform: 'github', repo: 'acme/demo', baseUrl: 'https://api.github.com',
+    organizationId: '', projectId: '', pollSeconds: 60,
+    autoReview: true, autoAnalyze: true, autoDiagram: true, autoPublish: false, runTests: true,
+    testCommand: ['npm', 'test'], testTimeoutMs: 300000, testOutputChars: 20000,
+    commentLanguage: 'zh', provider: '', model: '', reasoningEffort: 'off',
+    maxDiffCharsPerFile: 14000, reviewCoverageRetries: 2, reviewAgentMaxTokens: 8000,
+    reviewAgentPreset: 'pr-review-readonly',
+  };
+  const draft = parts.settingsDraftFromValues('project', effective);
+  assert.equal(draft.testCommand, 'npm\ntest');
+  assert.equal(draft.autoPublish, false);
+  assert.deepEqual(plain(parts.buildSettingsPatch('project', draft, effective)), {});
+
+  const changed = { ...draft, autoPublish: true, pollSeconds: '30', testCommand: 'cargo\ntest\n' };
+  assert.deepEqual(plain(parts.buildSettingsPatch('project', changed, effective)), {
+    autoPublish: true,
+    pollSeconds: 30,
+    testCommand: ['cargo', 'test'],
+  });
+
+  const globalDraft = parts.settingsDraftFromValues('global', effective);
+  assert.deepEqual(
+    plain(parts.buildSettingsPatch('global', { ...globalDraft, pollSeconds: '' }, effective)),
+    { pollSeconds: '' },
+  );
+  assert.deepEqual(
+    plain(parts.buildSettingsPatch('global', { ...globalDraft, testCommand: '  npm  \n\n test ' }, effective)),
+    { testCommand: ['  npm  ', ' test '] },
+  );
+});
+
+test('SettingsModal renders scope tabs, read-only project identity and field controls', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  const effective = {
+    platform: 'github', repo: 'acme/demo', baseUrl: 'https://api.github.com',
+    organizationId: '', projectId: '', pollSeconds: 60,
+    autoReview: true, autoAnalyze: true, autoDiagram: true, autoPublish: false, runTests: true,
+    testCommand: [], testTimeoutMs: 300000, testOutputChars: 20000,
+    commentLanguage: 'zh', provider: '', model: '', reasoningEffort: 'off',
+    maxDiffCharsPerFile: 14000, reviewCoverageRetries: 2, reviewAgentMaxTokens: 8000,
+    reviewAgentPreset: 'pr-review-readonly',
+  };
+  const data = {
+    ok: true,
+    project: {
+      key: 'github:acme/demo',
+      platform: 'github',
+      repo: 'acme/demo',
+      originBaseUrl: 'https://api.github.com',
+      overrides: {},
+      effective,
+    },
+    global: { overrides: {}, effective: { ...effective, platform: 'forgejo', repo: '' } },
+  };
+  const saved = [];
+  const view = fake.render(fake.React.createElement(parts.SettingsModal, {
+    t,
+    data,
+    busy: false,
+    error: '',
+    onSave: (scope, overrides) => saved.push({ scope, overrides }),
+    onCancel: () => {},
+  }));
+  assert.match(view.textOnly, /当前项目/);
+  assert.match(view.textOnly, /全局默认/);
+  assert.match(view.textOnly, /自动发布审查评论/);
+  assert.match(view.textOnly, /acme\/demo/);
+  const saveButton = view.elements.find(
+    (node) => node.type === 'button' && fake.textOf(node) === '保存',
+  );
+  assert.ok(saveButton, 'save button missing');
+  saveButton.props.onClick();
+  assert.deepEqual(plain(saved), [{ scope: 'project', overrides: {} }]);
+
+  const checks = view.elements.filter(
+    (node) => node.type === 'input' && node.props.type === 'checkbox',
+  );
+  assert.ok(checks.some((node) => node.props['data-field'] === 'autoPublish'));
+  assert.ok(parts.DICT.en.setAutoPublish, 'English label missing');
+  const pollInput = view.elements.find(
+    (node) => node.type === 'input' && node.props['data-field'] === 'pollSeconds',
+  );
+  assert.equal(pollInput.props.min, 15);
+  const retriesInput = view.elements.find(
+    (node) => node.type === 'input' && node.props['data-field'] === 'reviewCoverageRetries',
+  );
+  assert.equal(retriesInput.props.min, 0);
+  assert.equal(retriesInput.props.max, 5);
+  const dialog = view.elements.find((node) => node.props?.role === 'dialog');
+  assert.equal(dialog.props['aria-modal'], 'true');
+  const tabs = view.elements.filter((node) => node.props?.role === 'tab');
+  assert.equal(tabs.find((node) => node.props['aria-selected'] === 'true').props.tabIndex, 0);
+  assert.equal(tabs.find((node) => node.props['aria-selected'] === 'false').props.tabIndex, 0);
+});
+
+test('SettingsModal handles loading, errors and a missing project scope', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  const loading = fake.render(fake.React.createElement(parts.SettingsModal, {
+    t, data: null, busy: true, error: '', onSave: () => {}, onCancel: () => {},
+  }));
+  assert.match(loading.textOnly, /加载设置中…/);
+  const loadingDialog = loading.elements.find((node) => node.props?.role === 'dialog');
+  assert.equal(loadingDialog.props['aria-modal'], 'true');
+
+  const failed = fake.render(fake.React.createElement(parts.SettingsModal, {
+    t, data: null, busy: false, error: 'network down', onSave: () => {}, onCancel: () => {},
+  }));
+  assert.match(failed.textOnly, /network down/);
+  assert.doesNotMatch(failed.textOnly, /加载设置中…/);
+
+  const effective = { pollSeconds: 60, testCommand: ['npm', 'test'] };
+  const globalOnly = fake.render(fake.React.createElement(parts.SettingsModal, {
+    t,
+    data: { ok: true, project: null, global: { overrides: {}, effective } },
+    busy: false,
+    error: '保存设置失败：nope',
+    onSave: () => {},
+    onCancel: () => {},
+  }));
+  assert.doesNotMatch(globalOnly.textOnly, /当前项目/);
+  assert.match(globalOnly.textOnly, /全局默认/);
+  assert.match(globalOnly.textOnly, /保存设置失败：nope/);
+  const tabs = globalOnly.elements.filter((node) => node.props?.role === 'tab');
+  assert.equal(tabs.length, 1);
+  assert.equal(tabs[0].props['aria-selected'], 'true');
+  assert.equal(tabs[0].props.tabIndex, 0);
+  const body = globalOnly.elements.find((node) => node.props?.className === 'prr-modal-body');
+  assert.doesNotMatch(fake.textOf(body), /保存设置失败/, 'save error sits outside the scrollable body');
+  const close = globalOnly.elements.find(
+    (node) => node.type === 'button' && node.props['aria-label'] === '关闭',
+  );
+  assert.ok(close, 'close button aria-label missing');
+});
+
+test('ConclusionPage shows the auto-publish failure notice', () => {
+  const client = loadClient();
+  const version = makeVersion(1, '结论', { verdict: 'pass' });
+  const review = makeReview({
+    round: 1,
+    roundHistory: [makeRound(1, { conclusions: [version] })],
+    conclusionView: { verdict: 'pass', summary: '结论', nextSteps: [], blockers: [], suggestions: [], all: [] },
+    autoPublishError: 'comment API down',
+  });
+  const rendered = renderConclusionPage(client, review);
+  assert.match(rendered.textOnly, /自动发布评论失败：comment API down/);
+  assert.match(rendered.html, /prr-auto-publish-warn/);
+});
+
+test('ConclusionPage hides the auto-publish notice when there is no error or a historical round is selected', () => {
+  const client = loadClient();
+  const version = makeVersion(1, '结论', { verdict: 'pass' });
+  const view = { verdict: 'pass', summary: '结论', nextSteps: [], blockers: [], suggestions: [], all: [] };
+  // Current round with no error: null and empty string both render nothing.
+  for (const autoPublishError of [null, '']) {
+    const clean = makeReview({
+      round: 1,
+      roundHistory: [makeRound(1, { conclusions: [version] })],
+      conclusionView: view,
+      autoPublishError,
+    });
+    const rendered = renderConclusionPage(client, clean);
+    assert.doesNotMatch(rendered.html, /prr-auto-publish-warn/);
+    assert.doesNotMatch(rendered.textOnly, /自动发布评论失败/);
+  }
+  // Two rounds with an error: the notice belongs to the current round only.
+  const version2 = makeVersion(2, '第二轮结论', { verdict: 'pass' });
+  const twoRounds = makeReview({
+    round: 2,
+    roundHistory: [
+      makeRound(1, { conclusions: [version] }),
+      makeRound(2, { conclusions: [version2] }),
+    ],
+    conclusionView: view,
+    autoPublishError: 'comment API down',
+  });
+  const current = renderConclusionPage(client, twoRounds);
+  assert.match(current.html, /prr-auto-publish-warn/);
+  const historical = renderConclusionPage(client, twoRounds, { selectedRoundNumber: 1 });
+  assert.doesNotMatch(historical.html, /prr-auto-publish-warn/);
+  assert.doesNotMatch(historical.textOnly, /自动发布评论失败/);
+});
+
+test('SettingsModal blocks closing while a save is in flight', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  const effective = { pollSeconds: 60, testCommand: [] };
+  const data = {
+    ok: true,
+    project: {
+      key: 'github:acme/demo',
+      platform: 'github',
+      repo: 'acme/demo',
+      originBaseUrl: 'https://api.github.com',
+      overrides: {},
+      effective,
+    },
+    global: { overrides: {}, effective },
+  };
+  let cancels = 0;
+  const busyView = fake.render(fake.React.createElement(parts.SettingsModal, {
+    t, data, busy: true, error: '', onSave: () => {}, onCancel: () => { cancels += 1; },
+  }));
+  const cancelButton = busyView.elements.find(
+    (node) => node.type === 'button' && fake.textOf(node) === '取消',
+  );
+  assert.equal(cancelButton.props.disabled, true);
+  const closeButton = busyView.elements.find(
+    (node) => node.type === 'button' && node.props['aria-label'] === '关闭',
+  );
+  assert.equal(closeButton.props.disabled, true);
+  const backdrop = busyView.elements.find(
+    (node) => node.props?.className === 'prr-modal-backdrop',
+  );
+  backdrop.props.onClick();
+  if (typeof closeButton.props.onClick === 'function') closeButton.props.onClick();
+  if (typeof cancelButton.props.onClick === 'function') cancelButton.props.onClick();
+  assert.equal(cancels, 0);
+
+  const editableView = fake.render(fake.React.createElement(parts.SettingsModal, {
+    t, data, busy: false, error: '', onSave: () => {}, onCancel: () => { cancels += 1; },
+  }));
+  const enabledCancel = editableView.elements.find(
+    (node) => node.type === 'button' && fake.textOf(node) === '取消',
+  );
+  assert.equal(enabledCancel.props.disabled, false);
+  enabledCancel.props.onClick();
+  assert.equal(cancels, 1);
+  const editableBackdrop = editableView.elements.find(
+    (node) => node.props?.className === 'prr-modal-backdrop',
+  );
+  editableBackdrop.props.onClick();
+  assert.equal(cancels, 2);
 });

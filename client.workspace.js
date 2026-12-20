@@ -21,7 +21,7 @@ window.__ModuleLoader__.load({
         conclusionViewMissing,
       } = core;
       const {
-        DetailHeader, TopBar,
+        DetailHeader, TopBar, SettingsModal,
       } = components;
       const {
         PublishPreviewModal,
@@ -192,6 +192,57 @@ window.__ModuleLoader__.load({
           previewModalOpen, setPreviewModalOpen,
         } = usePreviewPublish({ withRepo, stateRef, loadReview });
 
+        const [settingsOpen, setSettingsOpen] = React.useState(false);
+        const [settingsData, setSettingsData] = React.useState(null);
+        const [settingsBusy, setSettingsBusy] = React.useState(false);
+        const [settingsError, setSettingsError] = React.useState('');
+        const settingsSeqRef = React.useRef(0);
+
+        const openSettings = React.useCallback(async () => {
+          const seq = ++settingsSeqRef.current;
+          setSettingsOpen(true);
+          setSettingsData(null);
+          setSettingsError('');
+          setSettingsBusy(true);
+          try {
+            const data = await api(withRepo('/pr-review-api/settings'));
+            if (settingsSeqRef.current === seq) setSettingsData(data);
+          } catch (error) {
+            if (settingsSeqRef.current === seq) {
+              const detail = error instanceof Error ? error.message : String(error);
+              setSettingsError(`${t('settingsLoadFailed')}${detail ? `: ${detail}` : ''}`);
+            }
+          } finally {
+            if (settingsSeqRef.current === seq) setSettingsBusy(false);
+          }
+        }, [t]);
+
+        const closeSettings = React.useCallback(() => {
+          settingsSeqRef.current += 1;
+          setSettingsOpen(false);
+          setSettingsData(null);
+          setSettingsError('');
+        }, []);
+
+        const saveSettings = React.useCallback(async (scope, overrides) => {
+          const seq = ++settingsSeqRef.current;
+          setSettingsBusy(true);
+          setSettingsError('');
+          try {
+            const data = await postJson(withRepo('/pr-review-api/settings'), { scope, overrides });
+            if (settingsSeqRef.current !== seq) return;
+            setSettingsData(data);
+            setSettingsOpen(false);
+            setSettingsBusy(false);
+            await loadList(false);
+          } catch (error) {
+            if (settingsSeqRef.current !== seq) return;
+            const detail = error instanceof Error ? error.message : String(error);
+            setSettingsError(`${t('settingsSaveFailed')}${detail ? `: ${detail}` : ''}`);
+            setSettingsBusy(false);
+          }
+        }, [t]);
+
         // Panel edits share one path: post the ops, then reload the review so every pane reads
         // the same server-resolved view.
         const reloadReview = React.useCallback(async () => {
@@ -280,6 +331,11 @@ window.__ModuleLoader__.load({
           setPreviewModalOpen(false);
           setPreviewError('');
           setPublishError('');
+          settingsSeqRef.current += 1;
+          setSettingsOpen(false);
+          setSettingsData(null);
+          setSettingsError('');
+          setSettingsBusy(false);
           return undefined;
         }, [repoContext]);
 
@@ -450,6 +506,10 @@ window.__ModuleLoader__.load({
           requestPreview, closePreview, togglePreviewItem,
           selectAllPreviewItems, selectNonePreviewItems, submitPublish,
           previewModalOpen,
+          settingsOpen, settingsData, settingsBusy, settingsError,
+          onOpenSettings: () => void openSettings(),
+          onCloseSettings: closeSettings,
+          onSaveSettings: (scope, overrides) => void saveSettings(scope, overrides),
         };
         return h(WorkspaceView, { model });
       }
@@ -478,6 +538,8 @@ window.__ModuleLoader__.load({
           overlayDraft, overlayBusy, setOverlayDraft, sendOverlayMessage,
           preview, previewModalOpen, previewBusy, previewError, previewRefreshBusy, publishBusy,
           closePreview, submitPublish,
+          settingsOpen, settingsData, settingsBusy, settingsError,
+          onOpenSettings, onCloseSettings, onSaveSettings,
           walkFloat, activeHunk, closeWalkFloat, expandHunkContext,
           askInChat,
         } = model;
@@ -606,6 +668,7 @@ window.__ModuleLoader__.load({
           listBusy,
           lastPoll,
           onRefresh: () => void refreshPulls(),
+          onSettings: onOpenSettings,
           showReview,
           reviewLabel: reviewButtonLabel,
           reviewHint: reviewButtonHint,
@@ -807,6 +870,17 @@ window.__ModuleLoader__.load({
                   onConfirm: (force) => void submitPublish(force),
                   onCancel: closePreview,
                 }),
+            settingsOpen
+              ? h(SettingsModal, {
+                  key: settingsData === null ? 'settings-loading' : 'settings-form',
+                  t,
+                  data: settingsData,
+                  busy: settingsBusy,
+                  error: settingsError,
+                  onSave: onSaveSettings,
+                  onCancel: onCloseSettings,
+                })
+              : null,
             walkFloat === null
               ? null
               : h(

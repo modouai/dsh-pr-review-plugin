@@ -17,7 +17,7 @@
 import { execFile } from 'node:child_process';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, lstat, readFile, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
@@ -118,6 +118,7 @@ const DEFAULTS = {
   reviewCoverageRetries: 2,
   reviewAgentMaxTokens: 8000,
   autoDiagram: true,
+  autoPublish: false,
   runTests: true,
   testCommand: [],
   testTimeoutMs: 300000,
@@ -158,11 +159,18 @@ export const Config = Schema.object({
   reviewCoverageRetries: Schema.number().min(0).max(5).default(DEFAULTS.reviewCoverageRetries),
   reviewAgentMaxTokens: Schema.number().min(1000).default(DEFAULTS.reviewAgentMaxTokens),
   autoDiagram: Schema.boolean().default(DEFAULTS.autoDiagram),
+  autoPublish: Schema.boolean().default(DEFAULTS.autoPublish),
   runTests: Schema.boolean().default(DEFAULTS.runTests),
   testCommand: Schema.array(Schema.string()).default(DEFAULTS.testCommand),
   testTimeoutMs: Schema.number().min(TEST_LIMITS.minTimeoutMs).default(DEFAULTS.testTimeoutMs),
   testOutputChars: Schema.number().min(TEST_LIMITS.minOutputChars).default(DEFAULTS.testOutputChars),
 });
+
+/** Fields the settings UI may edit: every config key except token. */
+const EDITABLE_GLOBAL_FIELDS = Object.keys(DEFAULTS).filter((key) => key !== 'token');
+/** Platform and repository come from the workspace origin; project overrides may not rewrite them. */
+const PROJECT_READONLY_FIELDS = new Set(['platform', 'repo']);
+const EDITABLE_PROJECT_FIELDS = EDITABLE_GLOBAL_FIELDS.filter((key) => !PROJECT_READONLY_FIELDS.has(key));
 
 /** Stable tool failure codes: the tool registry keeps `error.code` for HarnessError only. */
 const TOOL_ERROR = Object.freeze({
@@ -295,6 +303,9 @@ function serializeReview(record) {
     startedAt: record.startedAt,
     finishedAt: record.finishedAt,
     error: record.error,
+    autoPublishError: typeof record.autoPublishError === 'string' && record.autoPublishError !== ''
+      ? record.autoPublishError
+      : null,
     run: sanitizeRun(record.run),
     pull: record.pull,
     files: record.files,
@@ -508,6 +519,81 @@ function cacheFile(provider) {
   return path.join(cacheDir(), `${slug}.json`);
 }
 
+/** Per-install saved overrides: global defaults and per-repository ("platform:repo") overrides. */
+function settingsFilePath() {
+  return path.join(cacheDir(), 'settings.json');
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function emptySettingsFile() {
+  return { global: {}, projects: {} };
+}
+
+/** Read saved overrides; a missing or unreadable file degrades to no overrides. */
+function readSettingsFile() {
+  let text;
+  try {
+    text = readFileSync(settingsFilePath(), 'utf8');
+  } catch (error) {
+    if (error?.code !== 'ENOENT') console.warn('[pr-review] 读取设置覆盖文件失败，已忽略', error);
+    return emptySettingsFile();
+  }
+  try {
+    const parsed = JSON.parse(text);
+    const global = isPlainObject(parsed?.global) ? parsed.global : {};
+    const projects = {};
+    if (isPlainObject(parsed?.projects)) {
+      for (const [key, value] of Object.entries(parsed.projects)) {
+        if (isPlainObject(value)) projects[key] = value;
+      }
+    }
+    return { global, projects };
+  } catch (error) {
+    console.warn('[pr-review] 设置覆盖文件解析失败，已忽略', error);
+    return emptySettingsFile();
+  }
+}
+
+/** Rename with short retries: Windows sync tools can briefly lock the target (EBUSY/EPERM). */
+async function renameWithRetry(from, to) {
+  const waitBefore = [0, 80, 240];
+  for (let attempt = 0; attempt < waitBefore.length; attempt += 1) {
+    if (waitBefore[attempt] > 0) await new Promise((resolve) => setTimeout(resolve, waitBefore[attempt]));
+    try {
+      await rename(from, to);
+      return;
+    } catch (error) {
+      if (attempt === waitBefore.length - 1) throw error;
+    }
+  }
+}
+
+/** Atomic write of the overrides file (temp file + rename in the same directory). */
+async function writeSettingsFile(data) {
+  const target = settingsFilePath();
+  const temp = `${target}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  await mkdir(cacheDir(), { recursive: true });
+  try {
+    await writeFile(temp, JSON.stringify({
+      version: 1,
+      updatedAt: Date.now(),
+      global: data.global,
+      projects: data.projects,
+    }), 'utf8');
+    await renameWithRetry(temp, target);
+  } catch (error) {
+    try {
+      await unlink(temp);
+    } catch {
+      // Temp file already gone.
+    }
+    throw error;
+  }
+}
+
 // `buildCommentMarkdown` now lives in llm.js; re-exported to keep the old import path working.
 export { buildCommentMarkdown };
 
@@ -587,8 +673,41 @@ function setCurrentRoundFeedback(record, feedback) {
 }
 
 export function apply(ctx, config) {
-  const settings = { ...DEFAULTS, ...(typeof config === 'object' && config !== null ? config : {}) };
-  const initialProvider = resolveProviderConfig(settings);
+  const configObject = typeof config === 'object' && config !== null ? config : {};
+
+  /** Keep only allowed keys and validate them against the Config schema; bad values are dropped. */
+  function sanitizedOverrides(source, allowed) {
+    const candidate = {};
+    for (const key of allowed) {
+      if (Object.prototype.hasOwnProperty.call(source, key)) candidate[key] = source[key];
+    }
+    if (Object.keys(candidate).length === 0) return {};
+    try {
+      const validated = Config(candidate);
+      const clean = {};
+      for (const key of Object.keys(candidate)) {
+        const value = validated[key];
+        if (typeof value === 'number' && !Number.isFinite(value)) {
+          throw new Error(`不支持的设置值：${key}`);
+        }
+        clean[key] = value;
+      }
+      return clean;
+    } catch (error) {
+      console.warn('[pr-review] 设置覆盖含非法值，已忽略', error);
+      return {};
+    }
+  }
+
+  const savedOverrides = readSettingsFile();
+  const globalOverrides = sanitizedOverrides(savedOverrides.global, EDITABLE_GLOBAL_FIELDS);
+  const projectOverrides = new Map();
+  for (const [key, value] of Object.entries(savedOverrides.projects)) {
+    const clean = sanitizedOverrides(value, EDITABLE_PROJECT_FIELDS);
+    if (Object.keys(clean).length > 0) projectOverrides.set(key, clean);
+  }
+  const baseSettings = { ...DEFAULTS, ...configObject, ...globalOverrides };
+  const initialProvider = resolveProviderConfig(baseSettings);
 
   // One bucket per repository. Each workspace panel scopes its requests with
   // ?repo=&platform=&baseUrl=, and every handler + review run executes inside `bucketScope`.
@@ -605,10 +724,15 @@ export function apply(ctx, config) {
     return {
       repoKey: bucketKeyOf(p),
       provider: p,
+      origin: null,
+      created: true,
+      retired: false,
+      settings: null,
       cachePath: cacheFile(p),
       prs: [],
       prsTruncated: false,
       reviews: new Map(),
+      refreshGeneration: 0,
       lastPollAt: 0,
       lastPollError: null,
       tokenMissing: false,
@@ -624,8 +748,9 @@ export function apply(ctx, config) {
     };
   }
 
-  const initialBucket = newBucket(initialProvider);
+  let initialBucket = newBucket(initialProvider);
   repoBuckets.set(initialBucket.repoKey, initialBucket);
+  ensureBucketSettings(initialBucket);
   // Last workspace that activated a repository: fallback for tool calls whose session has no
   // review binding and no cwd we can match.
   let lastActivatedBucket = initialBucket;
@@ -644,20 +769,130 @@ export function apply(ctx, config) {
     return (typeof key === 'string' && repoBuckets.get(key)) || currentBucket();
   }
 
-  async function ensureBucket(nextProvider) {
+  /** Project overrides with empty organization/project cleared so global/origin values show through. */
+  function projectOverridesFor(repoKey) {
+    const raw = projectOverrides.get(repoKey) ?? {};
+    const project = { ...raw };
+    for (const key of ['organizationId', 'projectId']) {
+      if (typeof project[key] === 'string' && project[key].trim() === '') delete project[key];
+    }
+    return project;
+  }
+
+  function ensureBucketSettings(bucket) {
+    const project = bucket.origin === null && bucket === initialBucket
+      ? {}
+      : projectOverridesFor(bucket.repoKey);
+    bucket.settings = {
+      ...baseSettings,
+      ...project,
+      platform: bucket.provider.platform,
+      repo: bucket.provider.repo,
+      baseUrl: bucket.provider.baseUrl,
+    };
+    if (bucket.provider.platform === 'codeup'
+      && typeof bucket.provider.organizationId === 'string'
+      && bucket.provider.organizationId !== '') {
+      bucket.settings.organizationId = bucket.provider.organizationId;
+    }
+    return bucket.settings;
+  }
+
+  function currentSettings() {
+    return currentBucket().settings ?? baseSettings;
+  }
+
+  function providerIdentity(provider) {
+    return JSON.stringify([
+      provider.platform,
+      provider.repo,
+      provider.baseUrl,
+      provider.organizationId ?? '',
+      provider.projectId ?? '',
+      provider.repoPath ?? '',
+    ]);
+  }
+
+  function resetBucketForIdentityChange(bucket) {
+    bucket.client = null;
+    bucket.tokenMissing = false;
+    bucket.lastPollError = null;
+    bucket.prs = [];
+    bucket.prsTruncated = false;
+    bucket.reviews = new Map();
+    bucket.lastPollAt = 0;
+    bucket.persisted = false;
+    bucket.cacheError = '';
+    bucket.refreshGeneration = (bucket.refreshGeneration ?? 0) + 1;
+    scheduleSave(bucket);
+  }
+
+  /** Retarget the workspace-less initial bucket after a global platform/repo change. */
+  async function replaceInitialBucket(nextProvider) {
+    const nextKey = bucketKeyOf(nextProvider);
+    if (nextKey === initialBucket.repoKey) {
+      const baseUrlChanged = initialBucket.provider.baseUrl !== nextProvider.baseUrl;
+      const identityChanged = providerIdentity(initialBucket.provider) !== providerIdentity(nextProvider);
+      initialBucket.provider = nextProvider;
+      if (baseUrlChanged) initialBucket.cachePath = cacheFile(nextProvider);
+      if (identityChanged) resetBucketForIdentityChange(initialBucket);
+      ensureBucketSettings(initialBucket);
+      if (identityChanged && pollActive) scheduleBucketPoll(initialBucket);
+      return;
+    }
+    const old = initialBucket;
+    clearPollTimer(old);
+    if (old.saveTimer !== null) {
+      clearTimeout(old.saveTimer);
+      old.saveTimer = null;
+    }
+    old.retired = true;
+    if (repoBuckets.get(old.repoKey) === old) repoBuckets.delete(old.repoKey);
+    const existing = repoBuckets.get(nextKey);
+    if (existing !== undefined) {
+      initialBucket = existing;
+      ensureBucketSettings(existing);
+      if (lastActivatedBucket === old) lastActivatedBucket = existing;
+      if (pollActive && !pollTimers.has(existing) && existing.created !== true) scheduleBucketPoll(existing);
+      return;
+    }
+    const next = newBucket(nextProvider);
+    next.created = false;
+    next.loaded = loadCache(next);
+    repoBuckets.set(nextKey, next);
+    initialBucket = next;
+    if (lastActivatedBucket === old) lastActivatedBucket = next;
+    ensureBucketSettings(initialBucket);
+    if (pollActive) scheduleBucketPoll(initialBucket);
+    await next.loaded;
+  }
+
+  async function ensureBucket(nextProvider, origin = null) {
     const key = bucketKeyOf(nextProvider);
     let bucket = repoBuckets.get(key);
     if (bucket === undefined) {
       bucket = newBucket(nextProvider);
+      bucket.origin = origin;
       repoBuckets.set(key, bucket);
       bucket.loaded = loadCache(bucket);
-    } else if (bucket.provider.baseUrl !== nextProvider.baseUrl) {
-      // Same repository path on another host: drop the old client and cache binding.
-      bucket.provider = nextProvider;
-      bucket.cachePath = cacheFile(nextProvider);
-      bucket.client = null;
+    } else {
+      if (origin !== null) bucket.origin = origin;
+      const baseUrlChanged = bucket.provider.baseUrl !== nextProvider.baseUrl;
+      const identityChanged = providerIdentity(bucket.provider) !== providerIdentity(nextProvider);
+      bucket.provider = { ...nextProvider };
+      if (baseUrlChanged) {
+        bucket.cachePath = cacheFile(nextProvider);
+      }
+      if (identityChanged) resetBucketForIdentityChange(bucket);
     }
+    const previousPollSeconds = bucket.settings?.pollSeconds;
+    ensureBucketSettings(bucket);
     await bucket.loaded;
+    const created = bucket.created === true;
+    if (created) bucket.created = false;
+    if (pollActive && (created || previousPollSeconds !== bucket.settings?.pollSeconds)) {
+      scheduleBucketPoll(bucket);
+    }
     return bucket;
   }
 
@@ -735,7 +970,7 @@ export function apply(ctx, config) {
 
   /** Effective comment language ('zh' default, 'en' opt-in). */
   function commentLanguage() {
-    return settings.commentLanguage === 'en' ? 'en' : 'zh';
+    return currentSettings().commentLanguage === 'en' ? 'en' : 'zh';
   }
 
   /** Map an origin host to the platform whose API it speaks. */
@@ -832,6 +1067,7 @@ export function apply(ctx, config) {
 
   /** Persist the lightweight review state (no diff text). */
   function scheduleSave(bucket = currentBucket()) {
+    if (bucket.retired === true) return;
     if (bucket.saveTimer !== null) return;
     bucket.saveTimer = setTimeout(() => {
       bucket.saveTimer = null;
@@ -865,20 +1101,6 @@ export function apply(ctx, config) {
   /** Temp path next to the cache file: same directory keeps the rename atomic. */
   function cacheTempPath(bucket = currentBucket()) {
     return `${bucket.cachePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-  }
-
-  /** Rename with short retries: Windows sync tools can briefly lock the target (EBUSY/EPERM). */
-  async function renameWithRetry(from, to) {
-    const waitBefore = [0, 80, 240];
-    for (let attempt = 0; attempt < waitBefore.length; attempt += 1) {
-      if (waitBefore[attempt] > 0) await new Promise((resolve) => setTimeout(resolve, waitBefore[attempt]));
-      try {
-        await rename(from, to);
-        return;
-      } catch (error) {
-        if (attempt === waitBefore.length - 1) throw error;
-      }
-    }
   }
 
   /**
@@ -945,6 +1167,9 @@ export function apply(ctx, config) {
       finishedAt: saved.finishedAt ?? 0,
       headSha: saved.status === 'error' ? '' : (saved.headSha ?? ''),
       error: saved.status === 'reviewing' ? '应用重启，上一轮审查中断。' : (saved.error ?? null),
+      autoPublishError: saved.status === 'reviewing'
+        ? null
+        : (typeof saved.autoPublishError === 'string' && saved.autoPublishError !== '' ? saved.autoPublishError : null),
       pull: saved.pull ?? null,
       files: Array.isArray(saved.files) ? saved.files : [],
       filesTruncated: saved.filesTruncated === true,
@@ -1003,44 +1228,87 @@ export function apply(ctx, config) {
     }
   }
 
-  /** Provider config named by the workspace-scoped ?repo=&platform=&baseUrl= query, or null. */
-  function requestRepoConfig(req) {
+  /** Apply the repository's project overrides (including a non-empty baseUrl override) to an origin provider. */
+  function providerWithProjectOverrides(originProvider) {
+    const project = projectOverridesFor(bucketKeyOf(originProvider));
+    const overrideBase = typeof project.baseUrl === 'string' ? project.baseUrl.trim() : '';
+    return resolveProviderConfig({
+      ...baseSettings,
+      ...project,
+      platform: originProvider.platform,
+      repo: originProvider.repo,
+      baseUrl: overrideBase !== '' ? overrideBase : originProvider.baseUrl,
+    });
+  }
+
+  /** Origin-derived provider and identity for a request's ?repo=&platform=&baseUrl=, or null. */
+  function requestRepoInfo(req) {
     const url = pathOf(req);
     const repo = url.searchParams.get('repo') ?? '';
     const platform = url.searchParams.get('platform') ?? '';
     if (repo === '' || platform === '') return null;
-    const baseUrl = platform === 'github'
+    const queryBase = platform === 'github'
       ? 'https://api.github.com'
-      : (url.searchParams.get('baseUrl') ?? settings.baseUrl);
-    return resolveProviderConfig({
-      ...settings,
-      platform,
-      repo,
-      baseUrl,
-    });
+      : (url.searchParams.get('baseUrl') ?? baseSettings.baseUrl);
+    const originProvider = resolveProviderConfig({ ...baseSettings, platform, repo, baseUrl: queryBase });
+    return {
+      origin: { platform: originProvider.platform, repo: originProvider.repo, baseUrl: originProvider.baseUrl },
+      provider: providerWithProjectOverrides(originProvider),
+    };
+  }
+
+  /** Provider config named by the workspace-scoped ?repo=&platform=&baseUrl= query, or null. */
+  function requestRepoConfig(req) {
+    return requestRepoInfo(req)?.provider ?? null;
   }
 
   /** Resolve this request's repository bucket (the route wrapper already scopes it). */
   async function ensureRepoFor(req) {
-    const next = requestRepoConfig(req);
-    return next === null ? currentBucket() : ensureBucket(next);
+    const info = requestRepoInfo(req);
+    return info === null ? currentBucket() : ensureBucket(info.provider, info.origin);
   }
 
   /** Run `task` inside the repository bucket named by the request, when it names one. */
   async function withRequestBucket(req, task) {
-    const next = requestRepoConfig(req);
-    if (next === null) return bucketScope.run(currentBucket(), task);
-    const known = repoBuckets.has(bucketKeyOf(next));
-    const bucket = await ensureBucket(next);
+    const info = requestRepoInfo(req);
+    if (info === null) return bucketScope.run(currentBucket(), task);
+    const known = repoBuckets.has(bucketKeyOf(info.provider));
+    const bucket = await ensureBucket(info.provider, info.origin);
     if (!known) void refreshPullsIn(bucket);
     return bucketScope.run(bucket, task);
+  }
+
+  /** Per-bucket poll timers: each project polls at its own effective pollSeconds. */
+  const pollTimers = new Map();
+  let pollActive = false;
+
+  function clearPollTimer(bucket) {
+    const timer = pollTimers.get(bucket);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      pollTimers.delete(bucket);
+    }
+  }
+
+  function scheduleBucketPoll(bucket) {
+    if (bucket.retired === true) return;
+    clearPollTimer(bucket);
+    const maxSeconds = Math.floor(2147483647 / 1000);
+    const seconds = Math.min(maxSeconds, Math.max(15, Number(bucket.settings?.pollSeconds) || DEFAULTS.pollSeconds));
+    const timer = setTimeout(() => {
+      if (pollTimers.get(bucket) !== timer) return;
+      pollTimers.delete(bucket);
+      void refreshPullsIn(bucket);
+      if (pollActive && bucket.retired !== true) scheduleBucketPoll(bucket);
+    }, seconds * 1000);
+    pollTimers.set(bucket, timer);
   }
 
   // ---------- provider client ----------
 
   async function ensureClient(bucket = currentBucket()) {
     if (bucket.client !== null) return bucket.client;
-    const token = await resolveToken(settings, bucket.provider);
+    const token = await resolveToken(baseSettings, bucket.provider);
     if (token === null || token === undefined) {
       bucket.tokenMissing = true;
       throw new HarnessError(
@@ -1049,7 +1317,7 @@ export function apply(ctx, config) {
       );
     }
     bucket.tokenMissing = false;
-    bucket.client = createClient(settings, bucket.provider, token);
+    bucket.client = createClient(bucket.settings ?? baseSettings, bucket.provider, token);
     return bucket.client;
   }
 
@@ -1150,6 +1418,7 @@ export function apply(ctx, config) {
 
   /** Poll one repository bucket from its own async scope. */
   function refreshPullsIn(bucket) {
+    if (bucket.retired === true) return Promise.resolve();
     return bucketScope.run(bucket, () => refreshPulls());
   }
 
@@ -1158,17 +1427,20 @@ export function apply(ctx, config) {
     // No configured repository yet: workspace sessions activate one from their git origin.
     if (state.provider.repo === '' || state.provider.baseUrl === '') return;
     state.pollRunning = true;
+    const bucket = currentBucket();
+    const generation = bucket.refreshGeneration ?? 0;
     try {
       const client = await ensureClient();
       // The provider asks for one extra entry: a full page means older PRs were cut off,
       // and the panel says so instead of silently hiding them.
       const fetched = await client.listOpenPulls();
+      if (bucket.retired === true || (bucket.refreshGeneration ?? 0) !== generation) return;
       const prs = fetched.slice(0, MAX_LISTED_PRS);
       state.prs = prs;
       state.prsTruncated = fetched.length > MAX_LISTED_PRS;
       state.lastPollAt = Date.now();
       state.lastPollError = null;
-      if (settings.autoReview !== false) {
+      if (currentSettings().autoReview !== false) {
         for (const pr of prs) {
           if (pr.headSha === '') continue;
           const record = state.reviews.get(pr.number);
@@ -1210,6 +1482,7 @@ export function apply(ctx, config) {
       finishedAt: 0,
       headSha: '',
       error: null,
+      autoPublishError: null,
       pull: null,
       files: [],
       filesTruncated: false,
@@ -1260,6 +1533,7 @@ export function apply(ctx, config) {
     record.filesTruncated = false;
     record.pullChat = [];
     record.comment = null;
+    record.autoPublishError = null;
     record.run = null;
     // `dismissed` is PR-level memory and survives the round.
   }
@@ -1269,7 +1543,7 @@ export function apply(ctx, config) {
    * reads the changed-file list, so it runs before any agent starts. A retry of the same head
    * keeps the earlier decision and whatever the diagram already holds.
    */
-  function evaluateDiagramGate(record) {
+  function evaluateDiagramGate(record, settings = currentSettings()) {
     const round = currentRoundEntry(record);
     const headSha = record.headSha ?? record.pull?.headSha ?? '';
     if (round.diagram !== null && round.diagram !== undefined && round.diagram.headSha === headSha) return round.diagram;
@@ -1311,6 +1585,7 @@ export function apply(ctx, config) {
       record.startedAt = now;
       record.finishedAt = 0;
       record.error = null;
+      record.autoPublishError = null;
       // Both caches are keyed by path only; a new head (or a retry after new commits)
       // must fetch again or the analysis would read the previous head's code.
       record.diffFiles = undefined;
@@ -1555,6 +1830,7 @@ export function apply(ctx, config) {
   /** Agent-driven review: fetch context, then let the read-only agent write results. */
   async function runAgentReview(record, generation) {
     if (record.reviewGeneration !== generation) return;
+    const runSettings = currentSettings();
     // Fence any previous run before awaiting its cancel: its late completion must not write
     // this record's status after a new run owns it. The prior run is still passed to the
     // runner so a same-round retry can reuse its analyses.
@@ -1584,8 +1860,8 @@ export function apply(ctx, config) {
       return;
     }
     if (record.reviewGeneration !== generation) return;
-    evaluateDiagramGate(record);
-    const selection = resolveSelection(ctx, settings);
+    evaluateDiagramGate(record, runSettings);
+    const selection = resolveSelection(ctx, runSettings);
     const worktree = await prepareReviewWorktree(record);
     if (record.reviewGeneration !== generation) {
       await worktree.cleanup();
@@ -1604,7 +1880,7 @@ export function apply(ctx, config) {
           if (record.reviewGeneration !== generation) return;
           runner = createReviewRunner({
             ctx,
-            settings,
+            settings: runSettings,
             record,
             selection,
             cwd: worktree.cwd,
@@ -1616,7 +1892,7 @@ export function apply(ctx, config) {
               if (bound === '') return;
               agentReviewBinding.set(bound, { repoKey: record.repoKey ?? currentBucket().repoKey, number: record.number });
             },
-            analyze: settings.autoAnalyze !== false,
+            analyze: runSettings.autoAnalyze !== false,
             onChange: () => scheduleSave(),
           });
           agentRuns.set(runKey, runner);
@@ -1645,6 +1921,13 @@ export function apply(ctx, config) {
     record.finishedAt = Date.now();
     currentRoundEntry(record).finishedAt = record.finishedAt;
     scheduleSave();
+    if (record.status === 'done') {
+      try {
+        await maybeAutoPublish(record, generation);
+      } catch (error) {
+        console.warn(`[pr-review] PR #${record.number} 自动发布流程异常`, error);
+      }
+    }
   }
 
   /** PR number → active agent review runner (one per PR). */
@@ -1719,7 +2002,7 @@ export function apply(ctx, config) {
       conclusionViewOf(record.conclusion, record.findings, record.report?.order ?? []),
       { language: commentLanguage(), analysis: entry },
     );
-    const { answer, findingOps, conclusionOps } = parseChatReply(await callModel(ctx, settings, prompt));
+    const { answer, findingOps, conclusionOps } = parseChatReply(await callModel(ctx, currentSettings(), prompt));
     if (entry === null) {
       record.pullChat.push({ role: 'user', text: question }, { role: 'assistant', text: answer });
     } else {
@@ -1782,14 +2065,19 @@ export function apply(ctx, config) {
         });
         return;
       }
-      const nextProvider = resolveProviderConfig({
-        ...settings,
+      const originProvider = resolveProviderConfig({
+        ...baseSettings,
         platform: info.platform,
         repo: info.repo,
         baseUrl: info.baseUrl,
       });
+      const nextProvider = providerWithProjectOverrides(originProvider);
       const known = repoBuckets.has(bucketKeyOf(nextProvider));
-      const bucket = await ensureBucket(nextProvider);
+      const bucket = await ensureBucket(nextProvider, {
+        platform: originProvider.platform,
+        repo: originProvider.repo,
+        baseUrl: originProvider.baseUrl,
+      });
       lastActivatedBucket = bucket;
       // The workspace directory is stored on this repository's own bucket, so another open
       // workspace activating its repository cannot replace it.
@@ -1809,10 +2097,11 @@ export function apply(ctx, config) {
       const current = currentProvider();
       const reviews = {};
       for (const [number, record] of state.reviews) reviews[number] = reviewSummary(record);
+      const effective = currentSettings();
       let modelLabel = '';
       try {
         const { resolveSelection } = await import('./llm.js');
-        const selection = resolveSelection(ctx, settings);
+        const selection = resolveSelection(ctx, effective);
         modelLabel = `${selection.provider}/${selection.model}`;
       } catch {
         modelLabel = '';
@@ -1822,10 +2111,12 @@ export function apply(ctx, config) {
         platform: current.platform,
         repo: current.repo,
         baseUrl: current.baseUrl,
-        autoReview: settings.autoReview !== false,
-        autoAnalyze: settings.autoAnalyze === true,
-        autoDiagram: settings.autoDiagram !== false,
-        pollSeconds: settings.pollSeconds,
+        autoReview: effective.autoReview !== false,
+        autoAnalyze: effective.autoAnalyze === true,
+        autoDiagram: effective.autoDiagram !== false,
+        autoPublish: effective.autoPublish === true,
+        runTests: effective.runTests !== false,
+        pollSeconds: effective.pollSeconds,
         commentLanguage: commentLanguage(),
         lastPollAt: state.lastPollAt,
         lastPollError: state.lastPollError,
@@ -1837,6 +2128,176 @@ export function apply(ctx, config) {
         saveError: state.saveError,
         reviews,
       });
+    },
+  });
+
+  /** Validate one settings patch against the Config schema; returns normalized values for patched keys. */
+  function validateSettingsPatch(scope, overrides) {
+    const allowed = scope === 'global' ? EDITABLE_GLOBAL_FIELDS : EDITABLE_PROJECT_FIELDS;
+    if (!isPlainObject(overrides)) throw new Error('overrides 必须是对象');
+    for (const key of Object.keys(overrides)) {
+      if (!allowed.includes(key)) throw new Error(`不支持的设置字段：${key}`);
+      const value = overrides[key];
+      if (value === null) throw new Error(`不支持的设置值：${key}`);
+      if (typeof value === 'number' && !Number.isFinite(value)) throw new Error(`不支持的设置值：${key}`);
+      if (key === 'testCommand'
+        && (!Array.isArray(value) || value.some((item) => typeof item !== 'string' || item.trim() === ''))) {
+        throw new Error('testCommand 必须是字符串数组');
+      }
+    }
+    const merged = {
+      ...baseSettings,
+      ...(scope === 'project' ? projectOverridesFor(currentBucket().repoKey) : {}),
+      ...overrides,
+    };
+    const validated = Config(merged);
+    for (const [key, value] of Object.entries(validated)) {
+      if (typeof value === 'number' && !Number.isFinite(value)) throw new Error(`不支持的设置值：${key}`);
+    }
+    const normalized = {};
+    for (const key of Object.keys(overrides)) {
+      if (key === 'pollSeconds' && typeof validated[key] === 'number' && validated[key] > 2147483) {
+        throw new Error('pollSeconds 过大');
+      }
+      normalized[key] = validated[key];
+    }
+    return normalized;
+  }
+
+  function editableView(values, fields) {
+    const out = {};
+    for (const key of fields) out[key] = values[key];
+    return out;
+  }
+
+  function settingsResponseFor(req) {
+    const bucket = currentBucket();
+    const hasProject = requestRepoConfig(req) !== null;
+    const effective = bucket.settings ?? baseSettings;
+    return {
+      ok: true,
+      project: hasProject
+        ? {
+            key: bucket.repoKey,
+            platform: bucket.provider.platform,
+            repo: bucket.provider.repo,
+            originBaseUrl: bucket.origin?.baseUrl ?? '',
+            overrides: { ...(projectOverrides.get(bucket.repoKey) ?? {}) },
+            effective: {
+              platform: bucket.provider.platform,
+              repo: bucket.provider.repo,
+              ...editableView(effective, EDITABLE_PROJECT_FIELDS),
+            },
+          }
+        : null,
+      global: {
+        overrides: { ...globalOverrides },
+        effective: editableView(baseSettings, EDITABLE_GLOBAL_FIELDS),
+      },
+    };
+  }
+
+  /** Serialize concurrent settings saves so each write and rollback sees a consistent state. */
+  let settingsWriteChain = Promise.resolve();
+  function withSettingsLock(task) {
+    const run = settingsWriteChain.then(task, task);
+    settingsWriteChain = run.then(() => {}, () => {});
+    return run;
+  }
+
+  /** Recompute providers, effective settings and timers after saved overrides change. */
+  async function applySettingsChange(scope, changedBucket) {
+    if (scope === 'global') Object.assign(baseSettings, DEFAULTS, configObject, globalOverrides);
+    const affected = scope === 'global' ? [...repoBuckets.values()] : [changedBucket];
+    for (const bucket of affected) {
+      const previousPollSeconds = bucket.settings?.pollSeconds;
+      if (bucket === initialBucket && bucket.origin === null) {
+        await replaceInitialBucket(resolveProviderConfig(baseSettings));
+        if (initialBucket === bucket && pollActive && previousPollSeconds !== initialBucket.settings?.pollSeconds) {
+          scheduleBucketPoll(initialBucket);
+        }
+        continue;
+      }
+      const origin = bucket.origin;
+      const nextProvider = providerWithProjectOverrides(origin !== null
+        ? { platform: origin.platform, repo: origin.repo, baseUrl: origin.baseUrl }
+        : resolveProviderConfig({
+            ...baseSettings,
+            platform: bucket.provider.platform,
+            repo: bucket.provider.repo,
+            baseUrl: baseSettings.baseUrl,
+          }));
+      const identityChanged = providerIdentity(bucket.provider) !== providerIdentity(nextProvider);
+      const baseUrlChanged = bucket.provider.baseUrl !== nextProvider.baseUrl;
+      bucket.provider = nextProvider;
+      if (baseUrlChanged) bucket.cachePath = cacheFile(nextProvider);
+      if (identityChanged) resetBucketForIdentityChange(bucket);
+      ensureBucketSettings(bucket);
+      if (pollActive && (identityChanged || previousPollSeconds !== bucket.settings?.pollSeconds)) {
+        scheduleBucketPoll(bucket);
+      }
+    }
+  }
+
+  route(`${PREFIX}/settings`, {
+    GET: async (req, res) => {
+      sendJson(res, 200, settingsResponseFor(req));
+    },
+    POST: async (req, res) => {
+      const text = await readBoundedBody(req);
+      const body = text === null ? null : parseBody(text);
+      if (!isPlainObject(body)) {
+        sendError(res, 400, 'bad-request', '请求体必须是 JSON 对象');
+        return;
+      }
+      const scope = body.scope === undefined ? 'project' : body.scope;
+      if (scope !== 'project' && scope !== 'global') {
+        sendError(res, 400, 'bad-request', 'scope 必须是 project 或 global');
+        return;
+      }
+      if (scope === 'project' && requestRepoConfig(req) === null) {
+        sendError(res, 400, 'bad-request', '没有当前项目，请先打开一个 git 工作区');
+        return;
+      }
+      const result = await withSettingsLock(async () => {
+        let normalized;
+        try {
+          normalized = validateSettingsPatch(scope, body.overrides);
+        } catch (error) {
+          return { status: 400, code: 'bad-request', message: error instanceof Error ? error.message : String(error) };
+        }
+        const bucket = currentBucket();
+        const previousGlobal = { ...globalOverrides };
+        const hadProjectOverride = projectOverrides.has(bucket.repoKey);
+        const previousProject = scope === 'project'
+          ? { ...(projectOverrides.get(bucket.repoKey) ?? {}) }
+          : null;
+        if (scope === 'global') Object.assign(globalOverrides, normalized);
+        else projectOverrides.set(bucket.repoKey, { ...previousProject, ...normalized });
+        const snapshot = {
+          global: { ...globalOverrides },
+          projects: Object.fromEntries([...projectOverrides].map(([key, value]) => [key, { ...value }])),
+        };
+        try {
+          await writeSettingsFile(snapshot);
+        } catch (error) {
+          for (const key of Object.keys(globalOverrides)) delete globalOverrides[key];
+          Object.assign(globalOverrides, previousGlobal);
+          if (scope === 'project') {
+            if (hadProjectOverride) projectOverrides.set(bucket.repoKey, previousProject);
+            else projectOverrides.delete(bucket.repoKey);
+          }
+          return {
+            status: 500,
+            code: 'save-failed',
+            message: `保存设置失败：${error instanceof Error ? error.message : String(error)}`,
+          };
+        }
+        await applySettingsChange(scope, bucket);
+        return { status: 200, payload: settingsResponseFor(req) };
+      });
+      if (result.status === 200) sendJson(res, 200, result.payload);
+      else sendError(res, result.status, result.code, result.message);
     },
   });
 
@@ -2021,25 +2482,73 @@ export function apply(ctx, config) {
       selection: { total: nonHidden.length, included: selected.length },
     });
     record.publishing = true;
+    const targetEntry = currentRoundEntry(record);
+    const targetRound = record.round ?? 1;
     try {
       const client = await ensureClient();
       const result = await client.createComment(record.number, markdown);
       const entry = {
         id: result.id,
         url: typeof result.url === 'string' ? result.url : '',
-        round,
+        round: targetRound,
         snapshotVersion: versionNumber,
         includeIds: includeIds === null ? null : [...includeIds],
         publishedAt: Date.now(),
         itemCount: selected.length,
       };
-      record.comment = { id: result.id, url: entry.url, publishedAt: entry.publishedAt };
-      currentRoundEntry(record).published.push(entry);
-      setCurrentRoundFeedback(record, null);
+      const created = { id: result.id, url: entry.url, publishedAt: entry.publishedAt };
+      targetEntry.published.push(entry);
+      if (currentRoundEntry(record) === targetEntry) {
+        record.comment = created;
+        setCurrentRoundFeedback(record, null);
+        record.autoPublishError = null;
+      }
       scheduleSave();
-      return { comment: record.comment, published: allPublished(record) };
+      return { comment: created, published: allPublished(record) };
     } finally {
       record.publishing = false;
+    }
+  }
+
+  /** After a complete round, publish the fresh conclusion when the project enables autoPublish. */
+  async function maybeAutoPublish(record, generation) {
+    const bucket = bucketOfRecord(record);
+    if (bucket.retired === true || bucket.reviews.get(record.number) !== record) return;
+    const startRound = record.round ?? 1;
+    const startEntry = currentRoundEntry(record);
+    try {
+      await bucketScope.run(bucket, async () => {
+        if (bucket.retired === true || bucket.reviews.get(record.number) !== record) return;
+        if (currentSettings().autoPublish !== true) return;
+        if (record.status !== 'done') return;
+        const snapshot = latestSnapshotOf(record);
+        if (snapshot === null) return;
+        const round = record.round ?? 1;
+        const versionNumber = Number(snapshot.version) || 0;
+        const already = allPublished(record)
+          .some((entry) => (entry.round ?? 1) === round && (Number(entry.snapshotVersion) || 0) === versionNumber);
+        if (already) return;
+        if (record.publishing === true) return;
+        try {
+          await publishReviewComment(record, { includeIds: null, force: false });
+        } catch (error) {
+          const code = typeof error?.code === 'string' ? error.code : '';
+          if (code === 'already-published' || code === 'publishing') return;
+          const ownsRecord = (generation === undefined || record.reviewGeneration === generation)
+            && (record.round ?? 1) === startRound
+            && currentRoundEntry(record) === startEntry;
+          const message = error instanceof Error && error.message !== ''
+            ? error.message
+            : (typeof error === 'string' && error !== '' ? error : '自动发布评论失败');
+          if (ownsRecord) {
+            record.autoPublishError = message;
+            scheduleSave();
+          }
+          console.warn(`[pr-review] PR #${record.number} 自动发布评论失败`, error);
+        }
+      });
+    } catch (error) {
+      console.warn(`[pr-review] PR #${record.number} 自动发布流程异常`, error);
     }
   }
 
@@ -2351,7 +2860,7 @@ export function apply(ctx, config) {
     const diffFiles = await ensureDiffFiles(record);
     const diff = diffFiles.get(filePath);
     if (diff === undefined) return `${filePath}：没有找到该文件的 diff（可能没有变更或路径不对）。`;
-    const limit = Math.max(4000, Number(settings.maxDiffCharsPerFile) || 14000);
+    const limit = Math.max(4000, Number(currentSettings().maxDiffCharsPerFile) || 14000);
     const text = diff.text.length > limit ? `${diff.text.slice(0, limit)}\n…（已截断，共 ${diff.text.length} 字符；完整内容见审查面板）` : diff.text;
     return text;
   }
@@ -2868,7 +3377,8 @@ export function apply(ctx, config) {
         async execute(args, exec) {
           const record = requireToolReview(exec.agent, args.number);
           assertTestRunner(record, exec.agent);
-          if (settings.runTests === false) {
+          const testSettings = currentSettings();
+          if (testSettings.runTests === false) {
             throw toolError(TOOL_ERROR.conflict, '测试执行已关闭（runTests: false）。');
           }
           const cwd = record.reviewCwd;
@@ -2881,7 +3391,7 @@ export function apply(ctx, config) {
           } catch (error) {
             throw toolError(TOOL_ERROR.invalidArgs, error instanceof Error ? error.message : String(error));
           }
-          const resolved = resolveTestCommand(settings, cwd);
+          const resolved = resolveTestCommand(testSettings, cwd);
           if (resolved === null) {
             throw toolError(TOOL_ERROR.invalidArgs, '未配置测试命令，且无法从仓库 manifest 探测；请在 cordis.patch.yml 配置 testCommand。');
           }
@@ -2901,10 +3411,10 @@ export function apply(ctx, config) {
             filter,
             cwd,
             env: sanitizeTestEnv(),
-            timeoutMs: settings.testTimeoutMs,
-            outputChars: settings.testOutputChars,
+            timeoutMs: testSettings.testTimeoutMs,
+            outputChars: testSettings.testOutputChars,
             signal: controller.signal,
-            spawn: typeof settings.testSpawn === 'function' ? settings.testSpawn : undefined,
+            spawn: typeof testSettings.testSpawn === 'function' ? testSettings.testSpawn : undefined,
           });
           activeTestRuns.set(testKey, { abort: () => controller.abort(), done: run });
           let result;
@@ -3644,13 +4154,17 @@ export function apply(ctx, config) {
   initialBucket.loaded = loadCache(initialBucket);
   void initialBucket.loaded.then(() => refreshPullsIn(initialBucket));
 
-  const pollSeconds = Math.max(15, Number(settings.pollSeconds) || DEFAULTS.pollSeconds);
   ctx.effect(() => {
-    const timer = setInterval(() => {
-      for (const bucket of repoBuckets.values()) void refreshPullsIn(bucket);
-    }, pollSeconds * 1000);
-    return () => clearInterval(timer);
-  }, `pr-review: poll every ${pollSeconds}s`);
+    pollActive = true;
+    for (const bucket of repoBuckets.values()) {
+      bucket.created = false;
+      scheduleBucketPoll(bucket);
+    }
+    return () => {
+      pollActive = false;
+      for (const bucket of [...pollTimers.keys()]) clearPollTimer(bucket);
+    };
+  }, 'pr-review: poll open pull requests');
 
   ctx.effect(() => () => {
     // Synchronous flush for every repository: teardown may be the last turn the event loop gets.

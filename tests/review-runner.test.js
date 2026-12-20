@@ -179,6 +179,19 @@ test('the runner creates a read-only review agent and sends the task prompt', as
   assert.equal(ctx.disposed.length, 1);
 });
 
+test('an empty reviewAgentPreset falls back to the default read-only preset', async () => {
+  const record = fakeRecord(['src/a.js']);
+  const ctx = fakeCtx((message) => {
+    record.analyses.set('src/a.js', { status: 'done', updatedAt: Date.now() });
+    completeReview(record);
+  });
+  await runnerFor(record, ctx, { reviewAgentPreset: '' }).start();
+  assert.equal(ctx.created.length, 1);
+  assert.equal(ctx.created[0].meta.agentPreset, 'pr-review-readonly');
+  assert.equal(ctx.mounts.length, 1);
+  assert.equal(ctx.mounts[0].id, 'pr-review-readonly');
+});
+
 test('the task prompt asks for a per-hunk walkthrough on every file analysis', async () => {
   const record = fakeRecord(['src/a.js']);
   const prompts = [];

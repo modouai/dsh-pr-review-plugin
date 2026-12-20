@@ -1097,6 +1097,22 @@ window.__ModuleLoader__.load({
 .prr-sidebar .prr-detail-head{padding:6px 8px;gap:6px}
 .prr-sidebar .prr-detail-body{padding:10px 12px 16px}
 .prr-sidebar .prr-diffcol{flex:1 1 auto}
+.prr-settings-modal{width:min(680px,100%)}
+.prr-settings-tabs{flex:0 0 auto;display:flex;gap:6px;padding:8px 14px 0;border-bottom:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2)}
+.prr-settings-tab{flex:0 0 auto;padding:6px 10px;border:0;border-bottom:2px solid transparent;background:transparent;color:var(--dsw-alias-label-secondary);font:12.5px/1.4 inherit;cursor:pointer}
+.prr-settings-tab[data-active="true"]{border-bottom-color:var(--dsw-alias-brand-primary);color:var(--dsw-alias-label-primary);font-weight:600}
+.prr-settings-readonly{display:grid;grid-template-columns:150px 1fr;gap:4px 10px;margin-bottom:10px;padding:8px 10px;border-radius:8px;background:var(--dsw-alias-bg-layer-2);font-size:12px}
+.prr-settings-section{margin-bottom:14px}
+.prr-settings-section-title{margin:0 0 6px;font-size:12px;font-weight:600;color:var(--dsw-alias-label-secondary)}
+.prr-settings-row{display:grid;grid-template-columns:150px minmax(0,1fr);align-items:center;gap:8px;margin-bottom:6px;font-size:12px}
+.prr-settings-label{color:var(--dsw-alias-label-secondary);font-size:12px}
+.prr-settings-input{width:100%;min-width:0;height:26px;padding:2px 7px;border:1px solid var(--dsw-alias-border-l1);border-radius:6px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font:12px/1.4 inherit;box-sizing:border-box}
+.prr-settings-textarea{height:auto;min-height:48px;resize:vertical;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.prr-settings-check{display:inline-flex;align-items:center;gap:6px;margin:0 0 6px 0;font-size:12px;cursor:pointer}
+.prr-settings-check input{margin:0}
+.prr-settings-hint{grid-column:1 / -1;color:var(--dsw-alias-label-secondary);font-size:11px}
+.prr-settings-modal > .prr-modal-error{flex:0 0 auto;margin:0 16px 8px}
+.prr-auto-publish-warn{margin:0 0 8px;padding:6px 9px;border-radius:8px;background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 13%,transparent);color:var(--dsw-alias-state-warn-primary);font-size:12px;word-break:break-word}
 `;
 
     function Pill(props) {

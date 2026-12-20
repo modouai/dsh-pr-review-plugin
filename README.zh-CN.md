@@ -160,6 +160,7 @@ dsh --profile <name> --dump-config
 | `autoReview` | 布尔 | `true` | PR 首次出现或 head sha 变化时自动开启一轮审查。设为 `false` 后只在点「立即审查」时审查。失败的轮次 5 分钟后重试。 |
 | `autoAnalyze` | 布尔 | `true` | Agent 任务是否包含逐文件分析；关闭时 Agent 只写总体报告与结论。 |
 | `autoDiagram` | 布尔 | `true` | 审查轮次是否自动出变更图。关闭之后开始的轮次既不要求审查 Agent 出图，也不下发变更图数据。 |
+| `autoPublish` | 布尔 | `false` | 审查轮次 `done` 且写回新结论后自动发布一条 PR 评论（全部非隐藏条目）；同轮同版本不重复发布，失败记录在结论页错误提示中。 |
 | `runTests` | 布尔 | `true` | 是否允许审查 Agent 跑测试；关闭后 `review_run_tests` 直接拒绝。 |
 | `testCommand` | 字符串数组 | `[]` | 显式测试命令（argv 数组，不经 shell），如 `["cargo", "test"]`；为空时按仓库 manifest 探测。 |
 | `testTimeoutMs` | 数字，≥ 1000 | `300000` | 单次测试超时毫秒数；超时杀整个进程组。 |
@@ -167,6 +168,8 @@ dsh --profile <name> --dump-config
 | `commentLanguage` | `zh`、`en` | `zh` | 发布评论的语言（固定标签、标题、附录、署名行），也是内置提示词要求模型使用的输出语言：逐文件分析、最终结论、讨论回答、反馈解析。默认 `zh`，英文仓库需要显式设置 `commentLanguage: en`。语言只在生成时生效，已生成的内容不会被重写。 |
 
 运行测试会以当前用户权限执行 PR 的测试代码。v1 的边界只有临时 worktree、无 shell、环境变量清洗、超时和单并发，没有网络/文件系统沙箱；不想跑测试的仓库设 `runTests: false`。临时 worktree 会复用工作区里已装好的依赖（软链 `node_modules`，含两级子包），探测到的命令因此能真正跑起来；只有两边 lockfile 一致时才软链。测试进程可以透过软链写主工作区的依赖，跑不可信 PR 前请确认接受这一点。工作区没有依赖时，结果会明确写「测试没有真正执行」，不能当成测试失败。
+
+插件配置是全局默认；面板顶部的齿轮按钮可以打开设置弹窗，按「当前项目（仓库）」或「全局默认」修改除 `token` 外的全部配置。可视化设置保存在 `~/.dsh/pr-review/settings.json`，优先级为：项目覆盖 > 全局覆盖 > `cordis.patch.yml` > 默认值；项目覆盖可覆盖该仓库的 `baseUrl`、`organizationId`、`projectId` 等参数。项目作用域里 platform 与 repo 由 origin 决定、只读展示；baseUrl 留空表示跟随工作区 origin。`token` 仍只从插件配置、环境变量或 CLI 登录读取，不写入设置文件。
 
 ### 模型与上限
 
