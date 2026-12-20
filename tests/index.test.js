@@ -4784,3 +4784,146 @@ test('project baseUrl change clears cached PRs after identity change', async () 
     await plugin.dispose();
   }
 });
+
+test('autoPublish publishes the conclusion once a round finishes done', async () => {
+  const workspace = await makeGitWorkspace();
+  const fetchWithComments = (url, init) => {
+    if (String(url).includes('/issues/1/comments') && init?.method === 'POST') {
+      return jsonResponse(201, { id: 901, html_url: 'https://git.example/comment/901' });
+    }
+    return agentFetch(workspace.headSha)(url, init);
+  };
+  const plugin = await setup({
+    reviews: {},
+    skipLoadedCheck: true,
+    fetch: fetchWithComments,
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      for (const file of ['src/a.js', 'src/b.js']) {
+        await executeTool('review_update_analysis', {
+          path: file,
+          revision: revisionOf(await executeTool('review_get', {}, agent)),
+          summary: '分析完成',
+          findings: [],
+        }, agent);
+      }
+      await writeReportAndConclusion(executeTool, agent);
+    },
+  });
+  try {
+    const context = await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
+    assert.equal(context.json.supported, true);
+    const saved = await plugin.call('/pr-review-api/settings', 'POST', {
+      scope: 'global',
+      overrides: { autoPublish: true },
+    });
+    assert.equal(saved.status, 200);
+    await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
+    const done = await plugin.waitFor(
+      1,
+      (review) => review.status === 'done' && review.published.some((entry) => entry.id === 901),
+      8000,
+    );
+    assert.equal(done.status, 'done');
+    assert.equal(done.autoPublishError, null);
+    assert.equal(done.report.summary, 'Agent 报告');
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('autoPublish stays off by default and does not publish incomplete rounds', async () => {
+  const workspace = await makeGitWorkspace();
+  const fetchWithComments = (url, init) => {
+    if (String(url).includes('/issues/1/comments') && init?.method === 'POST') {
+      return jsonResponse(201, { id: 901, html_url: 'https://git.example/comment/901' });
+    }
+    return agentFetch(workspace.headSha)(url, init);
+  };
+  const plugin = await setup({
+    reviews: {},
+    skipLoadedCheck: true,
+    fetch: fetchWithComments,
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      for (const file of ['src/a.js', 'src/b.js']) {
+        await executeTool('review_update_analysis', {
+          path: file,
+          revision: revisionOf(await executeTool('review_get', {}, agent)),
+          summary: '分析完成',
+          findings: [],
+        }, agent);
+      }
+      await writeReportAndConclusion(executeTool, agent);
+    },
+  });
+  try {
+    await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
+    await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
+    const done = await plugin.waitFor(1, (review) => review.status === 'done', 8000);
+    assert.equal(done.published.length, 0, 'default autoPublish is false');
+  } finally {
+    await plugin.dispose();
+  }
+
+  const incomplete = await setup({
+    reviews: {},
+    skipLoadedCheck: true,
+    fetch: fetchWithComments,
+    config: { autoPublish: true },
+    onAgentFollowup: async () => {},
+  });
+  try {
+    await incomplete.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
+    await incomplete.call('/pr-review-api/review', 'POST', { number: 1, force: true });
+    const finished = await incomplete.waitFor(1, (review) => review.status !== 'reviewing', 8000);
+    assert.notEqual(finished.status, 'done');
+    assert.equal(finished.published.length, 0);
+  } finally {
+    await incomplete.dispose();
+  }
+});
+
+test('autoPublish failure is recorded without changing round status and clears after publish', async () => {
+  const workspace = await makeGitWorkspace();
+  let failComments = true;
+  const fetchWithComments = (url, init) => {
+    if (String(url).includes('/issues/1/comments') && init?.method === 'POST') {
+      if (failComments) return jsonResponse(500, { message: 'comment API down' });
+      return jsonResponse(201, { id: 901, html_url: 'https://git.example/comment/901' });
+    }
+    return agentFetch(workspace.headSha)(url, init);
+  };
+  const plugin = await setup({
+    reviews: {},
+    skipLoadedCheck: true,
+    fetch: fetchWithComments,
+    config: { autoPublish: true },
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      for (const file of ['src/a.js', 'src/b.js']) {
+        await executeTool('review_update_analysis', {
+          path: file,
+          revision: revisionOf(await executeTool('review_get', {}, agent)),
+          summary: '分析完成',
+          findings: [],
+        }, agent);
+      }
+      await writeReportAndConclusion(executeTool, agent);
+    },
+  });
+  try {
+    await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
+    await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
+    const failed = await plugin.waitFor(1, (review) => review.status === 'done' && typeof review.autoPublishError === 'string', 8000);
+    assert.equal(failed.status, 'done');
+    assert.equal(failed.published.length, 0);
+    assert.match(failed.autoPublishError, /comment API down|500/);
+
+    failComments = false;
+    const manual = await plugin.runTool('review_publish');
+    assert.match(manual, /已发布审查评论/);
+    const cleared = await plugin.review();
+    assert.equal(cleared.autoPublishError, null);
+    assert.ok(cleared.published.some((entry) => entry.id === 901));
+  } finally {
+    await plugin.dispose();
+  }
+});
