@@ -21,22 +21,22 @@ window.__ModuleLoader__.load({
         repo: { type: 'text', label: 'setRepo' },
         organizationId: { type: 'text', label: 'setOrganizationId' },
         projectId: { type: 'text', label: 'setProjectId' },
-        pollSeconds: { type: 'number', label: 'setPollSeconds' },
+        pollSeconds: { type: 'number', min: 15, label: 'setPollSeconds' },
         autoReview: { type: 'boolean', label: 'setAutoReview' },
         autoAnalyze: { type: 'boolean', label: 'setAutoAnalyze' },
         autoDiagram: { type: 'boolean', label: 'setAutoDiagram' },
         autoPublish: { type: 'boolean', label: 'setAutoPublish' },
         runTests: { type: 'boolean', label: 'setRunTests' },
         testCommand: { type: 'command', label: 'setTestCommand' },
-        testTimeoutMs: { type: 'number', label: 'setTestTimeoutMs' },
-        testOutputChars: { type: 'number', label: 'setTestOutputChars' },
+        testTimeoutMs: { type: 'number', min: 1000, label: 'setTestTimeoutMs' },
+        testOutputChars: { type: 'number', min: 1000, label: 'setTestOutputChars' },
         commentLanguage: { type: 'select', options: ['zh', 'en'], label: 'setCommentLanguage' },
         provider: { type: 'text', label: 'setProvider' },
         model: { type: 'text', label: 'setModel' },
         reasoningEffort: { type: 'select', options: ['off', 'low', 'high', 'max'], label: 'setReasoningEffort' },
-        maxDiffCharsPerFile: { type: 'number', label: 'setMaxDiffCharsPerFile' },
-        reviewCoverageRetries: { type: 'number', label: 'setReviewCoverageRetries' },
-        reviewAgentMaxTokens: { type: 'number', label: 'setReviewAgentMaxTokens' },
+        maxDiffCharsPerFile: { type: 'number', min: 1000, label: 'setMaxDiffCharsPerFile' },
+        reviewCoverageRetries: { type: 'number', min: 0, max: 5, label: 'setReviewCoverageRetries' },
+        reviewAgentMaxTokens: { type: 'number', min: 1000, label: 'setReviewAgentMaxTokens' },
         reviewAgentPreset: { type: 'text', label: 'setReviewAgentPreset' },
       };
 
@@ -72,11 +72,14 @@ window.__ModuleLoader__.load({
         const meta = SETTINGS_FIELDS[field];
         if (meta.type === 'boolean') return raw === true;
         if (meta.type === 'number') {
-          const value = typeof raw === 'number' ? raw : Number(String(raw ?? '').trim());
+          if (typeof raw === 'number') return Number.isFinite(raw) ? raw : String(raw);
+          const trimmed = String(raw ?? '').trim();
+          if (trimmed === '') return String(raw ?? '');
+          const value = Number(trimmed);
           return Number.isFinite(value) ? value : String(raw ?? '');
         }
         if (meta.type === 'command') {
-          return String(raw ?? '').split('\n').map((line) => line.trim()).filter((line) => line !== '');
+          return String(raw ?? '').split('\n').filter((line) => line.trim() !== '');
         }
         return String(raw ?? '');
       }
@@ -452,18 +455,26 @@ window.__ModuleLoader__.load({
           project: data?.project ? settingsDraftFromValues('project', data.project.effective) : {},
           global: settingsDraftFromValues('global', data?.global?.effective ?? {}),
         }));
+        React.useEffect(() => {
+          if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined;
+          const onKeyDown = (event) => {
+            if (event.key === 'Escape' && busy !== true) onCancel();
+          };
+          window.addEventListener('keydown', onKeyDown);
+          return () => window.removeEventListener('keydown', onKeyDown);
+        }, [busy, onCancel]);
         if (data === null || data === undefined) {
           return h(
             'div',
             { className: 'prr-modal-backdrop', onClick: onCancel },
             h(
               'div',
-              { className: 'prr-modal', role: 'dialog', 'aria-label': t('settings'), onClick: (event) => event.stopPropagation() },
+              { className: 'prr-modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': t('settings'), onClick: (event) => event.stopPropagation() },
               h(
                 'div',
                 { className: 'prr-modal-head' },
                 h('span', { className: 'prr-modal-title' }, t('settings')),
-                h('button', { type: 'button', className: 'prr-float-close', title: t('close'), onClick: onCancel }, '✕'),
+                h('button', { type: 'button', className: 'prr-float-close', title: t('close'), 'aria-label': t('close'), onClick: onCancel }, '✕'),
               ),
               h(
                 'div',
@@ -549,6 +560,8 @@ window.__ModuleLoader__.load({
               className: 'prr-settings-input',
               'data-field': field,
               type: meta.type === 'number' ? 'number' : 'text',
+              min: meta.type === 'number' ? meta.min : undefined,
+              max: meta.type === 'number' ? meta.max : undefined,
               value: value ?? '',
               placeholder: field === 'baseUrl' && scope === 'project' ? t('settingsBaseUrlPlaceholder') : undefined,
               disabled: busy === true,
@@ -573,12 +586,12 @@ window.__ModuleLoader__.load({
           { className: 'prr-modal-backdrop', onClick: onCancel },
           h(
             'div',
-            { className: 'prr-modal prr-settings-modal', role: 'dialog', 'aria-label': t('settings'), onClick: (event) => event.stopPropagation() },
+            { className: 'prr-modal prr-settings-modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': t('settings'), onClick: (event) => event.stopPropagation() },
             h(
               'div',
               { className: 'prr-modal-head' },
               h('span', { className: 'prr-modal-title' }, t('settings')),
-              h('button', { type: 'button', className: 'prr-float-close', title: t('close'), onClick: onCancel }, '✕'),
+              h('button', { type: 'button', className: 'prr-float-close', title: t('close'), 'aria-label': t('close'), onClick: onCancel }, '✕'),
             ),
             h(
               'div',
@@ -589,14 +602,18 @@ window.__ModuleLoader__.load({
                     role: 'tab',
                     className: 'prr-settings-tab',
                     'data-active': scope === 'project' ? 'true' : 'false',
+                    'aria-selected': scope === 'project' ? 'true' : 'false',
+                    tabIndex: scope === 'project' ? 0 : -1,
                     onClick: () => setScope('project'),
-                  }, `${t('settingsProjectTab')}（${data.project.repo}）`)
+                  }, fill(t('settingsProjectTabRepo'), { repo: data.project.repo }))
                 : null,
               h('button', {
                 type: 'button',
                 role: 'tab',
                 className: 'prr-settings-tab',
                 'data-active': scope === 'global' ? 'true' : 'false',
+                'aria-selected': scope === 'global' ? 'true' : 'false',
+                tabIndex: scope === 'global' ? 0 : -1,
                 onClick: () => setScope('global'),
               }, t('settingsGlobalTab')),
             ),
@@ -613,10 +630,10 @@ window.__ModuleLoader__.load({
                   .filter((field) => !(field === 'platform' && scope === 'project') && !(field === 'repo' && scope === 'project'))
                   .map(renderField),
               )),
-              error !== '' && error !== undefined && error !== null
-                ? h('div', { className: 'prr-modal-error' }, error)
-                : null,
             ),
+            error !== '' && error !== undefined && error !== null
+              ? h('div', { className: 'prr-modal-error' }, error)
+              : null,
             h(
               'div',
               { className: 'prr-modal-foot' },

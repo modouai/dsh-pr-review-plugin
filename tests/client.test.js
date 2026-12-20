@@ -4060,6 +4060,16 @@ test('buildSettingsPatch only submits fields changed from the effective values',
     pollSeconds: 30,
     testCommand: ['cargo', 'test'],
   });
+
+  const globalDraft = parts.settingsDraftFromValues('global', effective);
+  assert.deepEqual(
+    plain(parts.buildSettingsPatch('global', { ...globalDraft, pollSeconds: '' }, effective)),
+    { pollSeconds: '' },
+  );
+  assert.deepEqual(
+    plain(parts.buildSettingsPatch('global', { ...globalDraft, testCommand: '  npm  \n\n test ' }, effective)),
+    { testCommand: ['  npm  ', ' test '] },
+  );
 });
 
 test('SettingsModal renders scope tabs, read-only project identity and field controls', () => {
@@ -4111,4 +4121,58 @@ test('SettingsModal renders scope tabs, read-only project identity and field con
   );
   assert.ok(checks.some((node) => node.props['data-field'] === 'autoPublish'));
   assert.ok(parts.DICT.en.setAutoPublish, 'English label missing');
+  const pollInput = view.elements.find(
+    (node) => node.type === 'input' && node.props['data-field'] === 'pollSeconds',
+  );
+  assert.equal(pollInput.props.min, 15);
+  const retriesInput = view.elements.find(
+    (node) => node.type === 'input' && node.props['data-field'] === 'reviewCoverageRetries',
+  );
+  assert.equal(retriesInput.props.min, 0);
+  assert.equal(retriesInput.props.max, 5);
+  const dialog = view.elements.find((node) => node.props?.role === 'dialog');
+  assert.equal(dialog.props['aria-modal'], 'true');
+  const tabs = view.elements.filter((node) => node.props?.role === 'tab');
+  assert.equal(tabs.find((node) => node.props['aria-selected'] === 'true').props.tabIndex, 0);
+  assert.equal(tabs.find((node) => node.props['aria-selected'] === 'false').props.tabIndex, -1);
+});
+
+test('SettingsModal handles loading, errors and a missing project scope', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  const loading = fake.render(fake.React.createElement(parts.SettingsModal, {
+    t, data: null, busy: true, error: '', onSave: () => {}, onCancel: () => {},
+  }));
+  assert.match(loading.textOnly, /加载设置中…/);
+  const loadingDialog = loading.elements.find((node) => node.props?.role === 'dialog');
+  assert.equal(loadingDialog.props['aria-modal'], 'true');
+
+  const failed = fake.render(fake.React.createElement(parts.SettingsModal, {
+    t, data: null, busy: false, error: 'network down', onSave: () => {}, onCancel: () => {},
+  }));
+  assert.match(failed.textOnly, /network down/);
+  assert.doesNotMatch(failed.textOnly, /加载设置中…/);
+
+  const effective = { pollSeconds: 60, testCommand: ['npm', 'test'] };
+  const globalOnly = fake.render(fake.React.createElement(parts.SettingsModal, {
+    t,
+    data: { ok: true, project: null, global: { overrides: {}, effective } },
+    busy: false,
+    error: '保存设置失败：nope',
+    onSave: () => {},
+    onCancel: () => {},
+  }));
+  assert.doesNotMatch(globalOnly.textOnly, /当前项目/);
+  assert.match(globalOnly.textOnly, /全局默认/);
+  assert.match(globalOnly.textOnly, /保存设置失败：nope/);
+  const tabs = globalOnly.elements.filter((node) => node.props?.role === 'tab');
+  assert.equal(tabs.length, 1);
+  assert.equal(tabs[0].props['aria-selected'], 'true');
+  assert.equal(tabs[0].props.tabIndex, 0);
+  const body = globalOnly.elements.find((node) => node.props?.className === 'prr-modal-body');
+  assert.doesNotMatch(fake.textOf(body), /保存设置失败/, 'save error sits outside the scrollable body');
+  const close = globalOnly.elements.find(
+    (node) => node.type === 'button' && node.props['aria-label'] === '关闭',
+  );
+  assert.ok(close, 'close button aria-label missing');
 });

@@ -196,39 +196,49 @@ window.__ModuleLoader__.load({
         const [settingsData, setSettingsData] = React.useState(null);
         const [settingsBusy, setSettingsBusy] = React.useState(false);
         const [settingsError, setSettingsError] = React.useState('');
+        const settingsSeqRef = React.useRef(0);
 
         const openSettings = React.useCallback(async () => {
+          const seq = ++settingsSeqRef.current;
           setSettingsOpen(true);
           setSettingsData(null);
           setSettingsError('');
           setSettingsBusy(true);
           try {
             const data = await api(withRepo('/pr-review-api/settings'));
-            setSettingsData(data);
+            if (settingsSeqRef.current === seq) setSettingsData(data);
           } catch (error) {
-            setSettingsError(error instanceof Error ? error.message : String(error));
+            if (settingsSeqRef.current === seq) {
+              const detail = error instanceof Error ? error.message : String(error);
+              setSettingsError(`${t('settingsLoadFailed')}${detail ? `：${detail}` : ''}`);
+            }
           } finally {
-            setSettingsBusy(false);
+            if (settingsSeqRef.current === seq) setSettingsBusy(false);
           }
         }, []);
 
         const closeSettings = React.useCallback(() => {
+          settingsSeqRef.current += 1;
           setSettingsOpen(false);
           setSettingsData(null);
           setSettingsError('');
         }, []);
 
         const saveSettings = React.useCallback(async (scope, overrides) => {
+          const seq = ++settingsSeqRef.current;
           setSettingsBusy(true);
           setSettingsError('');
           try {
             const data = await postJson(withRepo('/pr-review-api/settings'), { scope, overrides });
+            if (settingsSeqRef.current !== seq) return;
             setSettingsData(data);
             setSettingsOpen(false);
             setSettingsBusy(false);
             await loadList(false);
           } catch (error) {
-            setSettingsError(error instanceof Error ? error.message : String(error));
+            if (settingsSeqRef.current !== seq) return;
+            const detail = error instanceof Error ? error.message : String(error);
+            setSettingsError(`${t('settingsSaveFailed')}${detail ? `：${detail}` : ''}`);
             setSettingsBusy(false);
           }
         }, []);
@@ -321,6 +331,11 @@ window.__ModuleLoader__.load({
           setPreviewModalOpen(false);
           setPreviewError('');
           setPublishError('');
+          settingsSeqRef.current += 1;
+          setSettingsOpen(false);
+          setSettingsData(null);
+          setSettingsError('');
+          setSettingsBusy(false);
           return undefined;
         }, [repoContext]);
 
