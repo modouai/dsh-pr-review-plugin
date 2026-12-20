@@ -253,6 +253,13 @@ async function setup(options = {}) {
   const reviews = options.reviews === undefined ? { 1: legacyReview() } : options.reviews;
   // `cacheText` writes a pre-baked (possibly corrupt) cache instead of the legacy payload.
   await writeFile(cachePath, options.cacheText ?? JSON.stringify({ savedAt: 1, reviews }), 'utf8');
+  if (options.settings !== undefined) {
+    await writeFile(
+      path.join(home, '.dsh', 'pr-review', 'settings.json'),
+      typeof options.settings === 'string' ? options.settings : JSON.stringify(options.settings),
+      'utf8',
+    );
+  }
 
   const previousHome = process.env.HOME;
   process.env.HOME = home;
@@ -389,6 +396,7 @@ async function setup(options = {}) {
     ...(options.testTimeoutMs === undefined ? {} : { testTimeoutMs: options.testTimeoutMs }),
     ...(options.testOutputChars === undefined ? {} : { testOutputChars: options.testOutputChars }),
     ...(options.testSpawn === undefined ? {} : { testSpawn: options.testSpawn }),
+    ...(options.config ?? {}),
   });
 
   const ownerPeer = { principal: { kind: 'owner' } };
@@ -2013,6 +2021,24 @@ test('Config schema fills defaults and rejects invalid values', async () => {
   assert.throws(() => Config({ platform: 'bitbucket' }), /platform/);
   assert.throws(() => Config({ pollSeconds: 5 }), /pollSeconds/);
   assert.throws(() => Config({ reasoningEffort: 'ultra' }), /reasoningEffort/);
+  assert.equal(Config({}).autoPublish, false);
+  assert.throws(() => Config({ autoPublish: 'yes' }), /autoPublish/);
+});
+
+test('settings overrides file is read at startup and layered over config', async () => {
+  const plugin = await setup({
+    settings: {
+      global: { autoReview: false },
+      projects: { 'forgejo:acme/demo': { commentLanguage: 'en' } },
+    },
+  });
+  try {
+    const prs = await plugin.call('/pr-review-api/prs?repo=acme/demo&platform=forgejo&baseUrl=https%3A%2F%2Fgit.example');
+    assert.equal(prs.status, 200);
+    assert.equal(prs.json.autoReview, false);
+  } finally {
+    await plugin.dispose();
+  }
 });
 
 test('tool failures carry stable HarnessError codes', async () => {
