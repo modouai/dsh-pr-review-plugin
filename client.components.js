@@ -458,11 +458,11 @@ window.__ModuleLoader__.load({
         React.useEffect(() => {
           if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined;
           const onKeyDown = (event) => {
-            if (event.key === 'Escape' && busy !== true) onCancel();
+            if (event.key === 'Escape' && !(busy === true && data !== null && data !== undefined)) onCancel();
           };
           window.addEventListener('keydown', onKeyDown);
           return () => window.removeEventListener('keydown', onKeyDown);
-        }, [busy, onCancel]);
+        }, [busy, data, onCancel]);
         if (data === null || data === undefined) {
           return h(
             'div',
@@ -486,6 +486,7 @@ window.__ModuleLoader__.load({
             ),
           );
         }
+        const locked = busy === true;
         const effective = scope === 'project'
           ? (data.project?.effective ?? {})
           : (data.global?.effective ?? {});
@@ -583,7 +584,7 @@ window.__ModuleLoader__.load({
         const canSave = busy !== true;
         return h(
           'div',
-          { className: 'prr-modal-backdrop', onClick: onCancel },
+          { className: 'prr-modal-backdrop', onClick: (event) => { if (!locked) onCancel(); } },
           h(
             'div',
             { className: 'prr-modal prr-settings-modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': t('settings'), onClick: (event) => event.stopPropagation() },
@@ -591,7 +592,14 @@ window.__ModuleLoader__.load({
               'div',
               { className: 'prr-modal-head' },
               h('span', { className: 'prr-modal-title' }, t('settings')),
-              h('button', { type: 'button', className: 'prr-float-close', title: t('close'), 'aria-label': t('close'), onClick: onCancel }, '✕'),
+              h('button', {
+                type: 'button',
+                className: 'prr-float-close',
+                title: t('close'),
+                'aria-label': t('close'),
+                disabled: locked,
+                onClick: () => { if (!locked) onCancel(); },
+              }, '✕'),
             ),
             h(
               'div',
@@ -637,7 +645,7 @@ window.__ModuleLoader__.load({
             h(
               'div',
               { className: 'prr-modal-foot' },
-              h(Btn, { label: t('settingsCancel'), small: true, onClick: onCancel }),
+              h(Btn, { label: t('settingsCancel'), small: true, disabled: locked, onClick: onCancel }),
               h(Btn, {
                 label: t('settingsSave'),
                 primary: true,

@@ -169,7 +169,7 @@ dsh --profile <name> --dump-config
 
 运行测试会以当前用户权限执行 PR 的测试代码。v1 的边界只有临时 worktree、无 shell、环境变量清洗、超时和单并发，没有网络/文件系统沙箱；不想跑测试的仓库设 `runTests: false`。临时 worktree 会复用工作区里已装好的依赖（软链 `node_modules`，含两级子包），探测到的命令因此能真正跑起来；只有两边 lockfile 一致时才软链。测试进程可以透过软链写主工作区的依赖，跑不可信 PR 前请确认接受这一点。工作区没有依赖时，结果会明确写「测试没有真正执行」，不能当成测试失败。
 
-插件配置是全局默认；面板顶部的齿轮按钮可以打开设置弹窗，按「当前项目（仓库）」或「全局默认」修改除 `token` 外的全部配置。可视化设置保存在 `~/.dsh/pr-review/settings.json`，优先级为：项目覆盖 > 全局覆盖 > `cordis.patch.yml` > 默认值；项目覆盖可覆盖该仓库的 `baseUrl`、`organizationId`、`projectId` 等参数。`token` 仍只从插件配置、环境变量或 CLI 登录读取，不写入设置文件。
+插件配置是全局默认；面板顶部的齿轮按钮可以打开设置弹窗，按「当前项目（仓库）」或「全局默认」修改除 `token` 外的全部配置。可视化设置保存在 `~/.dsh/pr-review/settings.json`，优先级为：项目覆盖 > 全局覆盖 > `cordis.patch.yml` > 默认值；项目覆盖可覆盖该仓库的 `baseUrl`、`organizationId`、`projectId` 等参数。项目作用域里 platform 与 repo 由 origin 决定、只读展示；baseUrl 留空表示跟随工作区 origin。`token` 仍只从插件配置、环境变量或 CLI 登录读取，不写入设置文件。
 
 ### 模型与上限
 

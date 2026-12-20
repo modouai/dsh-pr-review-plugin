@@ -4225,3 +4225,55 @@ test('ConclusionPage hides the auto-publish notice when there is no error or a h
   assert.doesNotMatch(historical.html, /prr-auto-publish-warn/);
   assert.doesNotMatch(historical.textOnly, /自动发布评论失败/);
 });
+
+test('SettingsModal blocks closing while a save is in flight', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  const effective = { pollSeconds: 60, testCommand: [] };
+  const data = {
+    ok: true,
+    project: {
+      key: 'github:acme/demo',
+      platform: 'github',
+      repo: 'acme/demo',
+      originBaseUrl: 'https://api.github.com',
+      overrides: {},
+      effective,
+    },
+    global: { overrides: {}, effective },
+  };
+  let cancels = 0;
+  const busyView = fake.render(fake.React.createElement(parts.SettingsModal, {
+    t, data, busy: true, error: '', onSave: () => {}, onCancel: () => { cancels += 1; },
+  }));
+  const cancelButton = busyView.elements.find(
+    (node) => node.type === 'button' && fake.textOf(node) === '取消',
+  );
+  assert.equal(cancelButton.props.disabled, true);
+  const closeButton = busyView.elements.find(
+    (node) => node.type === 'button' && node.props['aria-label'] === '关闭',
+  );
+  assert.equal(closeButton.props.disabled, true);
+  const backdrop = busyView.elements.find(
+    (node) => node.props?.className === 'prr-modal-backdrop',
+  );
+  backdrop.props.onClick();
+  if (typeof closeButton.props.onClick === 'function') closeButton.props.onClick();
+  if (typeof cancelButton.props.onClick === 'function') cancelButton.props.onClick();
+  assert.equal(cancels, 0);
+
+  const editableView = fake.render(fake.React.createElement(parts.SettingsModal, {
+    t, data, busy: false, error: '', onSave: () => {}, onCancel: () => { cancels += 1; },
+  }));
+  const enabledCancel = editableView.elements.find(
+    (node) => node.type === 'button' && fake.textOf(node) === '取消',
+  );
+  assert.equal(enabledCancel.props.disabled, false);
+  enabledCancel.props.onClick();
+  assert.equal(cancels, 1);
+  const editableBackdrop = editableView.elements.find(
+    (node) => node.props?.className === 'prr-modal-backdrop',
+  );
+  editableBackdrop.props.onClick();
+  assert.equal(cancels, 2);
+});
