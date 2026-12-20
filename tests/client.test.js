@@ -542,6 +542,7 @@ function makeReview(options = {}) {
     concluding: options.concluding ?? null,
     analyzing: options.analyzing ?? null,
     concludeError: null,
+    autoPublishError: options.autoPublishError ?? null,
     publishing: false,
     pullChat: [],
     revision: options.revision ?? 0,
@@ -4175,4 +4176,18 @@ test('SettingsModal handles loading, errors and a missing project scope', () => 
     (node) => node.type === 'button' && node.props['aria-label'] === '关闭',
   );
   assert.ok(close, 'close button aria-label missing');
+});
+
+test('ConclusionPage shows the auto-publish failure notice', () => {
+  const client = loadClient();
+  const version = makeVersion(1, '结论', { verdict: 'pass' });
+  const review = makeReview({
+    round: 1,
+    roundHistory: [makeRound(1, { conclusions: [version] })],
+    conclusionView: { verdict: 'pass', summary: '结论', nextSteps: [], blockers: [], suggestions: [], all: [] },
+    autoPublishError: 'comment API down',
+  });
+  const rendered = renderConclusionPage(client, review);
+  assert.match(rendered.textOnly, /自动发布评论失败：comment API down/);
+  assert.match(rendered.html, /prr-auto-publish-warn/);
 });

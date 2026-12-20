@@ -1112,6 +1112,7 @@ window.__ModuleLoader__.load({
 .prr-settings-check input{margin:0}
 .prr-settings-hint{grid-column:1 / -1;color:var(--dsw-alias-label-secondary);font-size:11px}
 .prr-settings-modal > .prr-modal-error{flex:0 0 auto;margin:0 16px 8px}
+.prr-auto-publish-warn{margin:0 0 8px;padding:6px 9px;border-radius:8px;background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 13%,transparent);color:var(--dsw-alias-state-warn-primary);font-size:12px;word-break:break-word}
 `;
 
     function Pill(props) {

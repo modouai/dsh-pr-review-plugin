@@ -740,6 +740,13 @@ window.__ModuleLoader__.load({
         return h(
           'div',
           null,
+          typeof review.autoPublishError === 'string' && review.autoPublishError !== ''
+            ? h(
+                'div',
+                { className: 'prr-auto-publish-warn', role: 'status' },
+                fill(t('autoPublishFailed'), { message: review.autoPublishError }),
+              )
+            : null,
           h(ConclusionBlock, {
             view,
             t,
