@@ -21,6 +21,8 @@
         autoAnalyze: true
         # 每轮审查是否在结论之后出变更图；门槛判定为非实质改动时不出图。
         autoDiagram: true
+        # 审查轮次完成且写回结论后是否自动发布 PR 评论；失败会在结论页提示，不会改变轮次状态。
+        autoPublish: false
         # 审查 Agent 是否可以运行项目测试；testCommand 为空时按仓库 manifest 探测。
         runTests: true
         testCommand: []

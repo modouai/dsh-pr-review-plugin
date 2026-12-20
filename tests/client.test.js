@@ -4191,3 +4191,37 @@ test('ConclusionPage shows the auto-publish failure notice', () => {
   assert.match(rendered.textOnly, /自动发布评论失败：comment API down/);
   assert.match(rendered.html, /prr-auto-publish-warn/);
 });
+
+test('ConclusionPage hides the auto-publish notice when there is no error or a historical round is selected', () => {
+  const client = loadClient();
+  const version = makeVersion(1, '结论', { verdict: 'pass' });
+  const view = { verdict: 'pass', summary: '结论', nextSteps: [], blockers: [], suggestions: [], all: [] };
+  // Current round with no error: null and empty string both render nothing.
+  for (const autoPublishError of [null, '']) {
+    const clean = makeReview({
+      round: 1,
+      roundHistory: [makeRound(1, { conclusions: [version] })],
+      conclusionView: view,
+      autoPublishError,
+    });
+    const rendered = renderConclusionPage(client, clean);
+    assert.doesNotMatch(rendered.html, /prr-auto-publish-warn/);
+    assert.doesNotMatch(rendered.textOnly, /自动发布评论失败/);
+  }
+  // Two rounds with an error: the notice belongs to the current round only.
+  const version2 = makeVersion(2, '第二轮结论', { verdict: 'pass' });
+  const twoRounds = makeReview({
+    round: 2,
+    roundHistory: [
+      makeRound(1, { conclusions: [version] }),
+      makeRound(2, { conclusions: [version2] }),
+    ],
+    conclusionView: view,
+    autoPublishError: 'comment API down',
+  });
+  const current = renderConclusionPage(client, twoRounds);
+  assert.match(current.html, /prr-auto-publish-warn/);
+  const historical = renderConclusionPage(client, twoRounds, { selectedRoundNumber: 1 });
+  assert.doesNotMatch(historical.html, /prr-auto-publish-warn/);
+  assert.doesNotMatch(historical.textOnly, /自动发布评论失败/);
+});
