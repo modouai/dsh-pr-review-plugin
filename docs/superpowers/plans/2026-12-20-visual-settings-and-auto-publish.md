@@ -353,6 +353,71 @@ git -c user.name=modouai -c user.email=modou@modouai.dev commit -m "feat(setting
 
 ---
 
+## Task 1 审查修正（Task 1 代码质量审查带出，在 Task 2 / Task 3 中一并完成）
+
+1. **Query 创建的 bucket 也要记录 origin**：新增 `requestRepoInfo(req)` 返回 `{ origin, provider }`（`origin` 是不含项目覆盖的 origin 推导三元组 `{ platform, repo, baseUrl }`，`provider` 是应用项目覆盖后的结果）；`requestRepoConfig(req)` 返回 `requestRepoInfo(req)?.provider ?? null`。`ensureRepoFor` 与 `withRequestBucket` 改用 `ensureBucket(info.provider, info.origin)`。`/context` 使用同一个 `providerWithProjectOverrides(originProvider)` helper。代码：
+
+```js
+  /** Apply the repository's project overrides (including a non-empty baseUrl override) to an origin provider. */
+  function providerWithProjectOverrides(originProvider) {
+    const project = projectOverrides.get(bucketKeyOf(originProvider)) ?? {};
+    const overrideBase = typeof project.baseUrl === 'string' ? project.baseUrl.trim() : '';
+    return resolveProviderConfig({
+      ...baseSettings,
+      ...project,
+      platform: originProvider.platform,
+      repo: originProvider.repo,
+      baseUrl: overrideBase !== '' ? overrideBase : originProvider.baseUrl,
+    });
+  }
+
+  /** Origin-derived provider and identity for a request's ?repo=&platform=&baseUrl=, or null. */
+  function requestRepoInfo(req) {
+    const url = pathOf(req);
+    const repo = url.searchParams.get('repo') ?? '';
+    const platform = url.searchParams.get('platform') ?? '';
+    if (repo === '' || platform === '') return null;
+    const queryBase = platform === 'github'
+      ? 'https://api.github.com'
+      : (url.searchParams.get('baseUrl') ?? baseSettings.baseUrl);
+    const originProvider = resolveProviderConfig({ ...baseSettings, platform, repo, baseUrl: queryBase });
+    return {
+      origin: { platform: originProvider.platform, repo: originProvider.repo, baseUrl: originProvider.baseUrl },
+      provider: providerWithProjectOverrides(originProvider),
+    };
+  }
+
+  function requestRepoConfig(req) {
+    return requestRepoInfo(req)?.provider ?? null;
+  }
+```
+
+```js
+  async function ensureRepoFor(req) {
+    const info = requestRepoInfo(req);
+    return info === null ? currentBucket() : ensureBucket(info.provider, info.origin);
+  }
+
+  async function withRequestBucket(req, task) {
+    const info = requestRepoInfo(req);
+    if (info === null) return bucketScope.run(currentBucket(), task);
+    const known = repoBuckets.has(bucketKeyOf(info.provider));
+    const bucket = await ensureBucket(info.provider, info.origin);
+    if (!known) void refreshPullsIn(bucket);
+    return bucketScope.run(bucket, task);
+  }
+```
+
+2. **`ensureBucketSettings` 不把项目覆盖套到无 origin 的 initialBucket 上**（spec §5.1：无工作区时用 baseSettings）：`const project = bucket.origin === null && bucket === initialBucket ? {} : (projectOverrides.get(bucket.repoKey) ?? {});`。
+
+3. **provider 身份变化时重建 client**：新增 `providerIdentity(provider)` 返回 `[platform, baseUrl, organizationId ?? '', projectId ?? ''].join('|')`；`ensureBucket` 在 `providerIdentity(bucket.provider) !== providerIdentity(nextProvider)` 时 `bucket.client = null`（`cachePath` 仅在 baseUrl 变化时重算，保持现状）。`applySettingsChange` 同样按 identity 比较重置 client，且 origin 为 null 的 `initialBucket` 用 `resolveProviderConfig(baseSettings)` 重算 provider。
+
+4. **`writeSettingsFile` 复用 `renameWithRetry`**：把 `renameWithRetry` 从 `apply()` 内移到模块级（`writeSettingsFile` 附近），`writeSettingsFile` 与 `saveNow` 共用它（Windows 锁重试）。
+
+5. **修正 Task 1 启动测试的优先级断言**：在 `settings overrides file is read at startup and layered over config` 的 `setup()` 里加 `config: { autoReview: true }`，确认覆盖值 `false` 优先于 cordis config。
+
+---
+
 ## Task 2: 每个 bucket 的有效设置与独立轮询定时器
 
 **Files:**
