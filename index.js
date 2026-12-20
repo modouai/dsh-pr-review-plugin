@@ -717,6 +717,7 @@ export function apply(ctx, config) {
       provider: p,
       origin: null,
       created: true,
+      retired: false,
       settings: null,
       cachePath: cacheFile(p),
       prs: [],
@@ -797,33 +798,52 @@ export function apply(ctx, config) {
     ]);
   }
 
+  function resetBucketForIdentityChange(bucket) {
+    bucket.client = null;
+    bucket.tokenMissing = false;
+    bucket.lastPollError = null;
+    bucket.prs = [];
+    bucket.prsTruncated = false;
+  }
+
   /** Retarget the workspace-less initial bucket after a global platform/repo change. */
-  function replaceInitialBucket(nextProvider) {
+  async function replaceInitialBucket(nextProvider) {
     const nextKey = bucketKeyOf(nextProvider);
     if (nextKey === initialBucket.repoKey) {
       const baseUrlChanged = initialBucket.provider.baseUrl !== nextProvider.baseUrl;
       const identityChanged = providerIdentity(initialBucket.provider) !== providerIdentity(nextProvider);
       initialBucket.provider = nextProvider;
       if (baseUrlChanged) initialBucket.cachePath = cacheFile(nextProvider);
-      if (identityChanged) {
-        initialBucket.client = null;
-        initialBucket.tokenMissing = false;
-        initialBucket.lastPollError = null;
-        initialBucket.prs = [];
-        initialBucket.prsTruncated = false;
-      }
+      if (identityChanged) resetBucketForIdentityChange(initialBucket);
       ensureBucketSettings(initialBucket);
+      if (identityChanged && pollActive) scheduleBucketPoll(initialBucket);
       return;
     }
-    clearPollTimer(initialBucket);
-    if (repoBuckets.get(initialBucket.repoKey) === initialBucket) repoBuckets.delete(initialBucket.repoKey);
+    const old = initialBucket;
+    clearPollTimer(old);
+    if (old.saveTimer !== null) {
+      clearTimeout(old.saveTimer);
+      old.saveTimer = null;
+    }
+    old.retired = true;
+    if (repoBuckets.get(old.repoKey) === old) repoBuckets.delete(old.repoKey);
+    const existing = repoBuckets.get(nextKey);
+    if (existing !== undefined) {
+      initialBucket = existing;
+      ensureBucketSettings(existing);
+      if (lastActivatedBucket === old) lastActivatedBucket = existing;
+      if (pollActive && !pollTimers.has(existing) && existing.created !== true) scheduleBucketPoll(existing);
+      return;
+    }
     const next = newBucket(nextProvider);
     next.created = false;
     next.loaded = loadCache(next);
     repoBuckets.set(nextKey, next);
     initialBucket = next;
+    if (lastActivatedBucket === old) lastActivatedBucket = next;
     ensureBucketSettings(initialBucket);
     if (pollActive) scheduleBucketPoll(initialBucket);
+    await next.loaded;
   }
 
   async function ensureBucket(nextProvider, origin = null) {
@@ -842,11 +862,7 @@ export function apply(ctx, config) {
       if (baseUrlChanged) {
         bucket.cachePath = cacheFile(nextProvider);
       }
-      if (identityChanged) {
-        bucket.client = null;
-        bucket.prs = [];
-        bucket.prsTruncated = false;
-      }
+      if (identityChanged) resetBucketForIdentityChange(bucket);
     }
     const previousPollSeconds = bucket.settings?.pollSeconds;
     ensureBucketSettings(bucket);
@@ -1030,6 +1046,7 @@ export function apply(ctx, config) {
 
   /** Persist the lightweight review state (no diff text). */
   function scheduleSave(bucket = currentBucket()) {
+    if (bucket.retired === true) return;
     if (bucket.saveTimer !== null) return;
     bucket.saveTimer = setTimeout(() => {
       bucket.saveTimer = null;
@@ -1375,6 +1392,7 @@ export function apply(ctx, config) {
 
   /** Poll one repository bucket from its own async scope. */
   function refreshPullsIn(bucket) {
+    if (bucket.retired === true) return Promise.resolve();
     return bucketScope.run(bucket, () => refreshPulls());
   }
 
@@ -2140,13 +2158,13 @@ export function apply(ctx, config) {
   }
 
   /** Recompute providers, effective settings and timers after saved overrides change. */
-  function applySettingsChange(scope, changedBucket) {
+  async function applySettingsChange(scope, changedBucket) {
     if (scope === 'global') Object.assign(baseSettings, DEFAULTS, configObject, globalOverrides);
     const affected = scope === 'global' ? [...repoBuckets.values()] : [changedBucket];
     for (const bucket of affected) {
       const previousPollSeconds = bucket.settings?.pollSeconds;
       if (bucket === initialBucket && bucket.origin === null) {
-        replaceInitialBucket(resolveProviderConfig(baseSettings));
+        await replaceInitialBucket(resolveProviderConfig(baseSettings));
         if (initialBucket === bucket && pollActive && previousPollSeconds !== initialBucket.settings?.pollSeconds) {
           scheduleBucketPoll(initialBucket);
         }
@@ -2161,16 +2179,15 @@ export function apply(ctx, config) {
             repo: bucket.provider.repo,
             baseUrl: baseSettings.baseUrl,
           }));
-      if (providerIdentity(bucket.provider) !== providerIdentity(nextProvider)) {
-        bucket.client = null;
-        bucket.tokenMissing = false;
-        bucket.lastPollError = null;
-      }
+      const identityChanged = providerIdentity(bucket.provider) !== providerIdentity(nextProvider);
+      if (identityChanged) resetBucketForIdentityChange(bucket);
       const baseUrlChanged = bucket.provider.baseUrl !== nextProvider.baseUrl;
       bucket.provider = nextProvider;
       if (baseUrlChanged) bucket.cachePath = cacheFile(nextProvider);
       ensureBucketSettings(bucket);
-      if (pollActive && previousPollSeconds !== bucket.settings?.pollSeconds) scheduleBucketPoll(bucket);
+      if (pollActive && (identityChanged || previousPollSeconds !== bucket.settings?.pollSeconds)) {
+        scheduleBucketPoll(bucket);
+      }
     }
   }
 
@@ -2228,7 +2245,7 @@ export function apply(ctx, config) {
             message: `保存设置失败：${error instanceof Error ? error.message : String(error)}`,
           };
         }
-        applySettingsChange(scope, bucket);
+        await applySettingsChange(scope, bucket);
         return { status: 200, payload: settingsResponseFor(req) };
       });
       if (result.status === 200) sendJson(res, 200, result.payload);

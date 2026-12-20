@@ -4688,3 +4688,99 @@ test('empty project organizationId falls back to the global override', async () 
     await plugin.dispose();
   }
 });
+
+test('retargeting global repo adopts an existing activated bucket', async () => {
+  const pullsFetch = async (url) => {
+    const target = String(url);
+    if (target.includes('/pulls?state=open')) {
+      return jsonResponse(200, [{
+        number: 1,
+        title: 'PR other',
+        user: { login: 'dev' },
+        head: { ref: 'feature', sha: 'abc123' },
+        base: { ref: 'main', sha: 'def456' },
+        additions: 1,
+        deletions: 0,
+        changed_files: 1,
+        html_url: 'https://git.example/acme/other/pulls/1',
+      }]);
+    }
+    throw new Error(`unexpected fetch in test: ${target}`);
+  };
+  const plugin = await setup({
+    config: { autoReview: false },
+    fetch: pullsFetch,
+    settings: { projects: { 'forgejo:acme/other': { commentLanguage: 'en' } } },
+  });
+  const query = '?repo=acme/other&platform=forgejo&baseUrl=https%3A%2F%2Fgit.example';
+  try {
+    await plugin.call(`/pr-review-api/refresh${query}`, 'POST');
+    let list = null;
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      list = (await plugin.call(`/pr-review-api/prs${query}`)).json;
+      if (list.prs.length === 1) break;
+      await delay(10);
+    }
+    assert.equal(list.prs.length, 1);
+    assert.equal(list.commentLanguage, 'en');
+
+    const saved = await plugin.call('/pr-review-api/settings', 'POST', {
+      scope: 'global',
+      overrides: { platform: 'forgejo', repo: 'acme/other' },
+    });
+    assert.equal(saved.status, 200);
+    const adopted = await plugin.call('/pr-review-api/prs');
+    assert.equal(adopted.status, 200);
+    assert.equal(adopted.json.platform, 'forgejo');
+    assert.equal(adopted.json.repo, 'acme/other');
+    assert.equal(adopted.json.commentLanguage, 'en');
+    assert.equal(adopted.json.prs.length, 1, 'adopted bucket keeps its fetched PR list');
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('project baseUrl change clears cached PRs after identity change', async () => {
+  const pullsFetch = async (url) => {
+    const target = String(url);
+    if (target.includes('/pulls?state=open')) {
+      return jsonResponse(200, [{
+        number: 1,
+        title: 'PR 标题',
+        user: { login: 'dev' },
+        head: { ref: 'feature', sha: 'abc123' },
+        base: { ref: 'main', sha: 'def456' },
+        additions: 1,
+        deletions: 0,
+        changed_files: 1,
+        html_url: 'https://git.example/acme/demo/pulls/1',
+      }]);
+    }
+    throw new Error(`unexpected fetch in test: ${target}`);
+  };
+  const plugin = await setup({ config: { autoReview: false }, fetch: pullsFetch });
+  const query = '?repo=acme/demo&platform=forgejo&baseUrl=https%3A%2F%2Fgit.example';
+  try {
+    await plugin.call(`/pr-review-api/refresh${query}`, 'POST');
+    let list = null;
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      list = (await plugin.call(`/pr-review-api/prs${query}`)).json;
+      if (list.prs.length === 1) break;
+      await delay(10);
+    }
+    assert.equal(list.prs.length, 1);
+
+    const saved = await plugin.call(`/pr-review-api/settings${query}`, 'POST', {
+      scope: 'project',
+      overrides: { baseUrl: 'https://new.example' },
+    });
+    assert.equal(saved.status, 200);
+    assert.equal(saved.json.project.effective.baseUrl, 'https://new.example');
+    const after = await plugin.call(`/pr-review-api/prs${query}`);
+    assert.equal(after.status, 200);
+    assert.equal(after.json.baseUrl, 'https://new.example');
+    assert.deepEqual(after.json.prs, []);
+  } finally {
+    await plugin.dispose();
+  }
+});
