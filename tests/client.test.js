@@ -4134,7 +4134,7 @@ test('SettingsModal renders scope tabs, read-only project identity and field con
   assert.equal(dialog.props['aria-modal'], 'true');
   const tabs = view.elements.filter((node) => node.props?.role === 'tab');
   assert.equal(tabs.find((node) => node.props['aria-selected'] === 'true').props.tabIndex, 0);
-  assert.equal(tabs.find((node) => node.props['aria-selected'] === 'false').props.tabIndex, -1);
+  assert.equal(tabs.find((node) => node.props['aria-selected'] === 'false').props.tabIndex, 0);
 });
 
 test('SettingsModal handles loading, errors and a missing project scope', () => {

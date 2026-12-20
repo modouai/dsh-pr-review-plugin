@@ -603,7 +603,7 @@ window.__ModuleLoader__.load({
                     className: 'prr-settings-tab',
                     'data-active': scope === 'project' ? 'true' : 'false',
                     'aria-selected': scope === 'project' ? 'true' : 'false',
-                    tabIndex: scope === 'project' ? 0 : -1,
+                    tabIndex: 0,
                     onClick: () => setScope('project'),
                   }, fill(t('settingsProjectTabRepo'), { repo: data.project.repo }))
                 : null,
@@ -613,7 +613,7 @@ window.__ModuleLoader__.load({
                 className: 'prr-settings-tab',
                 'data-active': scope === 'global' ? 'true' : 'false',
                 'aria-selected': scope === 'global' ? 'true' : 'false',
-                tabIndex: scope === 'global' ? 0 : -1,
+                tabIndex: 0,
                 onClick: () => setScope('global'),
               }, t('settingsGlobalTab')),
             ),

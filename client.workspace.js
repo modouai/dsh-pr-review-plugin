@@ -210,12 +210,12 @@ window.__ModuleLoader__.load({
           } catch (error) {
             if (settingsSeqRef.current === seq) {
               const detail = error instanceof Error ? error.message : String(error);
-              setSettingsError(`${t('settingsLoadFailed')}${detail ? `：${detail}` : ''}`);
+              setSettingsError(`${t('settingsLoadFailed')}${detail ? `: ${detail}` : ''}`);
             }
           } finally {
             if (settingsSeqRef.current === seq) setSettingsBusy(false);
           }
-        }, []);
+        }, [t]);
 
         const closeSettings = React.useCallback(() => {
           settingsSeqRef.current += 1;
@@ -238,10 +238,10 @@ window.__ModuleLoader__.load({
           } catch (error) {
             if (settingsSeqRef.current !== seq) return;
             const detail = error instanceof Error ? error.message : String(error);
-            setSettingsError(`${t('settingsSaveFailed')}${detail ? `：${detail}` : ''}`);
+            setSettingsError(`${t('settingsSaveFailed')}${detail ? `: ${detail}` : ''}`);
             setSettingsBusy(false);
           }
-        }, []);
+        }, [t]);
 
         // Panel edits share one path: post the ops, then reload the review so every pane reads
         // the same server-resolved view.
