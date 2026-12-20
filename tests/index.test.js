@@ -2027,6 +2027,7 @@ test('Config schema fills defaults and rejects invalid values', async () => {
 
 test('settings overrides file is read at startup and layered over config', async () => {
   const plugin = await setup({
+    config: { autoReview: true },
     settings: {
       global: { autoReview: false },
       projects: { 'forgejo:acme/demo': { commentLanguage: 'en' } },
@@ -4438,5 +4439,58 @@ test('cancelling the review kills a running test process', async () => {
   } finally {
     if (!disposed) await plugin.dispose();
     await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('project settings are isolated per repository bucket and inherit global overrides', async () => {
+  const plugin = await setup({
+    settings: {
+      global: { autoReview: false, autoDiagram: false },
+      projects: {
+        'forgejo:acme/demo': { autoDiagram: true, commentLanguage: 'en', baseUrl: 'https://override.example' },
+      },
+    },
+  });
+  try {
+    const own = await plugin.call('/pr-review-api/prs?repo=acme/demo&platform=forgejo&baseUrl=https%3A%2F%2Fgit.example');
+    assert.equal(own.status, 200);
+    assert.equal(own.json.autoDiagram, true);
+    assert.equal(own.json.autoReview, false);
+    assert.equal(own.json.commentLanguage, 'en');
+    assert.equal(own.json.baseUrl, 'https://override.example');
+
+    const other = await plugin.call('/pr-review-api/prs?repo=acme/other&platform=forgejo&baseUrl=https%3A%2F%2Fgit.example');
+    assert.equal(other.status, 200);
+    assert.equal(other.json.autoDiagram, false);
+    assert.equal(other.json.autoReview, false);
+    assert.equal(other.json.commentLanguage, 'zh');
+    assert.equal(other.json.baseUrl, 'https://git.example');
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('each bucket schedules its own poll interval from its effective pollSeconds', async () => {
+  const delays = [];
+  const original = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    delays.push(ms);
+    return original(fn, ms, ...args);
+  };
+  let plugin;
+  try {
+    plugin = await setup({
+      settings: { projects: { 'forgejo:acme/other': { pollSeconds: 15 } } },
+      config: { pollSeconds: 3600 },
+    });
+    await plugin.call('/pr-review-api/prs?repo=acme/other&platform=forgejo&baseUrl=https%3A%2F%2Fgit.example');
+  } finally {
+    globalThis.setTimeout = original;
+  }
+  try {
+    assert.ok(delays.includes(3600 * 1000), `initial bucket poll delay recorded: ${delays.join(',')}`);
+    assert.ok(delays.includes(15 * 1000), `project bucket poll delay recorded: ${delays.join(',')}`);
+  } finally {
+    await plugin.dispose();
   }
 });

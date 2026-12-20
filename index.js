@@ -554,6 +554,20 @@ function readSettingsFile() {
   }
 }
 
+/** Rename with short retries: Windows sync tools can briefly lock the target (EBUSY/EPERM). */
+async function renameWithRetry(from, to) {
+  const waitBefore = [0, 80, 240];
+  for (let attempt = 0; attempt < waitBefore.length; attempt += 1) {
+    if (waitBefore[attempt] > 0) await new Promise((resolve) => setTimeout(resolve, waitBefore[attempt]));
+    try {
+      await rename(from, to);
+      return;
+    } catch (error) {
+      if (attempt === waitBefore.length - 1) throw error;
+    }
+  }
+}
+
 /** Atomic write of the overrides file (temp file + rename in the same directory). */
 async function writeSettingsFile(data) {
   const target = settingsFilePath();
@@ -566,7 +580,7 @@ async function writeSettingsFile(data) {
       global: data.global,
       projects: data.projects,
     }), 'utf8');
-    await rename(temp, target);
+    await renameWithRetry(temp, target);
   } catch (error) {
     try {
       await unlink(temp);
@@ -702,6 +716,7 @@ export function apply(ctx, config) {
       repoKey: bucketKeyOf(p),
       provider: p,
       origin: null,
+      created: true,
       settings: null,
       cachePath: cacheFile(p),
       prs: [],
@@ -744,7 +759,9 @@ export function apply(ctx, config) {
   }
 
   function ensureBucketSettings(bucket) {
-    const project = projectOverrides.get(bucket.repoKey) ?? {};
+    const project = bucket.origin === null && bucket === initialBucket
+      ? {}
+      : (projectOverrides.get(bucket.repoKey) ?? {});
     bucket.settings = {
       ...baseSettings,
       ...project,
@@ -759,6 +776,10 @@ export function apply(ctx, config) {
     return currentBucket().settings ?? baseSettings;
   }
 
+  function providerIdentity(provider) {
+    return [provider.platform, provider.baseUrl, provider.organizationId ?? '', provider.projectId ?? ''].join('|');
+  }
+
   async function ensureBucket(nextProvider, origin = null) {
     const key = bucketKeyOf(nextProvider);
     let bucket = repoBuckets.get(key);
@@ -770,14 +791,19 @@ export function apply(ctx, config) {
     } else {
       if (origin !== null) bucket.origin = origin;
       const baseUrlChanged = bucket.provider.baseUrl !== nextProvider.baseUrl;
+      const identityChanged = providerIdentity(bucket.provider) !== providerIdentity(nextProvider);
       bucket.provider = { ...nextProvider };
       if (baseUrlChanged) {
         bucket.cachePath = cacheFile(nextProvider);
-        bucket.client = null;
       }
+      if (identityChanged) bucket.client = null;
     }
     ensureBucketSettings(bucket);
     await bucket.loaded;
+    if (bucket.created === true) {
+      bucket.created = false;
+      if (pollActive) scheduleBucketPoll(bucket);
+    }
     return bucket;
   }
 
@@ -855,7 +881,7 @@ export function apply(ctx, config) {
 
   /** Effective comment language ('zh' default, 'en' opt-in). */
   function commentLanguage() {
-    return baseSettings.commentLanguage === 'en' ? 'en' : 'zh';
+    return currentSettings().commentLanguage === 'en' ? 'en' : 'zh';
   }
 
   /** Map an origin host to the platform whose API it speaks. */
@@ -987,20 +1013,6 @@ export function apply(ctx, config) {
     return `${bucket.cachePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
   }
 
-  /** Rename with short retries: Windows sync tools can briefly lock the target (EBUSY/EPERM). */
-  async function renameWithRetry(from, to) {
-    const waitBefore = [0, 80, 240];
-    for (let attempt = 0; attempt < waitBefore.length; attempt += 1) {
-      if (waitBefore[attempt] > 0) await new Promise((resolve) => setTimeout(resolve, waitBefore[attempt]));
-      try {
-        await rename(from, to);
-        return;
-      } catch (error) {
-        if (attempt === waitBefore.length - 1) throw error;
-      }
-    }
-  }
-
   /**
    * Persist through a temp file + rename: a crash mid-write can never leave a
    * truncated cache behind, because the previous file stays intact until the rename.
@@ -1123,8 +1135,21 @@ export function apply(ctx, config) {
     }
   }
 
-  /** Provider config named by the workspace-scoped ?repo=&platform=&baseUrl= query, or null. */
-  function requestRepoConfig(req) {
+  /** Apply the repository's project overrides (including a non-empty baseUrl override) to an origin provider. */
+  function providerWithProjectOverrides(originProvider) {
+    const project = projectOverrides.get(bucketKeyOf(originProvider)) ?? {};
+    const overrideBase = typeof project.baseUrl === 'string' ? project.baseUrl.trim() : '';
+    return resolveProviderConfig({
+      ...baseSettings,
+      ...project,
+      platform: originProvider.platform,
+      repo: originProvider.repo,
+      baseUrl: overrideBase !== '' ? overrideBase : originProvider.baseUrl,
+    });
+  }
+
+  /** Origin-derived provider and identity for a request's ?repo=&platform=&baseUrl=, or null. */
+  function requestRepoInfo(req) {
     const url = pathOf(req);
     const repo = url.searchParams.get('repo') ?? '';
     const platform = url.searchParams.get('platform') ?? '';
@@ -1133,31 +1158,55 @@ export function apply(ctx, config) {
       ? 'https://api.github.com'
       : (url.searchParams.get('baseUrl') ?? baseSettings.baseUrl);
     const originProvider = resolveProviderConfig({ ...baseSettings, platform, repo, baseUrl: queryBase });
-    const project = projectOverrides.get(bucketKeyOf(originProvider)) ?? {};
-    const overrideBase = typeof project.baseUrl === 'string' ? project.baseUrl.trim() : '';
-    return resolveProviderConfig({
-      ...baseSettings,
-      ...project,
-      platform: originProvider.platform,
-      repo: originProvider.repo,
-      baseUrl: overrideBase !== '' ? overrideBase : queryBase,
-    });
+    return {
+      origin: { platform: originProvider.platform, repo: originProvider.repo, baseUrl: originProvider.baseUrl },
+      provider: providerWithProjectOverrides(originProvider),
+    };
+  }
+
+  /** Provider config named by the workspace-scoped ?repo=&platform=&baseUrl= query, or null. */
+  function requestRepoConfig(req) {
+    return requestRepoInfo(req)?.provider ?? null;
   }
 
   /** Resolve this request's repository bucket (the route wrapper already scopes it). */
   async function ensureRepoFor(req) {
-    const next = requestRepoConfig(req);
-    return next === null ? currentBucket() : ensureBucket(next);
+    const info = requestRepoInfo(req);
+    return info === null ? currentBucket() : ensureBucket(info.provider, info.origin);
   }
 
   /** Run `task` inside the repository bucket named by the request, when it names one. */
   async function withRequestBucket(req, task) {
-    const next = requestRepoConfig(req);
-    if (next === null) return bucketScope.run(currentBucket(), task);
-    const known = repoBuckets.has(bucketKeyOf(next));
-    const bucket = await ensureBucket(next);
+    const info = requestRepoInfo(req);
+    if (info === null) return bucketScope.run(currentBucket(), task);
+    const known = repoBuckets.has(bucketKeyOf(info.provider));
+    const bucket = await ensureBucket(info.provider, info.origin);
     if (!known) void refreshPullsIn(bucket);
     return bucketScope.run(bucket, task);
+  }
+
+  /** Per-bucket poll timers: each project polls at its own effective pollSeconds. */
+  const pollTimers = new Map();
+  let pollActive = false;
+
+  function clearPollTimer(bucket) {
+    const timer = pollTimers.get(bucket);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      pollTimers.delete(bucket);
+    }
+  }
+
+  function scheduleBucketPoll(bucket) {
+    clearPollTimer(bucket);
+    const seconds = Math.max(15, Number(bucket.settings?.pollSeconds) || DEFAULTS.pollSeconds);
+    const timer = setTimeout(() => {
+      if (pollTimers.get(bucket) !== timer) return;
+      pollTimers.delete(bucket);
+      void refreshPullsIn(bucket);
+      if (pollActive) scheduleBucketPoll(bucket);
+    }, seconds * 1000);
+    pollTimers.set(bucket, timer);
   }
 
   // ---------- provider client ----------
@@ -1292,7 +1341,7 @@ export function apply(ctx, config) {
       state.prsTruncated = fetched.length > MAX_LISTED_PRS;
       state.lastPollAt = Date.now();
       state.lastPollError = null;
-      if (baseSettings.autoReview !== false) {
+      if (currentSettings().autoReview !== false) {
         for (const pr of prs) {
           if (pr.headSha === '') continue;
           const record = state.reviews.get(pr.number);
@@ -1397,7 +1446,7 @@ export function apply(ctx, config) {
     const round = currentRoundEntry(record);
     const headSha = record.headSha ?? record.pull?.headSha ?? '';
     if (round.diagram !== null && round.diagram !== undefined && round.diagram.headSha === headSha) return round.diagram;
-    if (baseSettings.autoDiagram === false) return null;
+    if (currentSettings().autoDiagram === false) return null;
     round.diagram = {
       gate: { ...assessMateriality(record.files), forced: false },
       status: 'pending',
@@ -1679,6 +1728,7 @@ export function apply(ctx, config) {
   /** Agent-driven review: fetch context, then let the read-only agent write results. */
   async function runAgentReview(record, generation) {
     if (record.reviewGeneration !== generation) return;
+    const runSettings = currentSettings();
     // Fence any previous run before awaiting its cancel: its late completion must not write
     // this record's status after a new run owns it. The prior run is still passed to the
     // runner so a same-round retry can reuse its analyses.
@@ -1709,7 +1759,7 @@ export function apply(ctx, config) {
     }
     if (record.reviewGeneration !== generation) return;
     evaluateDiagramGate(record);
-    const selection = resolveSelection(ctx, baseSettings);
+    const selection = resolveSelection(ctx, runSettings);
     const worktree = await prepareReviewWorktree(record);
     if (record.reviewGeneration !== generation) {
       await worktree.cleanup();
@@ -1728,7 +1778,7 @@ export function apply(ctx, config) {
           if (record.reviewGeneration !== generation) return;
           runner = createReviewRunner({
             ctx,
-            settings: baseSettings,
+            settings: runSettings,
             record,
             selection,
             cwd: worktree.cwd,
@@ -1740,7 +1790,7 @@ export function apply(ctx, config) {
               if (bound === '') return;
               agentReviewBinding.set(bound, { repoKey: record.repoKey ?? currentBucket().repoKey, number: record.number });
             },
-            analyze: baseSettings.autoAnalyze !== false,
+            analyze: runSettings.autoAnalyze !== false,
             onChange: () => scheduleSave(),
           });
           agentRuns.set(runKey, runner);
@@ -1843,7 +1893,7 @@ export function apply(ctx, config) {
       conclusionViewOf(record.conclusion, record.findings, record.report?.order ?? []),
       { language: commentLanguage(), analysis: entry },
     );
-    const { answer, findingOps, conclusionOps } = parseChatReply(await callModel(ctx, baseSettings, prompt));
+    const { answer, findingOps, conclusionOps } = parseChatReply(await callModel(ctx, currentSettings(), prompt));
     if (entry === null) {
       record.pullChat.push({ role: 'user', text: question }, { role: 'assistant', text: answer });
     } else {
@@ -1912,15 +1962,7 @@ export function apply(ctx, config) {
         repo: info.repo,
         baseUrl: info.baseUrl,
       });
-      const project = projectOverrides.get(bucketKeyOf(originProvider)) ?? {};
-      const overrideBase = typeof project.baseUrl === 'string' ? project.baseUrl.trim() : '';
-      const nextProvider = resolveProviderConfig({
-        ...baseSettings,
-        ...project,
-        platform: originProvider.platform,
-        repo: originProvider.repo,
-        baseUrl: overrideBase !== '' ? overrideBase : originProvider.baseUrl,
-      });
+      const nextProvider = providerWithProjectOverrides(originProvider);
       const known = repoBuckets.has(bucketKeyOf(nextProvider));
       const bucket = await ensureBucket(nextProvider, {
         platform: originProvider.platform,
@@ -1946,10 +1988,11 @@ export function apply(ctx, config) {
       const current = currentProvider();
       const reviews = {};
       for (const [number, record] of state.reviews) reviews[number] = reviewSummary(record);
+      const effective = currentSettings();
       let modelLabel = '';
       try {
         const { resolveSelection } = await import('./llm.js');
-        const selection = resolveSelection(ctx, baseSettings);
+        const selection = resolveSelection(ctx, effective);
         modelLabel = `${selection.provider}/${selection.model}`;
       } catch {
         modelLabel = '';
@@ -1959,10 +2002,12 @@ export function apply(ctx, config) {
         platform: current.platform,
         repo: current.repo,
         baseUrl: current.baseUrl,
-        autoReview: baseSettings.autoReview !== false,
-        autoAnalyze: baseSettings.autoAnalyze === true,
-        autoDiagram: baseSettings.autoDiagram !== false,
-        pollSeconds: baseSettings.pollSeconds,
+        autoReview: effective.autoReview !== false,
+        autoAnalyze: effective.autoAnalyze === true,
+        autoDiagram: effective.autoDiagram !== false,
+        autoPublish: effective.autoPublish === true,
+        runTests: effective.runTests !== false,
+        pollSeconds: effective.pollSeconds,
         commentLanguage: commentLanguage(),
         lastPollAt: state.lastPollAt,
         lastPollError: state.lastPollError,
@@ -2488,7 +2533,7 @@ export function apply(ctx, config) {
     const diffFiles = await ensureDiffFiles(record);
     const diff = diffFiles.get(filePath);
     if (diff === undefined) return `${filePath}：没有找到该文件的 diff（可能没有变更或路径不对）。`;
-    const limit = Math.max(4000, Number(baseSettings.maxDiffCharsPerFile) || 14000);
+    const limit = Math.max(4000, Number(currentSettings().maxDiffCharsPerFile) || 14000);
     const text = diff.text.length > limit ? `${diff.text.slice(0, limit)}\n…（已截断，共 ${diff.text.length} 字符；完整内容见审查面板）` : diff.text;
     return text;
   }
@@ -3005,7 +3050,8 @@ export function apply(ctx, config) {
         async execute(args, exec) {
           const record = requireToolReview(exec.agent, args.number);
           assertTestRunner(record, exec.agent);
-          if (baseSettings.runTests === false) {
+          const testSettings = currentSettings();
+          if (testSettings.runTests === false) {
             throw toolError(TOOL_ERROR.conflict, '测试执行已关闭（runTests: false）。');
           }
           const cwd = record.reviewCwd;
@@ -3018,7 +3064,7 @@ export function apply(ctx, config) {
           } catch (error) {
             throw toolError(TOOL_ERROR.invalidArgs, error instanceof Error ? error.message : String(error));
           }
-          const resolved = resolveTestCommand(baseSettings, cwd);
+          const resolved = resolveTestCommand(testSettings, cwd);
           if (resolved === null) {
             throw toolError(TOOL_ERROR.invalidArgs, '未配置测试命令，且无法从仓库 manifest 探测；请在 cordis.patch.yml 配置 testCommand。');
           }
@@ -3038,10 +3084,10 @@ export function apply(ctx, config) {
             filter,
             cwd,
             env: sanitizeTestEnv(),
-            timeoutMs: baseSettings.testTimeoutMs,
-            outputChars: baseSettings.testOutputChars,
+            timeoutMs: testSettings.testTimeoutMs,
+            outputChars: testSettings.testOutputChars,
             signal: controller.signal,
-            spawn: typeof baseSettings.testSpawn === 'function' ? baseSettings.testSpawn : undefined,
+            spawn: typeof testSettings.testSpawn === 'function' ? testSettings.testSpawn : undefined,
           });
           activeTestRuns.set(testKey, { abort: () => controller.abort(), done: run });
           let result;
@@ -3781,13 +3827,14 @@ export function apply(ctx, config) {
   initialBucket.loaded = loadCache(initialBucket);
   void initialBucket.loaded.then(() => refreshPullsIn(initialBucket));
 
-  const pollSeconds = Math.max(15, Number(baseSettings.pollSeconds) || DEFAULTS.pollSeconds);
   ctx.effect(() => {
-    const timer = setInterval(() => {
-      for (const bucket of repoBuckets.values()) void refreshPullsIn(bucket);
-    }, pollSeconds * 1000);
-    return () => clearInterval(timer);
-  }, `pr-review: poll every ${pollSeconds}s`);
+    pollActive = true;
+    for (const bucket of repoBuckets.values()) scheduleBucketPoll(bucket);
+    return () => {
+      pollActive = false;
+      for (const bucket of [...pollTimers.keys()]) clearPollTimer(bucket);
+    };
+  }, 'pr-review: poll open pull requests');
 
   ctx.effect(() => () => {
     // Synchronous flush for every repository: teardown may be the last turn the event loop gets.
