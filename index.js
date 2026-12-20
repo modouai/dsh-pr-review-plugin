@@ -777,7 +777,12 @@ export function apply(ctx, config) {
   }
 
   function providerIdentity(provider) {
-    return [provider.platform, provider.baseUrl, provider.organizationId ?? '', provider.projectId ?? ''].join('|');
+    return JSON.stringify([
+      provider.platform,
+      provider.baseUrl,
+      provider.organizationId ?? '',
+      provider.projectId ?? '',
+    ]);
   }
 
   async function ensureBucket(nextProvider, origin = null) {
@@ -1222,7 +1227,7 @@ export function apply(ctx, config) {
       );
     }
     bucket.tokenMissing = false;
-    bucket.client = createClient(baseSettings, bucket.provider, token);
+    bucket.client = createClient(bucket.settings ?? baseSettings, bucket.provider, token);
     return bucket.client;
   }
 
@@ -1442,11 +1447,11 @@ export function apply(ctx, config) {
    * reads the changed-file list, so it runs before any agent starts. A retry of the same head
    * keeps the earlier decision and whatever the diagram already holds.
    */
-  function evaluateDiagramGate(record) {
+  function evaluateDiagramGate(record, settings = currentSettings()) {
     const round = currentRoundEntry(record);
     const headSha = record.headSha ?? record.pull?.headSha ?? '';
     if (round.diagram !== null && round.diagram !== undefined && round.diagram.headSha === headSha) return round.diagram;
-    if (currentSettings().autoDiagram === false) return null;
+    if (settings.autoDiagram === false) return null;
     round.diagram = {
       gate: { ...assessMateriality(record.files), forced: false },
       status: 'pending',
@@ -1758,7 +1763,7 @@ export function apply(ctx, config) {
       return;
     }
     if (record.reviewGeneration !== generation) return;
-    evaluateDiagramGate(record);
+    evaluateDiagramGate(record, runSettings);
     const selection = resolveSelection(ctx, runSettings);
     const worktree = await prepareReviewWorktree(record);
     if (record.reviewGeneration !== generation) {
@@ -2019,6 +2024,134 @@ export function apply(ctx, config) {
         saveError: state.saveError,
         reviews,
       });
+    },
+  });
+
+  /** Validate one settings patch against the Config schema; returns normalized values for patched keys. */
+  function validateSettingsPatch(scope, overrides) {
+    const allowed = scope === 'global' ? EDITABLE_GLOBAL_FIELDS : EDITABLE_PROJECT_FIELDS;
+    if (!isPlainObject(overrides)) throw new Error('overrides 必须是对象');
+    for (const key of Object.keys(overrides)) {
+      if (!allowed.includes(key)) throw new Error(`不支持的设置字段：${key}`);
+    }
+    const validated = Config(overrides);
+    const normalized = {};
+    for (const key of Object.keys(overrides)) normalized[key] = validated[key];
+    return normalized;
+  }
+
+  function editableView(values, fields) {
+    const out = {};
+    for (const key of fields) out[key] = values[key];
+    return out;
+  }
+
+  function settingsResponseFor(req) {
+    const bucket = currentBucket();
+    const hasProject = requestRepoConfig(req) !== null;
+    const effective = bucket.settings ?? baseSettings;
+    return {
+      ok: true,
+      project: hasProject
+        ? {
+            key: bucket.repoKey,
+            platform: bucket.provider.platform,
+            repo: bucket.provider.repo,
+            originBaseUrl: bucket.origin?.baseUrl ?? '',
+            overrides: { ...(projectOverrides.get(bucket.repoKey) ?? {}) },
+            effective: {
+              platform: bucket.provider.platform,
+              repo: bucket.provider.repo,
+              ...editableView(effective, EDITABLE_PROJECT_FIELDS),
+            },
+          }
+        : null,
+      global: {
+        overrides: { ...globalOverrides },
+        effective: editableView(baseSettings, EDITABLE_GLOBAL_FIELDS),
+      },
+    };
+  }
+
+  /** Recompute providers, effective settings and timers after saved overrides change. */
+  function applySettingsChange(scope, changedBucket) {
+    if (scope === 'global') Object.assign(baseSettings, DEFAULTS, configObject, globalOverrides);
+    const affected = scope === 'global' ? [...repoBuckets.values()] : [changedBucket];
+    for (const bucket of affected) {
+      const origin = bucket.origin;
+      const nextProvider = origin === null && bucket === initialBucket
+        ? resolveProviderConfig(baseSettings)
+        : providerWithProjectOverrides(origin !== null
+          ? { platform: origin.platform, repo: origin.repo, baseUrl: origin.baseUrl }
+          : resolveProviderConfig({
+              ...baseSettings,
+              platform: bucket.provider.platform,
+              repo: bucket.provider.repo,
+              baseUrl: baseSettings.baseUrl,
+            }));
+      if (providerIdentity(bucket.provider) !== providerIdentity(nextProvider)) {
+        bucket.client = null;
+        bucket.tokenMissing = false;
+        bucket.lastPollError = null;
+      }
+      const baseUrlChanged = bucket.provider.baseUrl !== nextProvider.baseUrl;
+      bucket.provider = nextProvider;
+      if (baseUrlChanged) bucket.cachePath = cacheFile(nextProvider);
+      ensureBucketSettings(bucket);
+      if (pollActive) scheduleBucketPoll(bucket);
+    }
+  }
+
+  route(`${PREFIX}/settings`, {
+    GET: async (req, res) => {
+      sendJson(res, 200, settingsResponseFor(req));
+    },
+    POST: async (req, res) => {
+      const text = await readBoundedBody(req);
+      const body = text === null ? null : parseBody(text);
+      if (!isPlainObject(body)) {
+        sendError(res, 400, 'bad-request', '请求体必须是 JSON 对象');
+        return;
+      }
+      const scope = body.scope === undefined ? 'project' : body.scope;
+      if (scope !== 'project' && scope !== 'global') {
+        sendError(res, 400, 'bad-request', 'scope 必须是 project 或 global');
+        return;
+      }
+      if (scope === 'project' && requestRepoConfig(req) === null) {
+        sendError(res, 400, 'bad-request', '没有当前项目，请先打开一个 git 工作区');
+        return;
+      }
+      let normalized;
+      try {
+        normalized = validateSettingsPatch(scope, body.overrides);
+      } catch (error) {
+        sendError(res, 400, 'bad-request', error instanceof Error ? error.message : String(error));
+        return;
+      }
+      const bucket = currentBucket();
+      const previousGlobal = { ...globalOverrides };
+      const previousProject = scope === 'project'
+        ? { ...(projectOverrides.get(bucket.repoKey) ?? {}) }
+        : null;
+      if (scope === 'global') Object.assign(globalOverrides, normalized);
+      else projectOverrides.set(bucket.repoKey, { ...previousProject, ...normalized });
+      try {
+        await writeSettingsFile({
+          global: globalOverrides,
+          projects: Object.fromEntries(projectOverrides),
+        });
+      } catch (error) {
+        for (const key of Object.keys(globalOverrides)) delete globalOverrides[key];
+        Object.assign(globalOverrides, previousGlobal);
+        if (scope === 'project' && previousProject !== null) {
+          projectOverrides.set(bucket.repoKey, previousProject);
+        }
+        sendError(res, 500, 'save-failed', `保存设置失败：${error instanceof Error ? error.message : String(error)}`);
+        return;
+      }
+      applySettingsChange(scope, bucket);
+      sendJson(res, 200, settingsResponseFor(req));
     },
   });
 
@@ -3829,7 +3962,10 @@ export function apply(ctx, config) {
 
   ctx.effect(() => {
     pollActive = true;
-    for (const bucket of repoBuckets.values()) scheduleBucketPoll(bucket);
+    for (const bucket of repoBuckets.values()) {
+      bucket.created = false;
+      scheduleBucketPoll(bucket);
+    }
     return () => {
       pollActive = false;
       for (const bucket of [...pollTimers.keys()]) clearPollTimer(bucket);

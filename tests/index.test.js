@@ -4494,3 +4494,158 @@ test('each bucket schedules its own poll interval from its effective pollSeconds
     await plugin.dispose();
   }
 });
+
+test('settings route reads, validates and persists global and project overrides', async () => {
+  const plugin = await setup();
+  const query = '?repo=acme/demo&platform=forgejo&baseUrl=https%3A%2F%2Fgit.example';
+  try {
+    const initial = await plugin.call(`/pr-review-api/settings${query}`);
+    assert.equal(initial.status, 200);
+    assert.equal(initial.json.global.effective.autoPublish, false);
+    assert.equal(initial.json.project.key, 'forgejo:acme/demo');
+    assert.equal(initial.json.project.platform, 'forgejo');
+    assert.equal(initial.json.project.effective.platform, 'forgejo');
+    assert.equal(initial.json.project.effective.repo, 'acme/demo');
+
+    const savedGlobal = await plugin.call('/pr-review-api/settings', 'POST', {
+      scope: 'global',
+      overrides: { commentLanguage: 'en', autoPublish: true },
+    });
+    assert.equal(savedGlobal.status, 200);
+    assert.equal(savedGlobal.json.global.effective.commentLanguage, 'en');
+
+    const afterGlobal = await plugin.call(`/pr-review-api/settings${query}`);
+    assert.equal(afterGlobal.json.project.effective.commentLanguage, 'en', 'project inherits global');
+
+    const savedProject = await plugin.call(`/pr-review-api/settings${query}`, 'POST', {
+      scope: 'project',
+      overrides: { commentLanguage: 'zh', pollSeconds: 30 },
+    });
+    assert.equal(savedProject.status, 200);
+    assert.equal(savedProject.json.project.effective.commentLanguage, 'zh');
+    assert.equal(savedProject.json.project.overrides.commentLanguage, 'zh');
+    assert.equal(savedProject.json.global.effective.commentLanguage, 'en');
+
+    const stored = JSON.parse(await readFile(
+      path.join(plugin.home, '.dsh', 'pr-review', 'settings.json'),
+      'utf8',
+    ));
+    assert.equal(stored.version, 1);
+    assert.equal(stored.global.commentLanguage, 'en');
+    assert.equal(stored.global.autoPublish, true);
+    assert.equal(stored.projects['forgejo:acme/demo'].pollSeconds, 30);
+
+    const prs = await plugin.call(`/pr-review-api/prs${query}`);
+    assert.equal(prs.json.commentLanguage, 'zh');
+    assert.equal(prs.json.autoPublish, true);
+    assert.equal(prs.json.pollSeconds, 30);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('settings route rejects unknown, forbidden and invalid values without touching disk', async () => {
+  const plugin = await setup();
+  const query = '?repo=acme/demo&platform=forgejo&baseUrl=https%3A%2F%2Fgit.example';
+  try {
+    const before = await plugin.call(`/pr-review-api/settings${query}`);
+    const bad = [
+      ['/pr-review-api/settings', { scope: 'global', overrides: { nope: 1 } }],
+      ['/pr-review-api/settings', { scope: 'global', overrides: { token: 'x' } }],
+      [`/pr-review-api/settings${query}`, { scope: 'project', overrides: { platform: 'github' } }],
+      [`/pr-review-api/settings${query}`, { scope: 'project', overrides: { repo: 'x/y' } }],
+      [`/pr-review-api/settings${query}`, { scope: 'global', overrides: { reasoningEffort: 'ultra' } }],
+      [`/pr-review-api/settings${query}`, { scope: 'project', overrides: { pollSeconds: 5 } }],
+      [`/pr-review-api/settings${query}`, { scope: 'other', overrides: {} }],
+      ['/pr-review-api/settings', { scope: 'project', overrides: { autoReview: false } }],
+    ];
+    for (const [pathname, body] of bad) {
+      const response = await plugin.call(pathname, 'POST', body);
+      assert.equal(response.status, 400, JSON.stringify(body));
+      assert.equal(response.json.ok, false);
+    }
+    const after = await plugin.call(`/pr-review-api/settings${query}`);
+    assert.deepEqual(after.json, before.json);
+    const files = await readdir(path.join(plugin.home, '.dsh', 'pr-review'));
+    assert.ok(!files.includes('settings.json'), 'rejected patches never write settings.json');
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('project baseUrl override builds the bucket provider and rejects bad files gracefully', async () => {
+  const plugin = await setup({
+    settings: {
+      projects: {
+        'forgejo:acme/demo': { baseUrl: 'https://override.example', organizationId: 'org-x' },
+      },
+    },
+  });
+  try {
+    const prs = await plugin.call('/pr-review-api/prs?repo=acme/demo&platform=forgejo&baseUrl=https%3A%2F%2Fgit.example');
+    assert.equal(prs.json.baseUrl, 'https://override.example');
+    const settings = await plugin.call('/pr-review-api/settings?repo=acme/demo&platform=forgejo&baseUrl=https%3A%2F%2Fgit.example');
+    assert.equal(settings.json.project.effective.organizationId, 'org-x');
+  } finally {
+    await plugin.dispose();
+  }
+
+  const corrupt = await setup({ settings: '{not json' });
+  try {
+    const response = await corrupt.call('/pr-review-api/settings');
+    assert.equal(response.status, 200);
+    assert.equal(response.json.project, null);
+    assert.equal(response.json.global.effective.autoPublish, false);
+  } finally {
+    await corrupt.dispose();
+  }
+});
+
+test('settings save failure rolls back the in-memory change', async () => {
+  const plugin = await setup();
+  try {
+    // Make the settings path a directory so the atomic rename cannot replace it.
+    await mkdir(path.join(plugin.home, '.dsh', 'pr-review', 'settings.json'), { recursive: true });
+    const failed = await plugin.call('/pr-review-api/settings', 'POST', {
+      scope: 'global',
+      overrides: { autoReview: false },
+    });
+    assert.equal(failed.status, 500);
+    const after = await plugin.call('/pr-review-api/settings');
+    assert.equal(after.json.global.effective.autoReview, true, 'failed save must roll back');
+    assert.equal(after.json.global.overrides.autoReview, undefined);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('origin-less initial bucket ignores project overrides until a repository is activated', async () => {
+  const plugin = await setup({
+    settings: { projects: { 'forgejo:acme/demo': { commentLanguage: 'en' } } },
+  });
+  try {
+    const initial = await plugin.call('/pr-review-api/prs');
+    assert.equal(initial.status, 200);
+    assert.equal(initial.json.commentLanguage, 'zh');
+    const activated = await plugin.call('/pr-review-api/prs?repo=acme/demo&platform=forgejo&baseUrl=https%3A%2F%2Fgit.example');
+    assert.equal(activated.json.commentLanguage, 'en');
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('project override applies to a non-initial repository bucket', async () => {
+  const plugin = await setup({
+    settings: {
+      projects: { 'forgejo:acme/other': { baseUrl: 'https://other.example', commentLanguage: 'en' } },
+    },
+  });
+  try {
+    const other = await plugin.call('/pr-review-api/prs?repo=acme/other&platform=forgejo&baseUrl=https%3A%2F%2Fgit.example');
+    assert.equal(other.status, 200);
+    assert.equal(other.json.baseUrl, 'https://other.example');
+    assert.equal(other.json.commentLanguage, 'en');
+  } finally {
+    await plugin.dispose();
+  }
+});
