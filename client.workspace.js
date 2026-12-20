@@ -21,7 +21,7 @@ window.__ModuleLoader__.load({
         conclusionViewMissing,
       } = core;
       const {
-        DetailHeader, TopBar,
+        DetailHeader, TopBar, SettingsModal,
       } = components;
       const {
         PublishPreviewModal,
@@ -191,6 +191,47 @@ window.__ModuleLoader__.load({
           selectAllPreviewItems, selectNonePreviewItems, submitPublish,
           previewModalOpen, setPreviewModalOpen,
         } = usePreviewPublish({ withRepo, stateRef, loadReview });
+
+        const [settingsOpen, setSettingsOpen] = React.useState(false);
+        const [settingsData, setSettingsData] = React.useState(null);
+        const [settingsBusy, setSettingsBusy] = React.useState(false);
+        const [settingsError, setSettingsError] = React.useState('');
+
+        const openSettings = React.useCallback(async () => {
+          setSettingsOpen(true);
+          setSettingsData(null);
+          setSettingsError('');
+          setSettingsBusy(true);
+          try {
+            const data = await api(withRepo('/pr-review-api/settings'));
+            setSettingsData(data);
+          } catch (error) {
+            setSettingsError(error instanceof Error ? error.message : String(error));
+          } finally {
+            setSettingsBusy(false);
+          }
+        }, []);
+
+        const closeSettings = React.useCallback(() => {
+          setSettingsOpen(false);
+          setSettingsData(null);
+          setSettingsError('');
+        }, []);
+
+        const saveSettings = React.useCallback(async (scope, overrides) => {
+          setSettingsBusy(true);
+          setSettingsError('');
+          try {
+            const data = await postJson(withRepo('/pr-review-api/settings'), { scope, overrides });
+            setSettingsData(data);
+            setSettingsOpen(false);
+            setSettingsBusy(false);
+            await loadList(false);
+          } catch (error) {
+            setSettingsError(error instanceof Error ? error.message : String(error));
+            setSettingsBusy(false);
+          }
+        }, []);
 
         // Panel edits share one path: post the ops, then reload the review so every pane reads
         // the same server-resolved view.
@@ -450,6 +491,10 @@ window.__ModuleLoader__.load({
           requestPreview, closePreview, togglePreviewItem,
           selectAllPreviewItems, selectNonePreviewItems, submitPublish,
           previewModalOpen,
+          settingsOpen, settingsData, settingsBusy, settingsError,
+          onOpenSettings: () => void openSettings(),
+          onCloseSettings: closeSettings,
+          onSaveSettings: (scope, overrides) => void saveSettings(scope, overrides),
         };
         return h(WorkspaceView, { model });
       }
@@ -478,6 +523,8 @@ window.__ModuleLoader__.load({
           overlayDraft, overlayBusy, setOverlayDraft, sendOverlayMessage,
           preview, previewModalOpen, previewBusy, previewError, previewRefreshBusy, publishBusy,
           closePreview, submitPublish,
+          settingsOpen, settingsData, settingsBusy, settingsError,
+          onOpenSettings, onCloseSettings, onSaveSettings,
           walkFloat, activeHunk, closeWalkFloat, expandHunkContext,
           askInChat,
         } = model;
@@ -606,6 +653,7 @@ window.__ModuleLoader__.load({
           listBusy,
           lastPoll,
           onRefresh: () => void refreshPulls(),
+          onSettings: onOpenSettings,
           showReview,
           reviewLabel: reviewButtonLabel,
           reviewHint: reviewButtonHint,
@@ -807,6 +855,17 @@ window.__ModuleLoader__.load({
                   onConfirm: (force) => void submitPublish(force),
                   onCancel: closePreview,
                 }),
+            settingsOpen
+              ? h(SettingsModal, {
+                  key: settingsData === null ? 'settings-loading' : 'settings-form',
+                  t,
+                  data: settingsData,
+                  busy: settingsBusy,
+                  error: settingsError,
+                  onSave: onSaveSettings,
+                  onCancel: onCloseSettings,
+                })
+              : null,
             walkFloat === null
               ? null
               : h(

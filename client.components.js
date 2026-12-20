@@ -14,6 +14,104 @@ window.__ModuleLoader__.load({
         roundStripStateOf, scrollRoundStrip, revealActiveRound,
       } = core;
 
+      /** Field catalog for the settings dialog: order, type, options and i18n key. */
+      const SETTINGS_FIELDS = {
+        platform: { type: 'select', options: ['github', 'gitea', 'forgejo', 'gitlab', 'gitee', 'gitcode', 'atomgit', 'codeup'], label: 'setPlatform' },
+        baseUrl: { type: 'text', label: 'setBaseUrl' },
+        repo: { type: 'text', label: 'setRepo' },
+        organizationId: { type: 'text', label: 'setOrganizationId' },
+        projectId: { type: 'text', label: 'setProjectId' },
+        pollSeconds: { type: 'number', label: 'setPollSeconds' },
+        autoReview: { type: 'boolean', label: 'setAutoReview' },
+        autoAnalyze: { type: 'boolean', label: 'setAutoAnalyze' },
+        autoDiagram: { type: 'boolean', label: 'setAutoDiagram' },
+        autoPublish: { type: 'boolean', label: 'setAutoPublish' },
+        runTests: { type: 'boolean', label: 'setRunTests' },
+        testCommand: { type: 'command', label: 'setTestCommand' },
+        testTimeoutMs: { type: 'number', label: 'setTestTimeoutMs' },
+        testOutputChars: { type: 'number', label: 'setTestOutputChars' },
+        commentLanguage: { type: 'select', options: ['zh', 'en'], label: 'setCommentLanguage' },
+        provider: { type: 'text', label: 'setProvider' },
+        model: { type: 'text', label: 'setModel' },
+        reasoningEffort: { type: 'select', options: ['off', 'low', 'high', 'max'], label: 'setReasoningEffort' },
+        maxDiffCharsPerFile: { type: 'number', label: 'setMaxDiffCharsPerFile' },
+        reviewCoverageRetries: { type: 'number', label: 'setReviewCoverageRetries' },
+        reviewAgentMaxTokens: { type: 'number', label: 'setReviewAgentMaxTokens' },
+        reviewAgentPreset: { type: 'text', label: 'setReviewAgentPreset' },
+      };
+
+      const SETTINGS_GROUPS = [
+        { title: 'settingsGroupConnection', fields: ['platform', 'baseUrl', 'repo', 'organizationId', 'projectId'] },
+        { title: 'settingsGroupReview', fields: ['pollSeconds', 'autoReview', 'autoAnalyze', 'autoDiagram', 'autoPublish', 'runTests', 'testCommand', 'testTimeoutMs', 'testOutputChars', 'commentLanguage'] },
+        { title: 'settingsGroupModel', fields: ['provider', 'model', 'reasoningEffort'] },
+        { title: 'settingsGroupLimits', fields: ['maxDiffCharsPerFile', 'reviewCoverageRetries', 'reviewAgentMaxTokens', 'reviewAgentPreset'] },
+      ];
+
+      /** Fields editable in one scope; project scope keeps platform/repo read-only. */
+      function settingsScopeFields(scope) {
+        return SETTINGS_GROUPS.flatMap((group) => group.fields)
+          .filter((field) => scope !== 'project' || (field !== 'platform' && field !== 'repo'));
+      }
+
+      /** Convert one scope's effective values into editable form state. */
+      function settingsDraftFromValues(scope, values) {
+        const source = values ?? {};
+        const draft = {};
+        for (const field of settingsScopeFields(scope)) {
+          const meta = SETTINGS_FIELDS[field];
+          const value = source[field];
+          if (meta.type === 'boolean') draft[field] = value === true;
+          else if (meta.type === 'command') draft[field] = Array.isArray(value) ? value.join('\n') : '';
+          else draft[field] = value === undefined || value === null ? '' : String(value);
+        }
+        return draft;
+      }
+
+      /** Normalize one draft field to its wire value. */
+      function parseSettingsDraftValue(field, raw) {
+        const meta = SETTINGS_FIELDS[field];
+        if (meta.type === 'boolean') return raw === true;
+        if (meta.type === 'number') {
+          const value = typeof raw === 'number' ? raw : Number(String(raw ?? '').trim());
+          return Number.isFinite(value) ? value : String(raw ?? '');
+        }
+        if (meta.type === 'command') {
+          return String(raw ?? '').split('\n').map((line) => line.trim()).filter((line) => line !== '');
+        }
+        return String(raw ?? '');
+      }
+
+      /** Diff a scope's draft against its effective values; only changed fields are sent. */
+      function buildSettingsPatch(scope, draft, effective) {
+        const patch = {};
+        for (const field of settingsScopeFields(scope)) {
+          const next = parseSettingsDraftValue(field, draft[field]);
+          const current = parseSettingsDraftValue(
+            field,
+            SETTINGS_FIELDS[field].type === 'command'
+              ? (Array.isArray(effective?.[field]) ? effective[field].join('\n') : '')
+              : effective?.[field],
+          );
+          if (JSON.stringify(next) !== JSON.stringify(current)) patch[field] = next;
+        }
+        return patch;
+      }
+
+      function SettingsIcon() {
+        return h(
+          'svg',
+          { className: 'prr-icon', width: 14, height: 14, viewBox: '0 0 16 16', 'aria-hidden': 'true', focusable: 'false' },
+          h('circle', { cx: 8, cy: 8, r: 2.2, fill: 'none', stroke: 'currentColor', 'stroke-width': 1.5 }),
+          h('path', {
+            d: 'M8 1.6v1.6M8 12.8v1.6M1.6 8h1.6M12.8 8h1.6M3.5 3.5l1.1 1.1M11.4 11.4l1.1 1.1M12.5 3.5l-1.1 1.1M4.6 11.4l-1.1 1.1',
+            fill: 'none',
+            stroke: 'currentColor',
+            'stroke-width': 1.4,
+            'stroke-linecap': 'round',
+          }),
+        );
+      }
+
       /**
        * Top-bar round strip: clickable status pills (reusing the round chip styling) with the
        * latest round tagged. Overflowing histories show edge arrows so the newest rounds are
@@ -277,6 +375,7 @@ window.__ModuleLoader__.load({
           reviewHint,
           reviewDisabled,
           onReview,
+          onSettings,
           onClose,
           showTitle,
         } = props;
@@ -307,6 +406,16 @@ window.__ModuleLoader__.load({
             disabled: listBusy === true,
             onClick: onRefresh,
           }),
+          typeof onSettings === 'function'
+            ? h(Btn, {
+                icon: h(SettingsIcon),
+                iconOnly: true,
+                ariaLabel: t('settings'),
+                title: t('settings'),
+                small: true,
+                onClick: onSettings,
+              })
+            : null,
           showRounds === true
             ? h(RoundPills, {
                 rounds,
@@ -336,8 +445,199 @@ window.__ModuleLoader__.load({
         );
       }
 
+      function SettingsModal(props) {
+        const { t, data, busy, error, onSave, onCancel } = props;
+        const [scope, setScope] = React.useState(data?.project ? 'project' : 'global');
+        const [drafts, setDrafts] = React.useState(() => ({
+          project: data?.project ? settingsDraftFromValues('project', data.project.effective) : {},
+          global: settingsDraftFromValues('global', data?.global?.effective ?? {}),
+        }));
+        if (data === null || data === undefined) {
+          return h(
+            'div',
+            { className: 'prr-modal-backdrop', onClick: onCancel },
+            h(
+              'div',
+              { className: 'prr-modal', role: 'dialog', 'aria-label': t('settings'), onClick: (event) => event.stopPropagation() },
+              h(
+                'div',
+                { className: 'prr-modal-head' },
+                h('span', { className: 'prr-modal-title' }, t('settings')),
+                h('button', { type: 'button', className: 'prr-float-close', title: t('close'), onClick: onCancel }, '✕'),
+              ),
+              h(
+                'div',
+                { className: 'prr-modal-body' },
+                error !== '' && error !== undefined && error !== null
+                  ? h('div', { className: 'prr-modal-error' }, error)
+                  : h('div', { className: 'prr-modal-note' }, t('settingsLoading')),
+              ),
+            ),
+          );
+        }
+        const effective = scope === 'project'
+          ? (data.project?.effective ?? {})
+          : (data.global?.effective ?? {});
+        const draft = drafts[scope] ?? {};
+        const fields = settingsScopeFields(scope);
+        const visibleGroups = SETTINGS_GROUPS.map((group) => ({
+          title: group.title,
+          fields: group.fields.filter((field) => fields.includes(field)),
+        })).filter((group) => group.fields.length > 0);
+        const updateField = (field, value) => {
+          setDrafts((current) => ({
+            ...current,
+            [scope]: { ...(current[scope] ?? {}), [field]: value },
+          }));
+        };
+        const renderField = (field) => {
+          const meta = SETTINGS_FIELDS[field];
+          const label = t(meta.label);
+          const value = draft[field];
+          if (meta.type === 'boolean') {
+            return h(
+              'label',
+              { key: field, className: 'prr-settings-check' },
+              h('input', {
+                type: 'checkbox',
+                'data-field': field,
+                checked: value === true,
+                disabled: busy === true,
+                onChange: (event) => updateField(field, event.target.checked === true),
+              }),
+              h('span', null, label),
+            );
+          }
+          if (meta.type === 'select') {
+            return h(
+              'label',
+              { key: field, className: 'prr-settings-row' },
+              h('span', { className: 'prr-settings-label' }, label),
+              h(
+                'select',
+                {
+                  className: 'prr-settings-input',
+                  'data-field': field,
+                  value: value ?? '',
+                  disabled: busy === true,
+                  onChange: (event) => updateField(field, event.target.value),
+                },
+                meta.options.map((option) => h('option', { key: option, value: option }, option)),
+              ),
+            );
+          }
+          if (meta.type === 'command') {
+            return h(
+              'label',
+              { key: field, className: 'prr-settings-row' },
+              h('span', { className: 'prr-settings-label' }, label),
+              h('textarea', {
+                className: 'prr-settings-input prr-settings-textarea',
+                'data-field': field,
+                rows: 2,
+                value: value ?? '',
+                disabled: busy === true,
+                onChange: (event) => updateField(field, event.target.value),
+              }),
+            );
+          }
+          return h(
+            'label',
+            { key: field, className: 'prr-settings-row' },
+            h('span', { className: 'prr-settings-label' }, label),
+            h('input', {
+              className: 'prr-settings-input',
+              'data-field': field,
+              type: meta.type === 'number' ? 'number' : 'text',
+              value: value ?? '',
+              placeholder: field === 'baseUrl' && scope === 'project' ? t('settingsBaseUrlPlaceholder') : undefined,
+              disabled: busy === true,
+              onChange: (event) => updateField(field, event.target.value),
+            }),
+          );
+        };
+        const projectReadonly = scope === 'project' && data.project !== null && data.project !== undefined
+          ? h(
+              'div',
+              { className: 'prr-settings-readonly' },
+              h('div', { className: 'prr-settings-label' }, t('setPlatform')),
+              h('div', null, data.project.platform),
+              h('div', { className: 'prr-settings-label' }, t('setRepo')),
+              h('div', null, data.project.repo),
+              h('div', { className: 'prr-settings-hint' }, t('settingsRepoReadonly')),
+            )
+          : null;
+        const canSave = busy !== true;
+        return h(
+          'div',
+          { className: 'prr-modal-backdrop', onClick: onCancel },
+          h(
+            'div',
+            { className: 'prr-modal prr-settings-modal', role: 'dialog', 'aria-label': t('settings'), onClick: (event) => event.stopPropagation() },
+            h(
+              'div',
+              { className: 'prr-modal-head' },
+              h('span', { className: 'prr-modal-title' }, t('settings')),
+              h('button', { type: 'button', className: 'prr-float-close', title: t('close'), onClick: onCancel }, '✕'),
+            ),
+            h(
+              'div',
+              { className: 'prr-settings-tabs', role: 'tablist' },
+              data.project !== null && data.project !== undefined
+                ? h('button', {
+                    type: 'button',
+                    role: 'tab',
+                    className: 'prr-settings-tab',
+                    'data-active': scope === 'project' ? 'true' : 'false',
+                    onClick: () => setScope('project'),
+                  }, `${t('settingsProjectTab')}（${data.project.repo}）`)
+                : null,
+              h('button', {
+                type: 'button',
+                role: 'tab',
+                className: 'prr-settings-tab',
+                'data-active': scope === 'global' ? 'true' : 'false',
+                onClick: () => setScope('global'),
+              }, t('settingsGlobalTab')),
+            ),
+            h(
+              'div',
+              { className: 'prr-modal-body' },
+              h('div', { className: 'prr-modal-note' }, scope === 'project' ? '' : t('settingsGlobalHint')),
+              projectReadonly,
+              visibleGroups.map((group) => h(
+                'div',
+                { key: group.title, className: 'prr-settings-section' },
+                h('div', { className: 'prr-settings-section-title' }, t(group.title)),
+                ...group.fields
+                  .filter((field) => !(field === 'platform' && scope === 'project') && !(field === 'repo' && scope === 'project'))
+                  .map(renderField),
+              )),
+              error !== '' && error !== undefined && error !== null
+                ? h('div', { className: 'prr-modal-error' }, error)
+                : null,
+            ),
+            h(
+              'div',
+              { className: 'prr-modal-foot' },
+              h(Btn, { label: t('settingsCancel'), small: true, onClick: onCancel }),
+              h(Btn, {
+                label: t('settingsSave'),
+                primary: true,
+                small: true,
+                busy: busy === true,
+                disabled: !canSave,
+                onClick: () => onSave(scope, buildSettingsPatch(scope, draft, effective)),
+              }),
+            ),
+          ),
+        );
+      }
+
       return {
         DetailHeader, TopBar, RoundPills, RoundMeta, DeltaBlock,
+        SettingsModal, SettingsIcon, SETTINGS_FIELDS, SETTINGS_GROUPS,
+        settingsDraftFromValues, buildSettingsPatch,
       };
     };
   },

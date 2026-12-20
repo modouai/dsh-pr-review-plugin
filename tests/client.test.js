@@ -97,6 +97,9 @@ const EXPOSED = [
   'ConclusionPage',
   'PublishPreviewSection',
   'WorkspaceConclusionPane',
+  'SettingsModal',
+  'settingsDraftFromValues',
+  'buildSettingsPatch',
 ];
 
 // ---------- fake React ----------
@@ -4000,4 +4003,112 @@ test('modalTabTarget wraps the focus ring and never leaves the panel', () => {
   assert.equal(parts.modalTabTarget(panel, first, true), last);
   assert.equal(parts.modalTabTarget(panel, middle, false), null);
   assert.equal(parts.modalTabTarget({ querySelectorAll: () => [] }, null, false), null);
+});
+
+test('top bar renders a settings gear that opens the settings dialog', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  let opened = 0;
+  const view = fake.render(fake.React.createElement(parts.TopBar, {
+    t,
+    prNumber: 1,
+    pullOptions: [],
+    onSelectPr: () => {},
+    prSelectDisabled: false,
+    showRounds: false,
+    rounds: [],
+    selectedRoundNumber: 1,
+    latestRoundNumber: 1,
+    latestRoundText: '',
+    latestRoundTone: 'idle',
+    onSelectRound: () => {},
+    published: [],
+    listBusy: false,
+    lastPoll: '',
+    onRefresh: () => {},
+    showReview: false,
+    onSettings: () => { opened += 1; },
+    onClose: null,
+  }));
+  const gear = view.elements.find(
+    (node) => node.type === 'button' && node.props['aria-label'] === '设置',
+  );
+  assert.ok(gear, 'settings gear missing');
+  gear.props.onClick();
+  assert.equal(opened, 1);
+});
+
+test('buildSettingsPatch only submits fields changed from the effective values', () => {
+  const { parts } = loadClient();
+  const effective = {
+    platform: 'github', repo: 'acme/demo', baseUrl: 'https://api.github.com',
+    organizationId: '', projectId: '', pollSeconds: 60,
+    autoReview: true, autoAnalyze: true, autoDiagram: true, autoPublish: false, runTests: true,
+    testCommand: ['npm', 'test'], testTimeoutMs: 300000, testOutputChars: 20000,
+    commentLanguage: 'zh', provider: '', model: '', reasoningEffort: 'off',
+    maxDiffCharsPerFile: 14000, reviewCoverageRetries: 2, reviewAgentMaxTokens: 8000,
+    reviewAgentPreset: 'pr-review-readonly',
+  };
+  const draft = parts.settingsDraftFromValues('project', effective);
+  assert.equal(draft.testCommand, 'npm\ntest');
+  assert.equal(draft.autoPublish, false);
+  assert.deepEqual(plain(parts.buildSettingsPatch('project', draft, effective)), {});
+
+  const changed = { ...draft, autoPublish: true, pollSeconds: '30', testCommand: 'cargo\ntest\n' };
+  assert.deepEqual(plain(parts.buildSettingsPatch('project', changed, effective)), {
+    autoPublish: true,
+    pollSeconds: 30,
+    testCommand: ['cargo', 'test'],
+  });
+});
+
+test('SettingsModal renders scope tabs, read-only project identity and field controls', () => {
+  const { parts, fake } = loadClient();
+  const t = translator(parts);
+  const effective = {
+    platform: 'github', repo: 'acme/demo', baseUrl: 'https://api.github.com',
+    organizationId: '', projectId: '', pollSeconds: 60,
+    autoReview: true, autoAnalyze: true, autoDiagram: true, autoPublish: false, runTests: true,
+    testCommand: [], testTimeoutMs: 300000, testOutputChars: 20000,
+    commentLanguage: 'zh', provider: '', model: '', reasoningEffort: 'off',
+    maxDiffCharsPerFile: 14000, reviewCoverageRetries: 2, reviewAgentMaxTokens: 8000,
+    reviewAgentPreset: 'pr-review-readonly',
+  };
+  const data = {
+    ok: true,
+    project: {
+      key: 'github:acme/demo',
+      platform: 'github',
+      repo: 'acme/demo',
+      originBaseUrl: 'https://api.github.com',
+      overrides: {},
+      effective,
+    },
+    global: { overrides: {}, effective: { ...effective, platform: 'forgejo', repo: '' } },
+  };
+  const saved = [];
+  const view = fake.render(fake.React.createElement(parts.SettingsModal, {
+    t,
+    data,
+    busy: false,
+    error: '',
+    onSave: (scope, overrides) => saved.push({ scope, overrides }),
+    onCancel: () => {},
+  }));
+  assert.match(view.textOnly, /当前项目/);
+  assert.match(view.textOnly, /全局默认/);
+  assert.match(view.textOnly, /自动发布审查评论/);
+  assert.match(view.textOnly, /acme\/demo/);
+  const saveButton = view.elements.find(
+    (node) => node.type === 'button' && fake.textOf(node) === '保存',
+  );
+  assert.ok(saveButton, 'save button missing');
+  saveButton.props.onClick();
+  assert.deepEqual(plain(saved), [{ scope: 'project', overrides: {} }]);
+
+  const checks = view.elements.filter(
+    (node) => node.type === 'input' && node.props.type === 'checkbox',
+  );
+  assert.ok(checks.some((node) => node.props['data-field'] === 'autoPublish'));
+  assert.ok(parts.DICT.en.setAutoPublish, 'English label missing');
 });
