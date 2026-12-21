@@ -12,7 +12,7 @@
 
 - **按工作区识别仓库**：每个会话工作区的 git `origin` 决定仓库与平台（GitHub；GitLab；Gitea / Forgejo / Codeberg；Gitee / GitCode / AtomGit；Codeup）；面板只显示该仓库的 PR，切换工作区即切换对应的审查数据。
 - **自动轮次**：插件后台轮询 open PR，出现新提交（head sha 变化）即自动开始新一轮审查（可用 `autoReview` 关闭）。
-- **全量分析**：每轮审查由只读 Agent 完成；`autoAnalyze` 控制任务是否包含逐文件分析（默认包含）。关闭时只写总体报告与结论。每份逐文件分析都带按 hunk 的逐段分析，在 diff 里点 hunk 即可查看。
+- **全量分析**：每轮审查由只读 Agent 完成；`autoAnalyze` 控制任务是否包含逐文件分析（默认包含）。关闭时只写总体报告与结论。变更文件超过 `autoAnalyzeMaxFiles`（默认 100）时本轮自动跳过逐文件分析。复审轮次会按「上一轮 head → 本轮 head」的增量，只重新分析变更文件，未变更文件沿用上一轮分析与 finding。每份逐文件分析都带按 hunk 的逐段分析，在 diff 里点 hunk 即可查看。
 - **审查面板**：会话内右侧边栏面板——总览 / 变更文件 / 结论三页导航。总览呈现对话状态（作者回复与跨轮对照）、改动概述、唯一一份审查发现清单与审查完备性；点击文件进入 diff 与逐文件分析；结论页承载最终结论、发布装配与已发布记录。列宽可拖动。
 - **最终结论**：由只读 Agent 通过 `review_update_conclusion` 写回，带审查覆盖率（已分析 X/Y 文件）与版本号。报告/分析在结论之后更新时，面板标记结论过期；需要重审请开新一轮。面板上唯一的判定出口，总览不再显示初筛判定。**判定由 finding 派生**：任一 `block` finding → 阻塞，否则任一 `suggest` → 建议，零 finding → 通过；severity 只写在 finding 上，结论条目只引用 finding，不另存 verdict 或独立的阻塞/建议列表。
 - **版本历史**：每个结论版本都保留，每轮审查有独立页签，历史轮次与旧版本随时可回看（只读）。
@@ -159,6 +159,7 @@ dsh --profile <name> --dump-config
 | `pollSeconds` | 数字，≥ 15 | `60` | 轮询 open PR 的间隔，也决定新提交多久被发现；最小 15 秒。 |
 | `autoReview` | 布尔 | `true` | PR 首次出现或 head sha 变化时自动开启一轮审查。设为 `false` 后只在点「立即审查」时审查。失败的轮次 5 分钟后重试。 |
 | `autoAnalyze` | 布尔 | `true` | Agent 任务是否包含逐文件分析；关闭时 Agent 只写总体报告与结论。 |
+| `autoAnalyzeMaxFiles` | 数字，≥ 0 | `100` | 变更文件数超过此值时，本轮自动跳过逐文件分析，只写总体报告与结论；`0` 表示不限制。 |
 | `autoDiagram` | 布尔 | `true` | 审查轮次是否自动出变更图。关闭之后开始的轮次既不要求审查 Agent 出图，也不下发变更图数据。 |
 | `autoPublish` | 布尔 | `false` | 审查轮次 `done` 且写回新结论后自动发布一条 PR 评论（全部非隐藏条目）；同轮同版本不重复发布，失败记录在结论页错误提示中。 |
 | `runTests` | 布尔 | `true` | 是否允许审查 Agent 跑测试；关闭后 `review_run_tests` 直接拒绝。 |
@@ -178,7 +179,7 @@ dsh --profile <name> --dump-config
 | `provider` / `model` | 字符串或空 | 空 | 两个都填才生效；否则用 Harness 当前默认模型。只填一个也回落到默认模型。 |
 | `reasoningEffort` | `off`、`low`、`high`、`max` | `off` | 审查 Agent 会话的思考档位。模型不支持该档位时，插件去掉档位重试。 |
 | `reviewCoverageRetries` | 数字，0-5 | `2` | 缺口补齐的 follow-up 次数上限。 |
-| `maxDiffCharsPerFile` | 数字，≥ 1000 | `14000` | `review_get_diff` 单次返回的最大 diff 字符数。 |
+| `maxDiffCharsPerFile` | 数字，≥ 1000 | `14000` | `review_get_diff` 单次返回的 diff 字符数上限；为匹配工具结果裁剪阈值，单次实际最多约 7000 字符，超出部分用 `offset` 分页读取。 |
 
 ### token 读取顺序
 

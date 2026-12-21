@@ -6,7 +6,7 @@
 // Revision stamp: the Host derives a package's revision from this entry file only, so the
 // stamp below is rewritten by scripts/stamp.js whenever a chunk changes. That keeps
 // `/plugins/<pkg>/client.<area>.js?rev=<entry rev>` cache-busting honest.
-// pr-review chunks: e1c9d6fe4e4a
+// pr-review chunks: 4cac6213cdd0
 window.__ModuleLoader__.load({
   id: '@modouai/dsh-pr-review',
   factory(require) {

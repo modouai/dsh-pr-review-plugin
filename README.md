@@ -12,7 +12,7 @@ AI-assisted pull request review for the DeepSeek Harness Web UI. The plugin watc
 
 - **Workspace aware**: each session's workspace `git origin` selects the repository and platform (GitHub; GitLab; Gitea / Forgejo / Codeberg; Gitee / GitCode / AtomGit; Codeup); the panel only shows pull requests from that repository, and switching workspaces switches reviews with it.
 - **Automatic rounds**: the plugin polls for open pull requests and starts a new review round whenever new commits land (`autoReview` can be turned off).
-- **Per-file analysis**: the read-only Agent writes each file's analysis in the same round; `autoAnalyze` controls whether the task includes per-file analysis (on by default). With it off the Agent writes only the overall report and conclusion. Each analysis carries a per-hunk walkthrough, shown when you click a hunk in the diff.
+- **Per-file analysis**: the read-only Agent writes each file's analysis in the same round; `autoAnalyze` controls whether the task includes per-file analysis (on by default). With it off the Agent writes only the overall report and conclusion. Above `autoAnalyzeMaxFiles` (default 100) changed files the round skips per-file analysis automatically. Re-review rounds use the previous-head → current-head diff and only re-analyze changed files, carrying unchanged files' analyses and findings forward. Each analysis carries a per-hunk walkthrough, shown when you click a hunk in the diff.
 - **Review panel**: a right-sidebar panel inside the session — overview / changed files / conclusion three-page navigation. The overview shows the conversation state (author replies with cross-round comparison), a changes summary, the single review findings list, and review completeness; click a file to enter the diff with per-file analysis; the conclusion page carries the final conclusion, publish composing, and published records. Columns are resizable.
 - **Final conclusion**: written by the read-only Agent through `review_update_conclusion`, with review coverage (X of Y files analyzed) and a version number. When a later report/analysis is newer, the panel marks the conclusion stale; start a new round to re-review. It is the only decision surface in the panel — the overview no longer shows a preliminary verdict. **The verdict is derived from findings**: any `block` finding → block, otherwise any `suggest` → suggest, and no findings → pass; severity lives only on findings, and conclusion entries reference findings instead of storing a separate verdict or blocker/suggestion lists.
 - **Version history**: every conclusion version is kept, and each review round gets its own tab, so older rounds and versions stay readable.
@@ -159,6 +159,7 @@ A workspace that is not a git repository activates no repository: the panel show
 | `pollSeconds` | number ≥ 15 | `60` | How often the plugin polls for open pull requests. It also bounds how quickly new commits are noticed; the minimum is 15 seconds. |
 | `autoReview` | boolean | `true` | Start a round automatically when a pull request first appears or its head SHA changes. Set `false` to review only when you click **Review now**. A failed round is retried after 5 minutes. |
 | `autoAnalyze` | boolean | `true` | Whether the Agent task includes per-file analysis. When false the Agent writes only the overall report and conclusion. |
+| `autoAnalyzeMaxFiles` | number ≥ 0 | `100` | When the number of changed files exceeds this value the round skips per-file analysis and writes only the overall report and conclusion; `0` disables the automatic skip. |
 | `autoDiagram` | boolean | `true` | Whether a review round asks the agent for a change diagram. When off, rounds that start afterwards neither ask for one nor serve diagram data. |
 | `autoPublish` | boolean | `false` | Publish one PR comment automatically when a review round finishes `done` with a fresh conclusion (all non-hidden items). The same round/version is never published twice; failures appear as a notice on the conclusion page. |
 | `runTests` | boolean | `true` | Whether the review agent may run tests. When off, `review_run_tests` refuses immediately. |
@@ -178,7 +179,7 @@ Plugin config is the global default. The gear button in the panel top bar opens 
 | `provider` / `model` | strings, or empty | empty | Both must be set to take effect. Otherwise the plugin uses the current Harness default model. Setting only one falls back to the default. |
 | `reasoningEffort` | `off`, `low`, `high`, `max` | `off` | Reasoning effort for the review Agent session. If the selected model rejects the level, the plugin retries without it. |
 | `reviewCoverageRetries` | number, 0-5 | `2` | Follow-ups used to close missing file analyses or report/conclusion gaps. |
-| `maxDiffCharsPerFile` | number ≥ 1000 | `14000` | Maximum diff characters returned by `review_get_diff` per file. |
+| `maxDiffCharsPerFile` | number ≥ 1000 | `14000` | Upper bound for diff characters returned by `review_get_diff` per file; to match the tool-result pruning threshold each call returns at most about 7000 characters, with `offset` for paging. |
 
 ### Token resolution
 
