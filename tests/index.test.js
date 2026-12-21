@@ -2023,6 +2023,8 @@ test('Config schema fills defaults and rejects invalid values', async () => {
   assert.throws(() => Config({ reasoningEffort: 'ultra' }), /reasoningEffort/);
   assert.equal(Config({}).autoPublish, false);
   assert.throws(() => Config({ autoPublish: 'yes' }), /autoPublish/);
+  assert.equal(Config({}).autoAnalyzeMaxFiles, 100);
+  assert.throws(() => Config({ autoAnalyzeMaxFiles: -1 }), /autoAnalyzeMaxFiles/);
 });
 
 test('settings overrides file is read at startup and layered over config', async () => {
@@ -4560,6 +4562,7 @@ test('settings route rejects unknown, forbidden and invalid values without touch
       ['/pr-review-api/settings', { scope: 'global', overrides: { testCommand: [null] } }],
       ['/pr-review-api/settings', { scope: 'global', overrides: { pollSeconds: Number.MAX_VALUE } }],
       ['/pr-review-api/settings', { scope: 'global', overrides: { testTimeoutMs: Number.POSITIVE_INFINITY } }],
+      ['/pr-review-api/settings', { scope: 'global', overrides: { autoAnalyzeMaxFiles: 1.5 } }],
       [`/pr-review-api/settings${query}`, { scope: 'other', overrides: {} }],
       ['/pr-review-api/settings', { scope: 'project', overrides: { autoReview: false } }],
     ];
@@ -4996,6 +4999,386 @@ test('autoPublish failure is recorded without changing round status and clears a
     await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
     const second = await plugin.waitFor(1, (review) => review.status === 'done' && review.round === 2, 8000);
     assert.equal(second.autoPublishError, null);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+// ---------- review token efficiency ----------
+
+/** Git workspace with a base commit and a head commit that only changes src/a.js. */
+async function makeIncrementalWorkspace(big = false) {
+  const dir = await mkdtemp(path.join(tmpdir(), 'dsh-pr-review-ws-'));
+  await execFileAsync('git', ['init', '-q', dir]);
+  await execFileAsync('git', ['-C', dir, 'config', 'user.email', 'test@example.com']);
+  await execFileAsync('git', ['-C', dir, 'config', 'user.name', 'Test']);
+  await execFileAsync('git', ['-C', dir, 'remote', 'add', 'origin', 'https://git.example/acme/demo.git']);
+  await mkdir(path.join(dir, 'src'), { recursive: true });
+  await writeFile(path.join(dir, 'src', 'a.js'), 'const a = 1;\n', 'utf8');
+  await writeFile(path.join(dir, 'src', 'b.js'), 'const b = 1;\n', 'utf8');
+  await execFileAsync('git', ['-C', dir, 'add', '.']);
+  await execFileAsync('git', ['-C', dir, 'commit', '-qm', 'base']);
+  const base = (await execFileAsync('git', ['-C', dir, 'rev-parse', 'HEAD'])).stdout.trim();
+  const next = big
+    ? Array.from({ length: 600 }, (_, i) => `const value${i} = ${i};`).join('\n')
+    : 'const a = 2;';
+  await writeFile(path.join(dir, 'src', 'a.js'), `${next}\n`, 'utf8');
+  await execFileAsync('git', ['-C', dir, 'add', '.']);
+  await execFileAsync('git', ['-C', dir, 'commit', '-qm', 'head']);
+  const head = (await execFileAsync('git', ['-C', dir, 'rev-parse', 'HEAD'])).stdout.trim();
+  return { dir, base, head };
+}
+
+test('re-review reuses unchanged file analyses and findings across rounds', async () => {
+  const workspace = await makeIncrementalWorkspace();
+  const seeded = newShapeRecord({
+    headSha: workspace.base,
+    files: [
+      { path: 'src/a.js', previousPath: '', status: 'modified', additions: 1, deletions: 0, changes: 1 },
+      { path: 'src/b.js', previousPath: '', status: 'modified', additions: 1, deletions: 0, changes: 1 },
+    ],
+    analyses: [
+      { file: 'src/a.js', status: 'done', error: null, summary: '旧 a', logic: 'la', walkthrough: [], chat: [], updatedAt: 10 },
+      { file: 'src/b.js', status: 'done', error: null, summary: '旧 b', logic: 'lb', walkthrough: [], chat: [], updatedAt: 10 },
+    ],
+    findings: [
+      { id: 'f-aaaaaaaa', file: 'src/a.js', line: 1, severity: 'suggest', problem: 'a 问题', fix: '' },
+      { id: 'f-bbbbbbbb', file: 'src/b.js', line: 1, severity: 'suggest', problem: 'b 问题', fix: '' },
+    ],
+    report: { summary: '旧报告', order: [] },
+    conclusion: { summary: '旧结论', nextSteps: [], entries: null },
+    rounds: [{
+      round: 1,
+      headSha: workspace.base,
+      startedAt: 1,
+      finishedAt: 2,
+      baseline: { round: 0, headSha: '', findings: [], dismissed: [] },
+      snapshots: [],
+      published: [],
+      feedback: null,
+    }],
+  });
+  const prompts = [];
+  const plugin = await setup({
+    reviews: { 1: seeded },
+    autoAnalyze: true,
+    fetch: agentFetch(workspace.head),
+    onAgentFollowup: async ({ message, agent, executeTool }) => {
+      prompts.push(message.content[0].text);
+      const revision = revisionOf(await executeTool('review_get', {}, agent));
+      await executeTool('review_update_analysis', {
+        path: 'src/a.js',
+        revision,
+        summary: '新 a',
+        logic: '新逻辑',
+        walkthrough: [],
+        findings: [],
+      }, agent);
+      await writeReportAndConclusion(executeTool, agent);
+    },
+  });
+  try {
+    await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
+    await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
+    const done = await plugin.waitFor(1, (review) => review.status === 'done' && review.round === 2, 8000);
+    assert.deepEqual(done.run.reusedFiles, ['src/b.js']);
+    assert.deepEqual(done.run.missingFiles, []);
+    assert.equal(done.analyses.find((entry) => entry.file === 'src/b.js')?.summary, '旧 b');
+    assert.equal(done.analyses.find((entry) => entry.file === 'src/a.js')?.summary, '新 a');
+    assert.ok(done.findings.some((item) => item.id === 'f-bbbbbbbb'), 'unchanged file finding carried over');
+    assert.ok(!done.findings.some((item) => item.id === 'f-aaaaaaaa'), 'changed file must be re-analyzed');
+    assert.match(prompts[0], /其中 1 个需要重新分析，1 个自上轮以来未变更/);
+    assert.match(prompts[0], /本轮需要重新分析的文件（1 个）：/);
+    assert.match(prompts[0], /- src\/a\.js/);
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('autoAnalyze off rounds publish without per-file analyses', async () => {
+  const workspace = await makeGitWorkspace();
+  const plugin = await setup({
+    reviews: {},
+    skipLoadedCheck: true,
+    fetch: async (url, init) => {
+      if (String(url).includes('/issues/1/comments') && init?.method === 'POST') {
+        return jsonResponse(201, { id: 902, html_url: 'https://git.example/comment/902' });
+      }
+      return agentFetch(workspace.headSha)(url, init);
+    },
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      await writeReportAndConclusion(executeTool, agent);
+    },
+  });
+  try {
+    await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
+    await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
+    const done = await plugin.waitFor(1, (review) => review.status === 'done', 8000);
+    assert.equal(done.run.analyze, false);
+    const text = await plugin.runTool('review_publish');
+    assert.match(text, /已发布审查评论/);
+    assert.match(text, /902/);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('large PRs skip per-file analysis above autoAnalyzeMaxFiles', async () => {
+  const workspace = await makeGitWorkspace();
+  const prompts = [];
+  let publishedBody = '';
+  const plugin = await setup({
+    reviews: {},
+    skipLoadedCheck: true,
+    config: { autoAnalyze: true, autoAnalyzeMaxFiles: 1 },
+    fetch: async (url, init) => {
+      if (String(url).includes('/issues/1/comments') && init?.method === 'POST') {
+        publishedBody = String(init.body ?? '');
+        return jsonResponse(201, { id: 904, html_url: 'https://git.example/comment/904' });
+      }
+      return agentFetch(workspace.headSha)(url, init);
+    },
+    onAgentFollowup: async ({ message, agent, executeTool }) => {
+      prompts.push(message.content[0].text);
+      await writeReportAndConclusion(executeTool, agent);
+    },
+  });
+  try {
+    await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
+    await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
+    const done = await plugin.waitFor(1, (review) => review.status === 'done', 8000);
+    assert.equal(done.run.analyze, false);
+    assert.equal(done.run.analysisSkipped, 'autoAnalyzeMaxFiles');
+    assert.equal(done.analyses.length, 0);
+    assert.match(prompts[0], /已自动跳过逐文件分析/);
+    assert.match(prompts[0], /autoAnalyzeMaxFiles/);
+    const summary = await plugin.runTool('review_get', { number: 1 });
+    assert.match(summary, /已跳过逐文件分析/);
+    const published = await plugin.runTool('review_publish');
+    assert.match(published, /已发布审查评论/);
+    const comment = JSON.parse(publishedBody).body;
+    assert.match(comment, /本轮自动跳过逐文件分析/);
+    assert.doesNotMatch(comment, /个未分析/);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('review_get caps the unanalyzed list and points to paged review_list_files', async () => {
+  const files = Array.from({ length: 25 }, (_, i) => ({ path: `src/f${String(i + 1).padStart(2, '0')}.js` }));
+  const plugin = await setup({ reviews: { 1: newShapeRecord({ files, analyses: [] }) } });
+  try {
+    const text = await plugin.runTool('review_get', { number: 1 });
+    assert.match(text, /未分析 25 个/);
+    assert.match(text, /src\/f01\.js/);
+    assert.doesNotMatch(text, /src\/f25\.js/);
+    assert.match(text, /review_list_files/);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('review_list_files paginates the changed-file list', async () => {
+  const files = Array.from({ length: 60 }, (_, i) => ({
+    path: `src/f${String(i + 1).padStart(2, '0')}.js`,
+    status: 'modified',
+    additions: 1,
+    deletions: 0,
+  }));
+  const plugin = await setup({ reviews: { 1: newShapeRecord({ files, analyses: [] }) } });
+  try {
+    const first = await plugin.runTool('review_list_files', { number: 1 });
+    assert.match(first, /显示第 1-50 个/);
+    assert.match(first, /src\/f01\.js/);
+    assert.doesNotMatch(first, /src\/f60\.js/);
+    assert.match(first, /还有 10 个文件/);
+    assert.match(first, /offset=50/);
+    const second = await plugin.runTool('review_list_files', { number: 1, offset: 50 });
+    assert.match(second, /显示第 51-60 个/);
+    assert.match(second, /src\/f60\.js/);
+    assert.doesNotMatch(second, /src\/f01\.js/);
+    const beyond = await plugin.runTool('review_list_files', { number: 1, offset: 999 });
+    assert.match(beyond, /offset 999 超出文件数（共 60）/);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('review_list_files keeps every page under the character budget', async () => {
+  const files = Array.from({ length: 200 }, (_, i) => ({
+    path: `src/${'segment'.repeat(12)}-${String(i + 1).padStart(3, '0')}.js`,
+    status: 'modified',
+    additions: 1,
+    deletions: 0,
+  }));
+  const plugin = await setup({ reviews: { 1: newShapeRecord({ files, analyses: [] }) } });
+  try {
+    const first = await plugin.runTool('review_list_files', { number: 1, limit: 200 });
+    assert.ok(first.length < 7600, `page stays bounded: ${first.length}`);
+    assert.match(first, /还有 \d+ 个文件/);
+    const nextOffset = Number(/offset=(\d+)/.exec(first)?.[1]);
+    assert.ok(Number.isInteger(nextOffset) && nextOffset > 0, 'footer names the next offset');
+    const next = await plugin.runTool('review_list_files', { number: 1, offset: nextOffset, limit: 200 });
+    assert.match(next, new RegExp(`显示第 ${nextOffset + 1}-`));
+    assert.ok(next.length < 7600);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('review_get_diff pages large diffs with offset', async () => {
+  const diff = [
+    'diff --git a/src/a.js b/src/a.js',
+    '--- a/src/a.js',
+    '+++ b/src/a.js',
+    '@@ -1 +1 @@',
+    '-old',
+    `+${'x'.repeat(9000)}`,
+  ].join('\n');
+  const plugin = await setup({
+    reviews: { 1: newShapeRecord({ files: [{ path: 'src/a.js' }] }) },
+    fetch: async (url) => {
+      const target = String(url);
+      if (target.includes('/pulls?state=open')) return jsonResponse(200, []);
+      if (target.includes('/pulls/1.diff')) return textResponse(200, diff);
+      throw new Error(`unexpected fetch in diff test: ${target}`);
+    },
+  });
+  try {
+    const first = await plugin.runTool('review_get_diff', { number: 1, path: 'src/a.js' });
+    assert.match(first, /offset=7000/);
+    assert.ok(first.length < 7200, `chunk stays small: ${first.length}`);
+    const second = await plugin.runTool('review_get_diff', { number: 1, path: 'src/a.js', offset: 7000 });
+    assert.match(second, /从第 7000 字符开始/);
+    assert.doesNotMatch(second, /继续读请带 offset=/);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('review_get_file defaults to 200 lines and pages by start/end', async () => {
+  const content = Array.from({ length: 300 }, (_, i) => `line-${i + 1}`).join('\n');
+  const plugin = await setup({
+    reviews: { 1: newShapeRecord({ files: [{ path: 'src/a.js' }] }) },
+    fetch: async (url) => {
+      const target = String(url);
+      if (target.includes('/pulls?state=open')) return jsonResponse(200, []);
+      if (target.includes('/contents/')) {
+        return jsonResponse(200, {
+          encoding: 'base64',
+          content: Buffer.from(content, 'utf8').toString('base64'),
+          size: content.length,
+        });
+      }
+      throw new Error(`unexpected fetch in file test: ${target}`);
+    },
+  });
+  try {
+    const first = await plugin.runTool('review_get_file', { number: 1, path: 'src/a.js' });
+    assert.match(first, /line-1\b/);
+    assert.match(first, /line-200\b/);
+    assert.doesNotMatch(first, /line-201\b/);
+    assert.match(first, /显示第 1-200 行，共 300 行；继续读用 start=201/);
+    const next = await plugin.runTool('review_get_file', { number: 1, path: 'src/a.js', start: 201 });
+    assert.match(next, /line-300/);
+    assert.match(next, /显示第 201-300 行，共 300 行/);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('review_get_file reports the real line range when clipping by characters', async () => {
+  const content = Array.from({ length: 300 }, (_, i) => `line-${i + 1}-${'x'.repeat(100)}`).join('\n');
+  const plugin = await setup({
+    reviews: { 1: newShapeRecord({ files: [{ path: 'src/a.js' }] }) },
+    fetch: async (url) => {
+      const target = String(url);
+      if (target.includes('/pulls?state=open')) return jsonResponse(200, []);
+      if (target.includes('/contents/')) {
+        return jsonResponse(200, {
+          encoding: 'base64',
+          content: Buffer.from(content, 'utf8').toString('base64'),
+          size: content.length,
+        });
+      }
+      throw new Error(`unexpected fetch in file test: ${target}`);
+    },
+  });
+  try {
+    const first = await plugin.runTool('review_get_file', { number: 1, path: 'src/a.js' });
+    const range = /显示第 1-(\d+) 行，共 300 行/.exec(first);
+    assert.ok(range !== null, first.slice(-200));
+    const end = Number(range[1]);
+    assert.ok(end < 200, 'clipped page reports fewer than the requested 200 lines');
+    assert.match(first, new RegExp(`line-${end}-`));
+    assert.doesNotMatch(first, new RegExp(`line-${end + 1}-`));
+    assert.match(first, new RegExp(`继续读用 start=${end + 1}`));
+    const next = await plugin.runTool('review_get_file', { number: 1, path: 'src/a.js', start: end + 1 });
+    assert.match(next, new RegExp(`line-${end + 1}-`));
+    assert.match(next, new RegExp(`显示第 ${end + 1}-`));
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('review_get_incremental_diff lists changed files for large diffs and pages by path/offset', async () => {
+  const workspace = await makeIncrementalWorkspace(true);
+  const record = newShapeRecord({
+    round: 2,
+    headSha: workspace.head,
+    rounds: [{
+      round: 2,
+      headSha: workspace.head,
+      startedAt: 1,
+      finishedAt: 2,
+      baseline: { round: 1, headSha: workspace.base, findings: [], dismissed: [] },
+      snapshots: [],
+      published: [],
+      feedback: null,
+    }],
+  });
+  const plugin = await setup({ reviews: { 1: record } });
+  try {
+    await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
+    const summary = await plugin.runTool('review_get_incremental_diff', { number: 1 });
+    assert.match(summary, /完整增量 diff 共 \d+ 字符/);
+    assert.match(summary, /- src\/a\.js/);
+    assert.match(summary, /review_get_incremental_diff 并带 path/);
+    const fileDiff = await plugin.runTool('review_get_incremental_diff', { number: 1, path: 'src/a.js' });
+    assert.match(fileDiff, /增量 diff（src\/a\.js）/);
+    assert.match(fileDiff, /offset=7000/);
+    const next = await plugin.runTool('review_get_incremental_diff', { number: 1, path: 'src/a.js', offset: 7000 });
+    assert.match(next, /从第 7000 字符开始/);
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('write tools return the latest revision for chained writes', async () => {
+  const plugin = await setup({ reviews: { 1: newShapeRecord({ analyses: [], files: [{ path: 'src/a.js' }] }) } });
+  try {
+    const report = await plugin.runTool('review_update_report', { number: 1, revision: 1, summary: '报告' });
+    assert.match(report, /已更新总体报告（revision 2）/);
+    const conclusion = await plugin.runTool('review_update_conclusion', {
+      number: 1,
+      revision: 2,
+      summary: '结论',
+      entries: [],
+      nextSteps: [],
+    });
+    assert.match(conclusion, /已写入结论（revision 3）/);
+    const analysis = await plugin.runTool('review_update_analysis', {
+      number: 1,
+      path: 'src/a.js',
+      revision: 3,
+      summary: 's',
+      logic: 'l',
+      walkthrough: [],
+      findings: [],
+    });
+    assert.match(analysis, /revision 4/);
   } finally {
     await plugin.dispose();
   }

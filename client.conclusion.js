@@ -362,12 +362,12 @@ window.__ModuleLoader__.load({
           && typeof coverage.total === 'number'
           && coverage.total > 0
         ) {
-          parts.push(
-            fill(t('metaCoverage'), {
-              analyzed: typeof coverage.analyzed === 'number' ? coverage.analyzed : 0,
-              total: coverage.total,
-            }),
-          );
+          parts.push(coverage.skipped === true
+            ? t('coverageSkipped')
+            : fill(t('metaCoverage'), {
+                analyzed: typeof coverage.analyzed === 'number' ? coverage.analyzed : 0,
+                total: coverage.total,
+              }));
         }
         if (snapshot?.source === 'human') parts.push(t('metaHumanEdited'));
         const published = Array.isArray(publishedEntries) && publishedEntries.some(
@@ -444,7 +444,8 @@ window.__ModuleLoader__.load({
             : null,
           link,
         );
-        const coverageMissing = (props.explainedCount ?? 0) < (props.totalFiles ?? 0);
+        const coverageMissing = review?.run?.analyze !== false
+          && (props.explainedCount ?? 0) < (props.totalFiles ?? 0);
         // One collapsible panel in the dock: the coverage line merges into the stale warning when
         // both apply, and the whole thing folds to a single summary row. The action button does not
         // repeat the count. The overview page carries state in its status bar instead, so notices

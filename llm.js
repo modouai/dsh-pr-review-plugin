@@ -354,15 +354,25 @@ export function buildCommentMarkdown(view, pull, round, options = {}) {
   if (coverage !== null && typeof coverage === 'object') {
     const analyzed = Number.isFinite(coverage.analyzed) ? coverage.analyzed : 0;
     const total = Number.isFinite(coverage.total) ? coverage.total : 0;
-    const unanalyzed = Array.isArray(coverage.unanalyzed) ? coverage.unanalyzed : [];
-    const suffix = unanalyzed.length === 0
-      ? ''
-      : (zh
-          ? `（${unanalyzed.length} 个未分析：${unanalyzed.join('、')}）`
-          : ` (${unanalyzed.length} unanalyzed: ${unanalyzed.join(', ')})`);
-    lines.push(zh
-      ? `覆盖：已分析 ${analyzed}/${total} 个变更文件${suffix}。`
-      : `Coverage: analyzed ${analyzed}/${total} changed files${suffix}.`);
+    if (coverage.skipped === true) {
+      lines.push(zh
+        ? `覆盖：本轮自动跳过逐文件分析（共 ${total} 个变更文件，仅总体报告与结论）。`
+        : `Coverage: per-file analysis was skipped for this round (${total} changed files; overall report and conclusion only).`);
+    } else {
+      const unanalyzed = Array.isArray(coverage.unanalyzed) ? coverage.unanalyzed : [];
+      const shown = unanalyzed.slice(0, 20);
+      const more = unanalyzed.length > shown.length
+        ? (zh ? ` 等 ${unanalyzed.length} 个` : ` and ${unanalyzed.length - shown.length} more`)
+        : '';
+      const suffix = unanalyzed.length === 0
+        ? ''
+        : (zh
+            ? `（${unanalyzed.length} 个未分析：${shown.join('、')}${more}）`
+            : ` (${unanalyzed.length} unanalyzed: ${shown.join(', ')}${more})`);
+      lines.push(zh
+        ? `覆盖：已分析 ${analyzed}/${total} 个变更文件${suffix}。`
+        : `Coverage: analyzed ${analyzed}/${total} changed files${suffix}.`);
+    }
     lines.push('');
   }
   const selection = options.selection ?? null;

@@ -776,3 +776,50 @@ test('a diagram written during a gap follow-up completes the round', async () =>
   assert.equal(record.run.status, 'done');
   assert.deepEqual(record.run.missingSections, []);
 });
+
+test('carried files are reused and the prompt lists only files needing re-analysis', async () => {
+  const record = fakeRecord(['src/a.js', 'src/b.js']);
+  record.analyses.set('src/a.js', { status: 'done', updatedAt: 10, summary: 'old' });
+  const prompts = [];
+  const ctx = fakeCtx((message) => {
+    prompts.push(message.content[0].text);
+    record.analyses.set('src/b.js', { status: 'done', updatedAt: Date.now() });
+    completeReview(record);
+  });
+  await runnerFor(record, ctx, {}, { carriedFiles: ['src/a.js'] }).start();
+  assert.equal(record.run.status, 'done');
+  assert.deepEqual(record.run.reusedFiles, ['src/a.js']);
+  assert.match(prompts[0], /其中 1 个需要重新分析，1 个自上轮以来未变更/);
+  assert.match(prompts[0], /本轮需要重新分析的文件（1 个）：/);
+  assert.match(prompts[0], /- src\/b\.js/);
+});
+
+test('an analyze skip note replaces the per-file analysis instruction', async () => {
+  const record = fakeRecord(['src/a.js']);
+  const prompts = [];
+  const ctx = fakeCtx((message) => {
+    prompts.push(message.content[0].text);
+    completeReview(record);
+  });
+  await runnerFor(record, ctx, {}, {
+    analyze: false,
+    analyzeNote: '自动跳过逐文件分析说明',
+    analysisSkipped: 'autoAnalyzeMaxFiles',
+  }).start();
+  assert.match(prompts[0], /自动跳过逐文件分析说明/);
+  assert.equal(record.run.analyze, false);
+  assert.equal(record.run.analysisSkipped, 'autoAnalyzeMaxFiles');
+});
+
+test('the task prompt allows chaining the revision returned by write tools', async () => {
+  const record = fakeRecord(['src/a.js']);
+  const prompts = [];
+  const ctx = fakeCtx((message) => {
+    prompts.push(message.content[0].text);
+    record.analyses.set('src/a.js', { status: 'done', updatedAt: Date.now() });
+    completeReview(record);
+  });
+  await runnerFor(record, ctx).start();
+  assert.match(prompts[0], /写回工具成功的结果会返回最新 revision/);
+  assert.doesNotMatch(prompts[0], /每次写回前如果 revision 可能已变/);
+});

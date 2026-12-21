@@ -98,10 +98,28 @@ function diagramSectionOf(record) {
   ].join('\n');
 }
 
-function taskPrompt(record, cwd, analyzeFiles, cwdNote, retryNote = '', runTests = true) {
+function taskPrompt(record, cwd, analyzeFiles, cwdNote, retryNote = '', runTests = true, options = {}) {
   const files = allFiles(record);
-  const scope = `全部变更文件（${files.length} 个）`;
+  const reused = new Set(analyzeFiles && Array.isArray(options.reusedFiles) ? options.reusedFiles : []);
+  const toAnalyze = files.filter((path) => !reused.has(path));
+  const hasReuse = analyzeFiles && reused.size > 0;
+  const analyzeNote = typeof options.analyzeNote === 'string' ? options.analyzeNote : '';
+  const scope = hasReuse
+    ? `本轮变更文件共 ${files.length} 个，其中 ${toAnalyze.length} 个需要重新分析，${reused.size} 个自上轮以来未变更、沿用上一轮分析`
+    : `全部变更文件（${files.length} 个）`;
   const baseline = currentBaseline(record);
+  const reuseSection = (() => {
+    if (!hasReuse) return '';
+    const lines = [
+      `上一轮以来未变更的文件（${reused.size} 个）已沿用上一轮分析，不需要对它们调用 \`review_update_analysis\`；覆盖率检查已把它们算作已分析。`,
+      `本轮需要重新分析的文件（${toAnalyze.length} 个）：`,
+      ...toAnalyze.slice(0, 100).map((path) => `- ${path}`),
+    ];
+    if (toAnalyze.length > 100) lines.push(`…（还有 ${toAnalyze.length - 100} 个文件，用 review_list_files 分页查看）`);
+    lines.push('已沿用的未变更文件的上一轮 finding 已自动保留在本轮：确认仍存在的，resolution 写 still-open、currentFindingId 填同一个 finding id 并附 evidence；确认已由其他文件的改动修复的，先用 `review_remove_finding` 删除该 finding，再写 fixed 并附 evidence。');
+    lines.push('整体性 finding（file 为空）不会自动沿用：需要在本轮 `review_update_report` 里重新写入，resolution 的 currentFindingId 应关联本轮新 finding id。');
+    return lines.join('\n');
+  })();
   return renderPrompt('review-task', {
     pullNumber: record.pull?.number ?? record.number,
     repo: record.pull?.repo ?? '',
@@ -117,13 +135,14 @@ function taskPrompt(record, cwd, analyzeFiles, cwdNote, retryNote = '', runTests
     baselineSection: baselinePrompt(record),
     diagramSection: diagramSectionOf(record),
     retrySection: typeof retryNote === 'string' ? retryNote : '',
+    reuseSection,
     fileAnalysisStep: analyzeFiles
-      ? '对每个文件：`review_get_file` / `review_get_diff` 获取 PR head 内容；按需读取调用方、定义、测试；分析后调用 `review_update_analysis` 写回叙述与 findings。'
-      : '本轮只写总体报告与结论，不逐文件分析；用户点开文件时再分析。',
+      ? '对每个需要重新分析的文件：`review_get_diff` 获取该文件 diff（大文件用 offset 分页）；按需读取调用方、定义、测试；分析后调用 `review_update_analysis` 写回叙述与 findings。'
+      : (analyzeNote !== '' ? analyzeNote : '本轮只写总体报告与结论，不逐文件分析；用户点开文件时再分析。'),
     fileAnalysisRules: analyzeFiles
       ? [
           '   - 每分析完一个文件立即调用 `review_update_analysis` 写回，不要攒到最后；上下文压缩可能丢失未写回的内容。',
-          '   - path 必须是变更文件清单中的路径，revision 用最近一次 `review_get` 返回的值。',
+          '   - path 必须是变更文件清单中的路径，revision 用最近一次 `review_get` 或写回工具返回的最新值；写回成功后会返回新 revision，可直接连续使用。',
           '   - 每个 hunk 写一条 walkthrough 段落：`walkthrough: [{ title, detail, hunk, context }]`；hunk 是该文件 diff 中 `@@` 的序号（从 1 开始，按出现顺序）。',
           '   - title 写「段落/函数名 + 一句话作用」，不要写 hunk 编号；detail 2-5 句，讲清这段做了什么、为什么需要、影响谁、有什么风险，面向第一次读这段代码的人；context 写该段所属完整函数/类的 { label, startLine, endLine }（行号基于 PR head 文件），不在任何函数/类内或不确定写 null。',
           '   - `logic` 写给读代码的人看，不是压缩版调用图：先用 1-2 句说这个文件/函数原本做什么、这次整体变成怎样，再按执行顺序分行讲关键步骤与分支，每行只讲一件事。',
@@ -140,7 +159,9 @@ function taskPrompt(record, cwd, analyzeFiles, cwdNote, retryNote = '', runTests
       : '   - 本轮跳过逐文件分析，不需要调用 `review_update_analysis`。',
     coverageRequirement: [
       analyzeFiles
-        ? '上面范围内的每个文件都必须有 `review_update_analysis`。无法读取的文件写进 summary；不要猜测。'
+        ? (hasReuse
+            ? `除已沿用的 ${reused.size} 个未变更文件外，本轮需要重新分析的每个文件都必须有新的 \`review_update_analysis\`。无法读取的文件写进 summary；不要猜测。`
+            : '上面范围内的每个文件都必须有 `review_update_analysis`。无法读取的文件写进 summary；不要猜测。')
         : '本轮只要求 `review_update_report` 与 `review_update_conclusion` 写回；逐文件分析由用户后续触发。',
       diagramPending(record) ? '本轮还要求 `review_update_diagram` 写回变更图。' : '',
     ].filter((line) => line !== '').join(' '),
@@ -179,11 +200,13 @@ function gapPrompt(files, sections, failed = [], diagramRules = '') {
   const lines = [];
   if (files.length > 0) {
     lines.push('以下文件还没有完成 `review_update_analysis`：');
-    for (const path of files) lines.push(`- ${path}`);
+    for (const path of files.slice(0, 50)) lines.push(`- ${path}`);
+    if (files.length > 50) lines.push(`…（还有 ${files.length - 50} 个文件，用 review_list_files 分页查看）`);
   }
   if (failed.length > 0) {
     lines.push('以下文件上次写回失败，需要重新分析并写回：');
-    for (const item of failed) lines.push(`- ${item.path}：${item.error}`);
+    for (const item of failed.slice(0, 20)) lines.push(`- ${item.path}：${item.error}`);
+    if (failed.length > 20) lines.push(`…（还有 ${failed.length - 20} 个失败文件）`);
   }
   if (sections.length > 0) {
     lines.push('本轮终稿还缺少：');
@@ -191,7 +214,7 @@ function gapPrompt(files, sections, failed = [], diagramRules = '') {
     if (sections.some((item) => item.startsWith('变更图'))) {
       lines.push('变更图：按下面的出图规范，用 `review_update_diagram` 提交；确实没有结构性变化就提交 `applicable: false` 并写理由。');
     }
-    lines.push('请先重新调用 `review_get` 取最新 revision，再写回终稿；首次写结论必须带 summary。');
+    lines.push('请用最近一次写回返回的 revision 继续写回；若不确定或收到 revision 过期错误，再调用 `review_get`。首次写结论必须带 summary。');
     if (diagramRules !== '') lines.push('', diagramRules);
   }
   lines.push('不要修改代码、不要发布评论。');
@@ -289,7 +312,7 @@ function agentErrorText(error) {
   return typeof error === 'string' ? error : String(error ?? '');
 }
 
-export function createReviewRunner({ ctx, settings, record, selection, cwd, analyze = true, cwdNote = '', headIsolated = false, priorRun, onAgent, onChange }) {
+export function createReviewRunner({ ctx, settings, record, selection, cwd, analyze = true, analyzeNote = '', analysisSkipped = null, carriedFiles = [], cwdNote = '', headIsolated = false, priorRun, onAgent, onChange }) {
   const agents = typeof ctx?.get === 'function' ? ctx.get('agents') : undefined;
   const service = agents ?? ctx?.agents;
   let handle = null;
@@ -348,6 +371,7 @@ export function createReviewRunner({ ctx, settings, record, selection, cwd, anal
     // analyses. An explicit `priorRun` is passed before the record's run is fenced.
     const previousRun = priorRun === undefined ? record.run : priorRun;
     const headSha = record.headSha ?? record.pull?.headSha ?? '';
+    const carried = new Set(Array.isArray(carriedFiles) ? carriedFiles : []);
     const sameRoundRetry = previousRun !== null && previousRun !== undefined
       && (previousRun.status === 'error' || previousRun.status === 'incomplete')
       && previousRun.round === record.round
@@ -363,6 +387,8 @@ export function createReviewRunner({ ctx, settings, record, selection, cwd, anal
       missingSections: [],
       reusedFiles: [],
       headIsolated: headIsolated === true,
+      analyze: analyze !== false,
+      analysisSkipped: typeof analysisSkipped === 'string' && analysisSkipped !== '' ? analysisSkipped : null,
       error: null,
     };
     record.run = activeRun;
@@ -418,10 +444,11 @@ export function createReviewRunner({ ctx, settings, record, selection, cwd, anal
         await dispose();
         return;
       }
-      // Snapshot before the first turn: unless this is a same-round retry, only writes that
-      // land during this run count as coverage. On a retry, completed entries are passed as
-      // an explicit reuse set; error/missing entries stay gaps.
-      const reusedFiles = sameRoundRetry ? reusedFilesOf(record) : [];
+      // Snapshot before the first turn: unless this is a same-round retry or a cross-round
+      // carried file, only writes that land during this run count as coverage.
+      const reusedFiles = sameRoundRetry
+        ? reusedFilesOf(record)
+        : [...carried].filter((path) => record.analyses?.get(path)?.status === 'done');
       const reusedSet = new Set(reusedFiles);
       activeRun.reusedFiles = reusedFiles;
       const before = sameRoundRetry
@@ -438,7 +465,10 @@ export function createReviewRunner({ ctx, settings, record, selection, cwd, anal
           `上次未完成：${[...previousMissing, ...previousSections].join('、') || '无'}。只补缺口，并重新写 report/conclusion（本轮必须重新写，不能沿用上次时间戳）。`,
         ].join('\n');
       }
-      agent.followup(userMessage(taskPrompt(record, cwd, analyze, cwdNote, retryNote, settings.runTests !== false)));
+      agent.followup(userMessage(taskPrompt(record, cwd, analyze, cwdNote, retryNote, settings.runTests !== false, {
+        reusedFiles: sameRoundRetry ? [] : reusedFiles,
+        analyzeNote,
+      })));
       await waitIdle(agent);
       if (cancelled) return;
       if (agentError !== null) {

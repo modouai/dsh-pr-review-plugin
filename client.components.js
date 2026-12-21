@@ -24,6 +24,7 @@ window.__ModuleLoader__.load({
         pollSeconds: { type: 'number', min: 15, label: 'setPollSeconds' },
         autoReview: { type: 'boolean', label: 'setAutoReview' },
         autoAnalyze: { type: 'boolean', label: 'setAutoAnalyze' },
+        autoAnalyzeMaxFiles: { type: 'number', min: 0, label: 'setAutoAnalyzeMaxFiles' },
         autoDiagram: { type: 'boolean', label: 'setAutoDiagram' },
         autoPublish: { type: 'boolean', label: 'setAutoPublish' },
         runTests: { type: 'boolean', label: 'setRunTests' },
@@ -42,7 +43,7 @@ window.__ModuleLoader__.load({
 
       const SETTINGS_GROUPS = [
         { title: 'settingsGroupConnection', fields: ['platform', 'baseUrl', 'repo', 'organizationId', 'projectId'] },
-        { title: 'settingsGroupReview', fields: ['pollSeconds', 'autoReview', 'autoAnalyze', 'autoDiagram', 'autoPublish', 'runTests', 'testCommand', 'testTimeoutMs', 'testOutputChars', 'commentLanguage'] },
+        { title: 'settingsGroupReview', fields: ['pollSeconds', 'autoReview', 'autoAnalyze', 'autoAnalyzeMaxFiles', 'autoDiagram', 'autoPublish', 'runTests', 'testCommand', 'testTimeoutMs', 'testOutputChars', 'commentLanguage'] },
         { title: 'settingsGroupModel', fields: ['provider', 'model', 'reasoningEffort'] },
         { title: 'settingsGroupLimits', fields: ['maxDiffCharsPerFile', 'reviewCoverageRetries', 'reviewAgentMaxTokens', 'reviewAgentPreset'] },
       ];
