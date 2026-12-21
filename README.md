@@ -111,6 +111,7 @@ The file is a top-level YAML array. Keep one entry for this row; `dsh plugin add
     pollSeconds: 60
     autoReview: true
     autoAnalyze: true
+    autoAnalyzeMaxFiles: 100
     autoDiagram: true
     runTests: true
     testCommand: []
@@ -228,6 +229,7 @@ export CODEUP_TOKEN=...    # Codeup (YUNXIAO_TOKEN works too)
     pollSeconds: 60
     autoReview: true
     autoAnalyze: true
+    autoAnalyzeMaxFiles: 100
     autoDiagram: true
     runTests: true
     testCommand: []
@@ -253,6 +255,7 @@ export CODEUP_TOKEN=...    # Codeup (YUNXIAO_TOKEN works too)
     pollSeconds: 60
     autoReview: true
     autoAnalyze: true
+    autoAnalyzeMaxFiles: 100
     autoDiagram: true
     runTests: true
     testCommand: []
@@ -278,6 +281,7 @@ export CODEUP_TOKEN=...    # Codeup (YUNXIAO_TOKEN works too)
     pollSeconds: 60
     autoReview: true
     autoAnalyze: true
+    autoAnalyzeMaxFiles: 100
     autoDiagram: true
     runTests: true
     testCommand: []
@@ -307,6 +311,7 @@ This example targets `gitlab.com`; a self-hosted GitLab origin is not detected a
     pollSeconds: 60
     autoReview: true
     autoAnalyze: true
+    autoAnalyzeMaxFiles: 100
     autoDiagram: true
     runTests: true
     testCommand: []
@@ -337,7 +342,7 @@ With the `org/group/repo` form, a non-empty `organizationId` overrides the first
 
 ```yaml
     reasoningEffort: high
-    maxDiffCharsPerFile: 24000
+    autoAnalyzeMaxFiles: 0
 ```
 
 The last two snippets are partial on purpose: unlisted keys keep their defaults. If you are editing the full row, merge these keys into the full block instead.

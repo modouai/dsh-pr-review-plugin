@@ -602,7 +602,11 @@ window.__ModuleLoader__.load({
           h(FindingList, { findings, t, onOpenFile: props.onOpenFile }),
           h('div', { className: 'prr-h2' }, t('completenessTitle')),
           h('div', { className: 'prr-completeness' },
-            coverage.unanalyzed.length === 0 ? t('coverageComplete') : `${t('coverageIncomplete')}：${coverage.unanalyzed.join('、')}`,
+            coverage.skipped === true
+              ? t('coverageSkipped')
+              : (coverage.unanalyzed.length === 0
+                  ? t('coverageComplete')
+                  : `${t('coverageIncomplete')}：${coverage.unanalyzed.slice(0, 10).join('、')}${coverage.unanalyzed.length > 10 ? ` ${fill(t('coverageUnanalyzedMore'), { count: coverage.unanalyzed.length })}` : ''}`),
           ),
         );
       }

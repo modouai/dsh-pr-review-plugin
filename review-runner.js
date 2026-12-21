@@ -117,6 +117,7 @@ function taskPrompt(record, cwd, analyzeFiles, cwdNote, retryNote = '', runTests
     ];
     if (toAnalyze.length > 100) lines.push(`…（还有 ${toAnalyze.length - 100} 个文件，用 review_list_files 分页查看）`);
     lines.push('已沿用的未变更文件的上一轮 finding 已自动保留在本轮：确认仍存在的，resolution 写 still-open、currentFindingId 填同一个 finding id 并附 evidence；确认已由其他文件的改动修复的，先用 `review_remove_finding` 删除该 finding，再写 fixed 并附 evidence。');
+    lines.push('整体性 finding（file 为空）不会自动沿用：需要在本轮 `review_update_report` 里重新写入，resolution 的 currentFindingId 应关联本轮新 finding id。');
     return lines.join('\n');
   })();
   return renderPrompt('review-task', {
@@ -199,11 +200,13 @@ function gapPrompt(files, sections, failed = [], diagramRules = '') {
   const lines = [];
   if (files.length > 0) {
     lines.push('以下文件还没有完成 `review_update_analysis`：');
-    for (const path of files) lines.push(`- ${path}`);
+    for (const path of files.slice(0, 50)) lines.push(`- ${path}`);
+    if (files.length > 50) lines.push(`…（还有 ${files.length - 50} 个文件，用 review_list_files 分页查看）`);
   }
   if (failed.length > 0) {
     lines.push('以下文件上次写回失败，需要重新分析并写回：');
-    for (const item of failed) lines.push(`- ${item.path}：${item.error}`);
+    for (const item of failed.slice(0, 20)) lines.push(`- ${item.path}：${item.error}`);
+    if (failed.length > 20) lines.push(`…（还有 ${failed.length - 20} 个失败文件）`);
   }
   if (sections.length > 0) {
     lines.push('本轮终稿还缺少：');
@@ -211,7 +214,7 @@ function gapPrompt(files, sections, failed = [], diagramRules = '') {
     if (sections.some((item) => item.startsWith('变更图'))) {
       lines.push('变更图：按下面的出图规范，用 `review_update_diagram` 提交；确实没有结构性变化就提交 `applicable: false` 并写理由。');
     }
-    lines.push('请先重新调用 `review_get` 取最新 revision，再写回终稿；首次写结论必须带 summary。');
+    lines.push('请用最近一次写回返回的 revision 继续写回；若不确定或收到 revision 过期错误，再调用 `review_get`。首次写结论必须带 summary。');
     if (diagramRules !== '') lines.push('', diagramRules);
   }
   lines.push('不要修改代码、不要发布评论。');

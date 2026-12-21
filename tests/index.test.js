@@ -4562,6 +4562,7 @@ test('settings route rejects unknown, forbidden and invalid values without touch
       ['/pr-review-api/settings', { scope: 'global', overrides: { testCommand: [null] } }],
       ['/pr-review-api/settings', { scope: 'global', overrides: { pollSeconds: Number.MAX_VALUE } }],
       ['/pr-review-api/settings', { scope: 'global', overrides: { testTimeoutMs: Number.POSITIVE_INFINITY } }],
+      ['/pr-review-api/settings', { scope: 'global', overrides: { autoAnalyzeMaxFiles: 1.5 } }],
       [`/pr-review-api/settings${query}`, { scope: 'other', overrides: {} }],
       ['/pr-review-api/settings', { scope: 'project', overrides: { autoReview: false } }],
     ];
@@ -5126,11 +5127,18 @@ test('autoAnalyze off rounds publish without per-file analyses', async () => {
 test('large PRs skip per-file analysis above autoAnalyzeMaxFiles', async () => {
   const workspace = await makeGitWorkspace();
   const prompts = [];
+  let publishedBody = '';
   const plugin = await setup({
     reviews: {},
     skipLoadedCheck: true,
     config: { autoAnalyze: true, autoAnalyzeMaxFiles: 1 },
-    fetch: agentFetch(workspace.headSha),
+    fetch: async (url, init) => {
+      if (String(url).includes('/issues/1/comments') && init?.method === 'POST') {
+        publishedBody = String(init.body ?? '');
+        return jsonResponse(201, { id: 904, html_url: 'https://git.example/comment/904' });
+      }
+      return agentFetch(workspace.headSha)(url, init);
+    },
     onAgentFollowup: async ({ message, agent, executeTool }) => {
       prompts.push(message.content[0].text);
       await writeReportAndConclusion(executeTool, agent);
@@ -5145,6 +5153,13 @@ test('large PRs skip per-file analysis above autoAnalyzeMaxFiles', async () => {
     assert.equal(done.analyses.length, 0);
     assert.match(prompts[0], /已自动跳过逐文件分析/);
     assert.match(prompts[0], /autoAnalyzeMaxFiles/);
+    const summary = await plugin.runTool('review_get', { number: 1 });
+    assert.match(summary, /已跳过逐文件分析/);
+    const published = await plugin.runTool('review_publish');
+    assert.match(published, /已发布审查评论/);
+    const comment = JSON.parse(publishedBody).body;
+    assert.match(comment, /本轮自动跳过逐文件分析/);
+    assert.doesNotMatch(comment, /个未分析/);
   } finally {
     await plugin.dispose();
   }
@@ -5183,6 +5198,30 @@ test('review_list_files paginates the changed-file list', async () => {
     assert.match(second, /显示第 51-60 个/);
     assert.match(second, /src\/f60\.js/);
     assert.doesNotMatch(second, /src\/f01\.js/);
+    const beyond = await plugin.runTool('review_list_files', { number: 1, offset: 999 });
+    assert.match(beyond, /offset 999 超出文件数（共 60）/);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('review_list_files keeps every page under the character budget', async () => {
+  const files = Array.from({ length: 200 }, (_, i) => ({
+    path: `src/${'segment'.repeat(12)}-${String(i + 1).padStart(3, '0')}.js`,
+    status: 'modified',
+    additions: 1,
+    deletions: 0,
+  }));
+  const plugin = await setup({ reviews: { 1: newShapeRecord({ files, analyses: [] }) } });
+  try {
+    const first = await plugin.runTool('review_list_files', { number: 1, limit: 200 });
+    assert.ok(first.length < 7600, `page stays bounded: ${first.length}`);
+    assert.match(first, /还有 \d+ 个文件/);
+    const nextOffset = Number(/offset=(\d+)/.exec(first)?.[1]);
+    assert.ok(Number.isInteger(nextOffset) && nextOffset > 0, 'footer names the next offset');
+    const next = await plugin.runTool('review_list_files', { number: 1, offset: nextOffset, limit: 200 });
+    assert.match(next, new RegExp(`显示第 ${nextOffset + 1}-`));
+    assert.ok(next.length < 7600);
   } finally {
     await plugin.dispose();
   }
@@ -5244,6 +5283,40 @@ test('review_get_file defaults to 200 lines and pages by start/end', async () =>
     const next = await plugin.runTool('review_get_file', { number: 1, path: 'src/a.js', start: 201 });
     assert.match(next, /line-300/);
     assert.match(next, /显示第 201-300 行，共 300 行/);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('review_get_file reports the real line range when clipping by characters', async () => {
+  const content = Array.from({ length: 300 }, (_, i) => `line-${i + 1}-${'x'.repeat(100)}`).join('\n');
+  const plugin = await setup({
+    reviews: { 1: newShapeRecord({ files: [{ path: 'src/a.js' }] }) },
+    fetch: async (url) => {
+      const target = String(url);
+      if (target.includes('/pulls?state=open')) return jsonResponse(200, []);
+      if (target.includes('/contents/')) {
+        return jsonResponse(200, {
+          encoding: 'base64',
+          content: Buffer.from(content, 'utf8').toString('base64'),
+          size: content.length,
+        });
+      }
+      throw new Error(`unexpected fetch in file test: ${target}`);
+    },
+  });
+  try {
+    const first = await plugin.runTool('review_get_file', { number: 1, path: 'src/a.js' });
+    const range = /显示第 1-(\d+) 行，共 300 行/.exec(first);
+    assert.ok(range !== null, first.slice(-200));
+    const end = Number(range[1]);
+    assert.ok(end < 200, 'clipped page reports fewer than the requested 200 lines');
+    assert.match(first, new RegExp(`line-${end}-`));
+    assert.doesNotMatch(first, new RegExp(`line-${end + 1}-`));
+    assert.match(first, new RegExp(`继续读用 start=${end + 1}`));
+    const next = await plugin.runTool('review_get_file', { number: 1, path: 'src/a.js', start: end + 1 });
+    assert.match(next, new RegExp(`line-${end + 1}-`));
+    assert.match(next, new RegExp(`显示第 ${end + 1}-`));
   } finally {
     await plugin.dispose();
   }

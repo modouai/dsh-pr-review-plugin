@@ -299,6 +299,15 @@ function restoreRun(raw) {
   return run;
 }
 
+/** Coverage view for a record; marks rounds that intentionally skipped per-file analysis. */
+function coverageForRecord(record) {
+  const coverage = coverageOf(record.analyses, record.files);
+  if (record?.run?.analyze === false) {
+    return { ...coverage, skipped: true, skipReason: record.run.analysisSkipped ?? '' };
+  }
+  return coverage;
+}
+
 /** Serialize one review record for the browser half: canonical data plus derived views. */
 function serializeReview(record) {
   if (record === undefined) return null;
@@ -327,7 +336,7 @@ function serializeReview(record) {
     conclusionAt: record.conclusionUpdatedAt ?? 0,
     verdict: verdictOf(record.findings),
     fileVerdicts: fileVerdictsOf(record.findings, record.files),
-    coverage: coverageOf(record.analyses, record.files),
+    coverage: coverageForRecord(record),
     conclusionView: snapshot === null
       ? null
       : conclusionViewOf(record.conclusion, record.findings, record.report?.order ?? []),
@@ -698,6 +707,9 @@ export function apply(ctx, config) {
         const value = validated[key];
         if (typeof value === 'number' && !Number.isFinite(value)) {
           throw new Error(`不支持的设置值：${key}`);
+        }
+        if (key === 'autoAnalyzeMaxFiles' && !Number.isInteger(value)) {
+          throw new Error('autoAnalyzeMaxFiles 必须是整数');
         }
         clean[key] = value;
       }
@@ -1786,8 +1798,14 @@ export function apply(ctx, config) {
   async function prepareReviewContext(record) {
     const client = await ensureClient(bucketOfRecord(record));
     const pull = await client.pullDetail(record.number);
+    const previousHead = typeof record.headSha === 'string' ? record.headSha : '';
     record.pull = pull;
     record.headSha = pull.headSha;
+    if (previousHead !== '' && previousHead !== pull.headSha) {
+      // Same-round retry after new commits: analyses written for the old head cannot cover
+      // this one, and must not be carried into a later round as if they matched the baseline.
+      record.analyses = new Map();
+    }
     currentRoundEntry(record).headSha = pull.headSha;
     const files = await client.pullFiles(record.number);
     record.files = files;
@@ -1821,7 +1839,7 @@ export function apply(ctx, config) {
     if (previousHead === '' || currentHead === '') return null;
     const diff = await runGitLong(cwd, ['diff', '--name-only', '--no-renames', '-z', previousHead, currentHead]);
     if (diff === null) return null;
-    return new Set(diff.split('\0').map((line) => line.trim()).filter((line) => line !== ''));
+    return new Set(diff.split('\0').filter((line) => line !== ''));
   }
 
   /**
@@ -1842,8 +1860,12 @@ export function apply(ctx, config) {
     const reused = [];
     for (const [filePath, entry] of carried) {
       if (entry?.status !== 'done' || !currentFiles.has(filePath) || changed.has(filePath)) continue;
+      // A stamped entry must come from the baseline head; unstamped legacy entries are
+      // accepted because same-round head changes now clear the analyses table.
+      if (typeof entry.headSha === 'string' && entry.headSha !== '' && entry.headSha !== previousHead) continue;
       record.analyses.set(filePath, {
         ...entry,
+        headSha: currentHead,
         chat: Array.isArray(entry.chat) ? entry.chat : [],
       });
       reused.push(filePath);
@@ -1934,7 +1956,10 @@ export function apply(ctx, config) {
     }
     const analyzeSetting = runSettings.autoAnalyze !== false;
     const fileCount = Array.isArray(record.files) ? record.files.length : 0;
-    const maxAnalyzeFiles = Number(runSettings.autoAnalyzeMaxFiles) || 0;
+    const rawMaxAnalyzeFiles = Number(runSettings.autoAnalyzeMaxFiles);
+    const maxAnalyzeFiles = Number.isFinite(rawMaxAnalyzeFiles) && rawMaxAnalyzeFiles >= 0
+      ? Math.floor(rawMaxAnalyzeFiles)
+      : DEFAULTS.autoAnalyzeMaxFiles;
     const skippedForSize = analyzeSetting && maxAnalyzeFiles > 0 && fileCount > maxAnalyzeFiles;
     const analyze = analyzeSetting && !skippedForSize;
     const analyzeNote = skippedForSize
@@ -2229,6 +2254,9 @@ export function apply(ctx, config) {
         && (!Array.isArray(value) || value.some((item) => typeof item !== 'string' || item.trim() === ''))) {
         throw new Error('testCommand 必须是字符串数组');
       }
+      if (key === 'autoAnalyzeMaxFiles' && !Number.isInteger(value)) {
+        throw new Error('autoAnalyzeMaxFiles 必须是整数');
+      }
     }
     const merged = {
       ...baseSettings,
@@ -2238,6 +2266,7 @@ export function apply(ctx, config) {
     const validated = Config(merged);
     for (const [key, value] of Object.entries(validated)) {
       if (typeof value === 'number' && !Number.isFinite(value)) throw new Error(`不支持的设置值：${key}`);
+      if (key === 'autoAnalyzeMaxFiles' && !Number.isInteger(value)) throw new Error('autoAnalyzeMaxFiles 必须是整数');
     }
     const normalized = {};
     for (const key of Object.keys(overrides)) {
@@ -2738,7 +2767,7 @@ export function apply(ctx, config) {
         findings: record.findings,
         report: record.report,
         conclusion: record.conclusion,
-        coverage: coverageOf(record.analyses, record.files),
+        coverage: coverageForRecord(record),
         resolutions: previous?.resolutions ?? [],
         source: 'human',
         previousVersion: previous,
@@ -2920,8 +2949,7 @@ export function apply(ctx, config) {
 
   /** Coverage of the current round, derived from the analysis table. */
   function toolCoverage(record) {
-    const files = Array.isArray(record.files) ? record.files.map((file) => file.path) : [];
-    return coverageOf(record.analyses ?? new Map(), files);
+    return coverageForRecord(record);
   }
 
   /** Model-facing text from lines, dropping the empty ones. */
@@ -3044,7 +3072,7 @@ export function apply(ctx, config) {
       '<review-context>',
       `${bucketOfRecord(record).provider.repo} · PR #${record.number} · ${record.pull?.title ?? ''}`,
       `head ${String(record.headSha ?? record.pull?.headSha ?? '').slice(0, 8)} · 第 ${round} 轮 · 结论：${snapshot === null ? '尚未生成' : `${snapshot.verdict ?? verdictOf(record.findings) ?? ''}（v${snapshot.version ?? '?'}，${published ? '已发布' : '未发布'}）`}`,
-      `覆盖率：已分析 ${coverage.analyzed ?? 0}/${coverage.total ?? (record.files ?? []).length} 个文件${staleOf(record) ? ' · 结论之后有新的改动' : ''}`,
+      `覆盖率：${coverage.skipped === true ? `已跳过逐文件分析（共 ${coverage.total ?? (record.files ?? []).length} 个变更文件，仅总体报告与结论）` : `已分析 ${coverage.analyzed ?? 0}/${coverage.total ?? (record.files ?? []).length} 个文件`}${staleOf(record) ? ' · 结论之后有新的改动' : ''}`,
     ];
     const view = focus && typeof focus.view === 'string' ? focus.view : 'overview';
     if (view === 'file' && typeof focus.path === 'string' && focus.path !== '') {
@@ -3137,13 +3165,13 @@ export function apply(ctx, config) {
         async execute(args, exec) {
           const record = requireToolReview(exec.agent, args.number);
           const snapshot = latestSnapshotOf(record);
-          const coverage = coverageOf(record.analyses, record.files);
+          const coverage = coverageForRecord(record);
           return toolText([
             `PR #${record.number} · ${record.pull?.title ?? ''}`,
             `状态：${record.status === 'incomplete' ? '审查未完成' : (record.status ?? '?')}${record.error ? `（${record.error}）` : ''} · 第 ${record.round ?? 1} 轮 · head ${String(record.headSha ?? record.pull?.headSha ?? '').slice(0, 8)}`,
             `结论：${snapshot === null ? '尚未生成' : `${snapshot.verdict}（v${snapshot.version}，${snapshot.source}）`}`,
             `当前 verdict：${verdictOf(record.findings)}（由 findings 派生）`,
-            `覆盖率：已分析 ${coverage.analyzed}/${coverage.total} 个文件${coverage.unanalyzed.length > 0 ? `（未分析 ${coverage.unanalyzed.length} 个：${coverage.unanalyzed.slice(0, MAX_LISTED_UNANALYZED).join('、')}${coverage.unanalyzed.length > MAX_LISTED_UNANALYZED ? ` 等，完整清单用 review_list_files 分页查看` : ''}）` : ''}`,
+            `覆盖率：${coverage.skipped === true ? `已跳过逐文件分析（共 ${coverage.total} 个变更文件，仅总体报告与结论）` : `已分析 ${coverage.analyzed}/${coverage.total} 个文件${coverage.unanalyzed.length > 0 ? `（未分析 ${coverage.unanalyzed.length} 个：${coverage.unanalyzed.slice(0, MAX_LISTED_UNANALYZED).join('、')}${coverage.unanalyzed.length > MAX_LISTED_UNANALYZED ? ` 等，完整清单用 review_list_files 分页查看` : ''}）` : ''}`}`,
             `过期：${staleOf(record) ? '结论之后有新的改动，发布前需要重新冻结' : '无'}`,
             `findings：${record.findings.length} 条（review_get_findings 可按 file/severity 过滤）`,
             `revision：${record.revision ?? 0}（写入工具必须带回这个值）`,
@@ -3182,13 +3210,15 @@ export function apply(ctx, config) {
           };
           const sorted = [...files].sort((left, right) => rank(left.path) - rank(right.path));
           const start = Number.isInteger(args.offset) && args.offset > 0 ? args.offset : 0;
+          if (files.length > 0 && start >= files.length) {
+            return toolText([`offset ${start} 超出文件数（共 ${files.length}）。`]);
+          }
           const requested = Number.isInteger(args.limit) && args.limit > 0 ? args.limit : 50;
           const limit = Math.min(200, requested);
-          const page = sorted.slice(start, start + limit);
-          const end = start + page.length;
-          const lines = [files.length === 0 ? '变更文件 0 个。' : `变更文件 ${files.length} 个（按审查顺序，显示第 ${start + 1}-${end} 个）：`];
           const verdicts = fileVerdictsOf(record.findings, files);
-          for (const file of page) {
+          const itemLines = [];
+          let used = 0;
+          for (const file of sorted.slice(start, start + limit)) {
             const entry = record.analyses.get(file.path);
             const count = record.findings.filter((item) => item.file === file.path).length;
             const progress = entry === undefined
@@ -3198,8 +3228,18 @@ export function apply(ctx, config) {
                 : entry.status === 'error'
                   ? '分析失败'
                   : '分析中';
-            lines.push(`- ${file.path}（${verdicts[file.path] ?? ''} · ${file.status ?? ''} +${file.additions ?? 0}/-${file.deletions ?? 0}；${progress}）`);
+            const line = `- ${file.path}（${verdicts[file.path] ?? ''} · ${file.status ?? ''} +${file.additions ?? 0}/-${file.deletions ?? 0}；${progress}）`;
+            if (itemLines.length > 0 && used + line.length + 1 > TOOL_CHUNK_CHARS - 220) break;
+            itemLines.push(line);
+            used += line.length + 1;
           }
+          const end = start + itemLines.length;
+          const lines = [
+            files.length === 0
+              ? '变更文件 0 个。'
+              : `变更文件 ${files.length} 个（按审查顺序，显示第 ${start + 1}-${end} 个）：`,
+            ...itemLines,
+          ];
           if (end < files.length) lines.push(`…还有 ${files.length - end} 个文件；用 offset=${end} 继续查看。`);
           return toolText(lines);
         },
@@ -3279,36 +3319,81 @@ export function apply(ctx, config) {
           if (typeof cwd !== 'string' || cwd === '') {
             return toolText(['没有可用的本地工作区，无法生成增量 diff；请用 review_get_file 读当前 head。']);
           }
-          const target = typeof args.path === 'string' && args.path.trim() !== '' ? args.path.trim() : '';
-          const diffArgs = ['diff', '--unified=3', previous, current];
-          if (target !== '') diffArgs.push('--', target);
-          const diff = await runGitLong(cwd, diffArgs);
-          if (diff === null) {
-            return toolText([
-              `无法读取 ${previous.slice(0, 8)}..${current.slice(0, 8)} 的增量 diff（本地可能缺少上一轮 commit）。`,
-              '请直接 review_get_file / review_list_files 核对当前 head。',
-            ]);
+          const target = typeof args.path === 'string' && args.path !== '' ? args.path : '';
+          const start = Number.isInteger(args.offset) && args.offset > 0 ? args.offset : 0;
+          if (target === '' && start > 0) {
+            return toolText(['offset 仅用于带 path 的单文件增量；请先不带 offset 查看变更文件清单，再带 path 读取单个文件。']);
           }
           const range = `${previous.slice(0, 8)}..${current.slice(0, 8)}`;
-          if (diff === '') {
-            return toolText([`增量 diff：${range}`, target === '' ? '（两个 head 之间没有代码差异）' : `（${target} 没有增量差异）`]);
-          }
+          const parseNames = (text) => {
+            const found = [];
+            const re = /^diff --git a\/(.+) b\/(.+)$/gm;
+            let match = re.exec(text);
+            while (match !== null) {
+              found.push(match[2]);
+              match = re.exec(text);
+            }
+            return [...new Set(found)];
+          };
           if (target === '') {
             const names = await runGitLong(cwd, ['diff', '--name-only', '--no-renames', '-z', previous, current]);
-            const list = typeof names === 'string' ? names.split('\0').map((line) => line.trim()).filter((line) => line !== '') : [];
+            const listed = typeof names === 'string'
+              ? names.split('\0').filter((line) => line !== '')
+              : null;
+            const summarize = (list, detail) => {
+              const lines = [
+                `增量 diff：${range}`,
+                detail,
+                ...list.map((path) => `- ${path}`),
+                '变更文件较多；请对需要的文件调用 review_get_incremental_diff 并带 path 参数查看该文件增量；或用 review_get_diff 查看当前 PR diff。',
+              ];
+              return lines;
+            };
+            if (listed !== null && listed.length > 20) {
+              const budget = TOOL_CHUNK_CHARS - 260;
+              const shown = [];
+              let used = 0;
+              for (const path of listed) {
+                if (shown.length > 0 && used + path.length + 3 > budget) break;
+                shown.push(path);
+                used += path.length + 3;
+              }
+              return toolText(summarize(shown, `变更文件 ${listed.length} 个（多于 20 个，不展开完整增量 diff）；`));
+            }
+            const diff = await runGitLong(cwd, ['--literal-pathspecs', 'diff', '--unified=3', previous, current]);
+            if (diff === null) {
+              return toolText([
+                `无法读取 ${range} 的完整增量 diff（可能超过 4MB 或本地缺少上一轮 commit）。`,
+                '请带 path 参数逐文件调用 review_get_incremental_diff，或用 review_get_diff 查看单文件 diff。',
+              ]);
+            }
+            if (diff === '') {
+              return toolText([`增量 diff：${range}`, '（两个 head 之间没有代码差异）']);
+            }
             if (diff.length <= TOOL_CHUNK_CHARS) {
               return toolText([`增量 diff：${range}`, diff]);
             }
-            const shown = list.slice(0, 100);
+            const list = listed !== null && listed.length > 0 ? listed : parseNames(diff);
+            const budget = TOOL_CHUNK_CHARS - 300;
+            const shown = [];
+            let used = 0;
+            for (const path of list) {
+              if (shown.length > 0 && used + path.length + 3 > budget) break;
+              shown.push(path);
+              used += path.length + 3;
+            }
+            return toolText(summarize(shown, `完整增量 diff 共 ${diff.length} 字符（超过单次上限 ${TOOL_CHUNK_CHARS}）；变更文件 ${list.length} 个：`));
+          }
+          const diff = await runGitLong(cwd, ['--literal-pathspecs', 'diff', '--unified=3', previous, current, '--', target]);
+          if (diff === null) {
             return toolText([
-              `增量 diff：${range}`,
-              `完整增量 diff 共 ${diff.length} 字符（超过单次上限 ${TOOL_CHUNK_CHARS}）；变更文件 ${list.length} 个：`,
-              ...shown.map((path) => `- ${path}`),
-              ...(list.length > shown.length ? [`…（还有 ${list.length - shown.length} 个文件）`] : []),
-              '请对需要的文件调用 review_get_incremental_diff 并带 path 参数查看该文件增量；或用 review_get_diff 查看当前 PR diff。',
+              `无法读取 ${target} 在 ${range} 的增量 diff（文件过大超过 4MB 或本地缺少上一轮 commit）。`,
+              '请用 review_get_file 配合 start/end 按行读取当前 head。',
             ]);
           }
-          const start = Number.isInteger(args.offset) && args.offset > 0 ? args.offset : 0;
+          if (diff === '') {
+            return toolText([`增量 diff（${target}）：${range}`, `（${target} 没有增量差异）`]);
+          }
           if (start >= diff.length) {
             return toolText([`增量 diff（${target}）：offset ${start} 超出增量长度（共 ${diff.length} 字符）。`]);
           }
@@ -3344,20 +3429,38 @@ export function apply(ctx, config) {
           const lines = text.split('\n');
           const total = lines.length;
           const start = Number.isInteger(args.start) && args.start > 0 ? args.start : 1;
-          const requestedEnd = Number.isInteger(args.end) && args.end >= start
-            ? args.end
-            : Math.min(start + 199, total);
-          const end = Math.min(requestedEnd, total);
           if (start > total) {
             return `（文件共 ${total} 行，start ${start} 超出范围）`;
           }
-          let body = lines.slice(start - 1, end).join('\n');
-          let clipped = '';
-          if (body.length > TOOL_CHUNK_CHARS) {
-            body = body.slice(0, TOOL_CHUNK_CHARS);
-            clipped = `；本段超过 ${TOOL_CHUNK_CHARS} 字符已截断，请缩小 start/end 范围`;
+          const requestedEnd = Math.min(
+            Number.isInteger(args.end) && args.end >= start ? args.end : start + 199,
+            total,
+          );
+          let end = start - 1;
+          let body = '';
+          let clippedLine = false;
+          for (let lineNo = start; lineNo <= requestedEnd; lineNo += 1) {
+            const line = lines[lineNo - 1];
+            const candidate = end < start ? line : `${body}\n${line}`;
+            if (candidate.length > TOOL_CHUNK_CHARS) {
+              if (end < start) {
+                body = line.slice(0, TOOL_CHUNK_CHARS);
+                end = lineNo;
+                clippedLine = true;
+              }
+              break;
+            }
+            body = candidate;
+            end = lineNo;
           }
-          const more = end < total ? `；继续读用 start=${end + 1}` : '';
+          let more = '';
+          let clipped = '';
+          if (clippedLine) {
+            clipped = `；第 ${end} 行超过 ${TOOL_CHUNK_CHARS} 字符，仅返回该行前 ${TOOL_CHUNK_CHARS} 字符`;
+            if (end < total) more = `；后续行用 start=${end + 1}`;
+          } else if (end < total) {
+            more = `；继续读用 start=${end + 1}`;
+          }
           const fetched = file?.truncated === true ? '；远端读取已截断文件内容' : '';
           return `${body}\n（显示第 ${start}-${end} 行，共 ${total} 行${more}${clipped}${fetched}）`;
         },
@@ -3684,6 +3787,7 @@ export function apply(ctx, config) {
             logic: args.logic ?? before.logic,
             walkthrough: normalizeWalkthrough(args.walkthrough === undefined ? before.walkthrough : args.walkthrough),
             chat: before.chat,
+            headSha: record.headSha ?? record.pull?.headSha ?? '',
             updatedAt: Date.now(),
           };
           record.analyses.set(args.path, next);
@@ -3991,7 +4095,7 @@ export function apply(ctx, config) {
             findings: record.findings,
             report: record.report,
             conclusion,
-            coverage: coverageOf(record.analyses, record.files),
+            coverage: coverageForRecord(record),
             resolutions,
             source: isReviewRunnerAgent(record, exec.agent) ? 'model' : 'human',
             previousVersion: round.snapshots[round.snapshots.length - 1] ?? null,
@@ -4088,7 +4192,7 @@ export function apply(ctx, config) {
           return toolText([
             `已写入变更图：${input.views.length} 个视图（revision ${record.revision}）`,
             ...input.views.map((view) => `- ${view.id}（${view.type}）：${view.title}，${view.spec.nodes.length} 个节点、${view.spec.edges.length} 条边`),
-            '需要修改请重新 review_get 取 revision 后整体重写。',
+            '需要修改请使用本次返回的 revision 后整体重写。',
           ]);
         },
       },

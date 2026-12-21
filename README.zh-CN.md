@@ -111,6 +111,7 @@ dsh --profile <name>
     pollSeconds: 60
     autoReview: true
     autoAnalyze: true
+    autoAnalyzeMaxFiles: 100
     autoDiagram: true
     runTests: true
     testCommand: []
@@ -228,6 +229,7 @@ export CODEUP_TOKEN=...    # Codeup（也认 YUNXIAO_TOKEN）
     pollSeconds: 60
     autoReview: true
     autoAnalyze: true
+    autoAnalyzeMaxFiles: 100
     autoDiagram: true
     runTests: true
     testCommand: []
@@ -253,6 +255,7 @@ export CODEUP_TOKEN=...    # Codeup（也认 YUNXIAO_TOKEN）
     pollSeconds: 60
     autoReview: true
     autoAnalyze: true
+    autoAnalyzeMaxFiles: 100
     autoDiagram: true
     runTests: true
     testCommand: []
@@ -278,6 +281,7 @@ export CODEUP_TOKEN=...    # Codeup（也认 YUNXIAO_TOKEN）
     pollSeconds: 60
     autoReview: true
     autoAnalyze: true
+    autoAnalyzeMaxFiles: 100
     autoDiagram: true
     runTests: true
     testCommand: []
@@ -307,6 +311,7 @@ export CODEUP_TOKEN=...    # Codeup（也认 YUNXIAO_TOKEN）
     pollSeconds: 60
     autoReview: true
     autoAnalyze: true
+    autoAnalyzeMaxFiles: 100
     autoDiagram: true
     runTests: true
     testCommand: []
@@ -337,7 +342,7 @@ export CODEUP_TOKEN=...    # Codeup（也认 YUNXIAO_TOKEN）
 
 ```yaml
     reasoningEffort: high
-    maxDiffCharsPerFile: 24000
+    autoAnalyzeMaxFiles: 0
 ```
 
 后两段是局部片段：没写的键保持默认值。编辑完整行时，把这些键并进完整块。
