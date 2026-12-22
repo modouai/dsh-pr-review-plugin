@@ -274,7 +274,7 @@ async function setup(options = {}) {
   const toolRegistry = new Map();
   const promptContexts = [];
   const promptSections = [];
-  const agentState = { mounts: [], restrictions: [], followups: [], disposed: [] };
+  const agentState = { mounts: [], restrictions: [], followups: [], disposed: [], createOptions: null };
   // Tools are executed exactly as the Host would expose them to an agent, so an agent
   // scenario can write through the real review_* handlers instead of faking a record.
   async function executeTool(name, args, agent) {
@@ -292,6 +292,7 @@ async function setup(options = {}) {
   };
   const agentsService = options.agents ?? {
     async create(createOptions) {
+      agentState.createOptions = createOptions;
       let pending = Promise.resolve();
       const agent = {
         id: createOptions.sessionId,
@@ -2455,6 +2456,39 @@ test('review worktree stays on its own repository workspace when another workspa
     await plugin.dispose();
     await rm(own.dir, { recursive: true, force: true });
     await rm(other.dir, { recursive: true, force: true });
+  }
+});
+
+test('panel polling the review worktree cwd leaves the repository workspace intact', async () => {
+  const workspace = await makeGitWorkspace();
+  let pluginRef = null;
+  const plugin = await setup({
+    fetch: agentFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      const worktreeCwd = pluginRef.agentState.createOptions.meta.cwd;
+      assert.ok(worktreeCwd.includes('dsh-pr-review-head-'));
+      // 审查会话被选中时前端会用它的临时 worktree cwd 调 /context；它不能覆盖主工作区。
+      const context = await pluginRef.call(`/pr-review-api/context?cwd=${encodeURIComponent(worktreeCwd)}`);
+      assert.equal(context.json.supported, true);
+      await writeReportAndConclusion(executeTool, agent);
+    },
+  });
+  pluginRef = plugin;
+  try {
+    await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
+    const started = await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
+    assert.equal(started.json.started, true);
+    const first = await plugin.waitFor(1, (review) => review.status !== 'reviewing', 8000);
+    assert.equal(first.status, 'done', JSON.stringify(first.run));
+    // 下一轮仍须从主工作区创建工作树，而不是上一轮已删除的临时目录。
+    const again = await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
+    assert.equal(again.json.started, true);
+    const second = await plugin.waitFor(1, (review) => review.status !== 'reviewing', 8000);
+    assert.equal(second.status, 'done', JSON.stringify(second.run));
+    assert.equal(second.run.headIsolated, true);
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
   }
 });
 

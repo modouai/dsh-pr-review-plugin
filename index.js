@@ -18,7 +18,7 @@ import { execFile } from 'node:child_process';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { mkdir, mkdtemp, lstat, readFile, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, lstat, readFile, realpath, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -88,6 +88,25 @@ export const name = 'pr-review';
 export const inject = ['webServer', 'connection', 'llm'];
 
 const PREFIX = '/pr-review-api';
+
+/** mkdtemp prefix of the temporary PR head worktrees; removed when the review run ends. */
+const REVIEW_WORKTREE_PREFIX = 'dsh-pr-review-head-';
+
+/** Whether cwd is one of this plugin's temporary PR head worktrees. */
+async function isReviewWorktreeCwd(cwd) {
+  const dir = typeof cwd === 'string' ? cwd.trim() : '';
+  if (dir === '') return false;
+  const resolved = path.resolve(dir);
+  if (!path.basename(resolved).startsWith(REVIEW_WORKTREE_PREFIX)) return false;
+  const parent = path.dirname(resolved);
+  if (parent === path.resolve(tmpdir())) return true;
+  try {
+    return parent === path.resolve(await realpath(tmpdir()));
+  } catch {
+    // tmpdir 本身无法解析时只认字面路径。
+    return false;
+  }
+}
 
 /**
  * Order of the panel snapshot among the host's runtime-context contributions. Built-in
@@ -1737,7 +1756,7 @@ export function apply(ctx, config) {
     }
     let dir;
     try {
-      dir = await mkdtemp(path.join(tmpdir(), 'dsh-pr-review-head-'));
+      dir = await mkdtemp(path.join(tmpdir(), REVIEW_WORKTREE_PREFIX));
     } catch (error) {
       console.warn('[pr-review] 创建 PR head 工作区失败', error);
       return unavailable('无法创建临时工作区目录（tmpdir）。');
@@ -2190,8 +2209,14 @@ export function apply(ctx, config) {
       });
       lastActivatedBucket = bucket;
       // The workspace directory is stored on this repository's own bucket, so another open
-      // workspace activating its repository cannot replace it.
-      bucket.workspaceCwd = typeof info.cwd === 'string' && info.repo === bucket.provider.repo ? info.cwd : '';
+      // workspace activating its repository cannot replace it. The review agent runs inside
+      // a temporary PR head worktree that is deleted when the round ends; its session may
+      // report that cwd to /context, and storing it would break the next round's
+      // `git -C <workspace> worktree add`.
+      const reviewWorktree = await isReviewWorktreeCwd(info.cwd);
+      if (!reviewWorktree) {
+        bucket.workspaceCwd = typeof info.cwd === 'string' && info.repo === bucket.provider.repo ? info.cwd : '';
+      }
       if (!known) void refreshPullsIn(bucket);
       sendJson(res, 200, {
         ok: true,
