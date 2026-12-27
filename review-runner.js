@@ -103,6 +103,7 @@ function reportStepsText(pullNumber) {
   return [
     `5. 调用 \`review_update_report\`（\`number: ${pullNumber}\`）写改动概述、阅读顺序与整体性 findings（\`file: ''\`）。`,
     `6. 调用 \`review_update_conclusion\`（\`number: ${pullNumber}\`）写最终判断（summary / nextSteps / 可选 entries / resolutions）。首次写结论必须带 summary。`,
+    '写结论前逐条自检 block：problem 是否写了触发路径（什么输入/状态 → 经过哪些变更行 → 什么错误结果）、引用片段是否仍在当前 head、是否撞了已否决的 dismissed 墓碑；工具会在写结论时复核证据、行号与墓碑，未通过会被拒绝，通过的 block 才能进入结论。',
   ].join('\n');
 }
 
@@ -270,6 +271,7 @@ function batchPrompt(files, index, total, isLast, pullNumber, diagramPending) {
     lines.push(`这是最后一批：完成本批分析后，调用 \`review_update_report\` 与 \`review_update_conclusion\` 写回总体报告与结论（\`number: ${pullNumber}\`）。`);
     if (diagramPending) lines.push('本轮还要求 `review_update_diagram` 写回变更图，按任务书里的出图规范提交。');
     lines.push('请用最近一次写回返回的 revision 继续写回；若不确定或收到 revision 过期错误，再调用 `review_get`。首次写结论必须带 summary。');
+    lines.push('写结论前逐条自检 block：problem 是否写了触发路径、引用片段是否仍在当前 head、是否撞了已否决的 dismissed 墓碑；未通过复核的 block 不能进入结论。');
   } else {
     lines.push('本批完成后等待下一条批次指令；暂不要调用 `review_update_report` 或 `review_update_conclusion`。');
   }

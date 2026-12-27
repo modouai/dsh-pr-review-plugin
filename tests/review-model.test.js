@@ -13,12 +13,16 @@ import {
   coverageOf,
   ModelError,
   allPublished,
+  blockEvidenceProblem,
   conclusionViewOf,
   currentFeedback,
   deltaOf,
+  dismissedCollision,
   evidencePartsOf,
   freezeSnapshot,
   latestSnapshotOf,
+  locateSnippetLines,
+  reanchorFinding,
   resolveEntries,
   samePath,
   snippetInContent,
@@ -439,4 +443,67 @@ test('evidence helpers accept a multi-line code quote', () => {
   const parts = evidencePartsOf('读了 src/a.ts:1-3 的 `if (x) {\n  grant.entries.splice(readIdx, 1);\n}` 才确认');
   assert.equal(parts.snippets.length, 1);
   assert.equal(snippetInLines('if (x) {\n  grant.entries.splice(readIdx, 1);\n}', parts.snippets[0], 1, 3), true);
+});
+
+
+test('locateSnippetLines maps whitespace-insensitive snippets back to source lines', () => {
+  const content = 'first\n  if (x) {\n    grant.entries.splice(readIdx, 1);\n  }\nlast';
+  assert.deepEqual(locateSnippetLines(content, 'grant.entries.splice(readIdx, 1)'), [{ start: 3, end: 3 }]);
+  assert.deepEqual(locateSnippetLines(content, 'if (x) { grant.entries.splice'), [{ start: 2, end: 3 }]);
+  assert.deepEqual(locateSnippetLines(content, 'not here'), []);
+  assert.deepEqual(locateSnippetLines(content, 'x'), []);
+});
+
+test('reanchorFinding keeps a line whose quoted snippet is still in the cited range', () => {
+  const finding = { file: 'src/a.js', line: 1, problem: 'src/a.js:1 的 `const value = 1;` 有问题' };
+  assert.deepEqual(reanchorFinding(finding, 'const value = 1;\n'), { status: 'ok' });
+});
+
+test('reanchorFinding moves a drifted line and rewrites the citation, preserving range offset', () => {
+  const content = ['first', 'second', 'third', 'const value = 1;', 'fifth'].join('\n');
+  const single = { file: 'src/a.js', line: 2, problem: 'src/a.js:2 的 `const value = 1;` 有问题' };
+  const singleResult = reanchorFinding(single, content);
+  assert.equal(singleResult.status, 'moved');
+  assert.equal(singleResult.line, 4);
+  assert.equal(singleResult.problem, 'src/a.js:4 的 `const value = 1;` 有问题');
+
+  const rangeContent = ['a', 'foo()', '  bar()', 'b'].join('\n');
+  const ranged = { file: 'src/a.js', line: 11, problem: 'src/a.js:10-12 \n`foo()\n  bar()` 有问题' };
+  const rangedResult = reanchorFinding(ranged, rangeContent);
+  assert.equal(rangedResult.status, 'moved');
+  assert.equal(rangedResult.line, 3, 'offset 1 inside a two-line snippet maps to its second line');
+  assert.match(rangedResult.problem, /src\/a\.js:2-3/);
+});
+
+test('reanchorFinding reports missing when the cited file no longer contains the snippet', () => {
+  const finding = { file: 'src/a.js', line: 2, problem: 'src/a.js:2 的 `const gone = 9;` 有问题' };
+  assert.deepEqual(reanchorFinding(finding, 'const other = 1;\n'), { status: 'missing' });
+});
+
+test('reanchorFinding skips findings without same-file quoted evidence or content', () => {
+  const content = 'const value = 1;\n';
+  assert.equal(reanchorFinding({ file: '', line: 1, problem: 'src/a.js:1 `const value = 1;`' }, content).status, 'skipped');
+  assert.equal(reanchorFinding({ file: 'src/a.js', line: 0, problem: 'src/a.js:1 `const value = 1;`' }, content).status, 'skipped');
+  assert.equal(reanchorFinding({ file: 'src/a.js', line: 1, problem: '没有证据' }, content).status, 'skipped');
+  assert.equal(reanchorFinding({ file: 'src/a.js', line: 1, problem: 'src/other.js:1 `const value = 1;`' }, content).status, 'skipped');
+  assert.equal(reanchorFinding({ file: 'src/a.js', line: 1, problem: 'src/a.js:1 `const value = 1;`' }, '').status, 'skipped');
+  // Snippet before its citation still pairs with the nearest citation.
+  assert.equal(reanchorFinding({ file: 'src/a.js', line: 1, problem: '`const value = 1;` 见 src/a.js:1' }, content).status, 'ok');
+});
+
+test('blockEvidenceProblem requires own-file citation covering the line and a quoted snippet', () => {
+  assert.equal(blockEvidenceProblem({ severity: 'suggest', file: 'src/a.js', line: 1, problem: 'x' }), null);
+  assert.equal(blockEvidenceProblem({ severity: 'block', file: '', line: 0, problem: '整体问题' }), null);
+  assert.match(blockEvidenceProblem({ severity: 'block', file: 'src/a.js', line: 1, problem: '会崩' }), /必须在 problem 里写/);
+  assert.match(blockEvidenceProblem({ severity: 'block', file: 'src/a.js', line: 3, problem: 'src/a.js:1 `const value = 1;`' }), /没有覆盖/);
+  assert.match(blockEvidenceProblem({ severity: 'block', file: 'src/a.js', line: 1, problem: 'src/a.js:1 这里会崩' }), /反引号/);
+  assert.equal(blockEvidenceProblem({ severity: 'block', file: 'src/a.js', line: 1, problem: 'src/a.js:1 的 `const value = 1;` 会崩' }), null);
+});
+
+test('dismissedCollision matches by id or by same file and normalized problem', () => {
+  const dismissed = [{ id: 'f-old', file: 'src/a.js', line: 1, problem: '旧  问题' }];
+  assert.ok(dismissedCollision({ id: 'f-old', file: 'src/b.js', problem: '不同' }, dismissed));
+  assert.ok(dismissedCollision({ id: 'f-new', file: 'src/a.js', problem: '旧 问题' }, dismissed));
+  assert.equal(dismissedCollision({ id: 'f-new', file: 'src/b.js', problem: '旧 问题' }, dismissed), undefined);
+  assert.equal(dismissedCollision({ id: 'f-new', file: 'src/a.js', problem: '新问题' }, dismissed), undefined);
 });

@@ -5981,3 +5981,137 @@ test('write tools return the latest revision for chained writes', async () => {
     await plugin.dispose();
   }
 });
+
+// ---------- conclusion-time verification and anchor re-check ----------
+
+test('review_update_conclusion re-anchors a drifted finding line before freezing', async () => {
+  const content = ['const a = 1;', 'const b = 2;', 'const c = 3;', 'const moved = 2;'].join('\n');
+  const finding = { id: 'f-moved', file: 'src/a.js', line: 2, severity: 'suggest', problem: 'src/a.js:2 的 `const moved = 2;` 有问题', fix: '' };
+  const plugin = await setup({
+    reviews: { 1: newShapeRecord({ revision: 0, findings: [finding] }) },
+    fetch: async (url) => {
+      if (String(url).includes('/contents/src/a.js')) {
+        return jsonResponse(200, { encoding: 'base64', content: Buffer.from(content, 'utf8').toString('base64'), size: content.length });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    const before = await plugin.review();
+    const text = await plugin.runTool('review_update_conclusion', { number: 1, revision: before.revision, summary: '结论' });
+    assert.match(text, /已写入结论/);
+    const after = await plugin.review();
+    assert.equal(after.findings[0].line, 4);
+    assert.match(after.findings[0].problem, /src\/a\.js:4/);
+    assert.equal(after.rounds[0].snapshots[0].findings[0].line, 4);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('review_update_conclusion rejects a finding whose quoted snippet is gone and freezes no blockers', async () => {
+  const content = 'const other = 1;\n';
+  const finding = { id: 'f-gone', file: 'src/a.js', line: 1, severity: 'block', problem: 'src/a.js:1 的 `const gone = 9;` 会抛错', fix: '' };
+  const plugin = await setup({
+    reviews: { 1: newShapeRecord({ revision: 0, findings: [finding] }) },
+    fetch: async (url) => {
+      if (String(url).includes('/contents/src/a.js')) {
+        return jsonResponse(200, { encoding: 'base64', content: Buffer.from(content, 'utf8').toString('base64'), size: content.length });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    const before = await plugin.review();
+    await assert.rejects(
+      () => plugin.runTool('review_update_conclusion', { number: 1, revision: before.revision, summary: '有阻塞' }),
+      /结论前复核未通过[\s\S]*找不到/,
+    );
+    const after = await plugin.review();
+    assert.equal(after.rounds[0].snapshots.length, 0);
+    assert.equal(after.conclusion.summary, '');
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('review_update_conclusion rejects a block that collides with a dismissed tombstone', async () => {
+  const finding = { id: 'f-dup', file: 'src/a.js', line: 1, severity: 'block', problem: '旧问题', fix: '' };
+  const record = newShapeRecord({
+    revision: 0,
+    findings: [finding],
+    dismissed: [{ id: 'f-dup', file: 'src/a.js', line: 1, severity: 'block', problem: '旧问题', dismissedAt: 1, reason: '' }],
+  });
+  const plugin = await setup({ reviews: { 1: record } });
+  try {
+    const before = await plugin.review();
+    await assert.rejects(
+      () => plugin.runTool('review_update_conclusion', { number: 1, revision: before.revision, summary: '有阻塞' }),
+      /结论前复核未通过[\s\S]*已否决/,
+    );
+    const after = await plugin.review();
+    assert.equal(after.rounds[0].snapshots.length, 0);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('a runner block without evidence is refused before the conclusion freezes', async () => {
+  const finding = { id: 'f-naked', file: 'src/a.js', line: 1, severity: 'block', problem: '会崩', fix: '' };
+  const record = newShapeRecord({
+    revision: 0,
+    findings: [finding],
+    run: {
+      round: 1,
+      headSha: 'abc',
+      agentSessionId: 'runner-1',
+      status: 'running',
+      startedAt: 1,
+      finishedAt: 0,
+      missingFiles: [],
+      missingSections: [],
+      reusedFiles: [],
+    },
+  });
+  const plugin = await setup({ reviews: { 1: record } });
+  try {
+    const before = await plugin.review();
+    await assert.rejects(
+      () => plugin.runTool('review_update_conclusion', {
+        number: 1,
+        revision: before.revision,
+        summary: '有阻塞',
+      }, { session: { id: 'runner-1' } }),
+      /结论前复核未通过[\s\S]*证据不足/,
+    );
+    const after = await plugin.review();
+    assert.equal(after.rounds[0].snapshots.length, 0);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('review_publish refuses a snapshot whose quoted snippet is gone from the head', async () => {
+  const content = 'const other = 1;\n';
+  const finding = { id: 'f-gone', file: 'src/a.js', line: 1, severity: 'block', problem: 'src/a.js:1 的 `const gone = 9;` 会抛错', fix: '' };
+  const conclusion = { summary: '有阻塞', nextSteps: [], entries: null };
+  const record = legacyReview({
+    findings: [finding],
+    conclusion,
+    rounds: [roundWithSnapshot([finding], conclusion)],
+  });
+  const plugin = await setup({
+    reviews: { 1: record },
+    fetch: async (url) => {
+      if (String(url).includes('/contents/src/a.js')) {
+        return jsonResponse(200, { encoding: 'base64', content: Buffer.from(content, 'utf8').toString('base64'), size: content.length });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    await assert.rejects(() => plugin.runTool('review_publish', { number: 1 }), /发布前复核未通过[\s\S]*找不到/);
+  } finally {
+    await plugin.dispose();
+  }
+});

@@ -66,12 +66,16 @@ export function citationCovers(citation, line) {
   return citation.start <= line && line <= citation.end;
 }
 
+/** Collapse whitespace to single spaces and trim: the comparable form of code snippets. */
+function squashText(value) {
+  return String(value ?? '').replace(/\s+/g, ' ').trim();
+}
+
 /** 片段是否真实出现在文件内容里（空白归一化后比较）：贴不出来就是没读过代码。 */
 export function snippetInContent(content, snippet) {
-  const squash = (value) => String(value ?? '').replace(/\s+/g, ' ').trim();
-  const needle = squash(snippet);
+  const needle = squashText(snippet);
   if (needle.length < 4) return false;
-  return squash(content).includes(needle);
+  return squashText(content).includes(needle);
 }
 
 /**
@@ -83,6 +87,167 @@ export function snippetInLines(content, snippet, start, end) {
   const from = Number.isInteger(start) && start > 0 ? start : 1;
   const to = Number.isInteger(end) && end >= from ? end : from;
   return snippetInContent(lines.slice(from - 1, to).join('\n'), snippet);
+}
+
+/** Same normalization as snippet matching, remembering which source line each char came from. */
+function squashWithLines(content) {
+  const lines = String(content ?? '').split('\n');
+  const chars = [];
+  const lineOf = [];
+  let started = false;
+  let pendingSpace = false;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    for (let col = 0; col < line.length; col += 1) {
+      const ch = line[col];
+      if (/\s/.test(ch)) {
+        if (started) pendingSpace = true;
+        continue;
+      }
+      if (pendingSpace) {
+        chars.push(' ');
+        lineOf.push(index + 1);
+        pendingSpace = false;
+      }
+      chars.push(ch);
+      lineOf.push(index + 1);
+      started = true;
+    }
+    if (started) pendingSpace = true;
+  }
+  return { text: chars.join(''), lineOf };
+}
+
+/** Every line range where `snippet` occurs in `content` (whitespace-insensitive). */
+export function locateSnippetLines(content, snippet) {
+  const needle = squashText(snippet);
+  if (needle.length < 4) return [];
+  const { text, lineOf } = squashWithLines(content);
+  if (text.length < needle.length) return [];
+  const found = [];
+  let from = 0;
+  while (from <= text.length - needle.length) {
+    const at = text.indexOf(needle, from);
+    if (at === -1) break;
+    found.push({ start: lineOf[at], end: lineOf[at + needle.length - 1] });
+    from = at + 1;
+  }
+  return found;
+}
+
+const EVIDENCE_TOKEN_PATTERN = /([A-Za-z0-9_@./+~-]+\.[A-Za-z0-9]+):(\d+)(?:-(\d+))?|`([^`]{4,400})`/g;
+
+/** Citations and quoted snippets in text order with their character offsets. */
+function evidenceTokensOf(text) {
+  const source = typeof text === 'string' ? text : '';
+  const tokens = [];
+  for (const match of source.matchAll(EVIDENCE_TOKEN_PATTERN)) {
+    if (match[4] !== undefined) {
+      tokens.push({ kind: 'snippet', value: match[4], index: match.index, length: match[0].length });
+      continue;
+    }
+    const start = Number(match[2]);
+    if (!Number.isInteger(start) || start <= 0) continue;
+    const rawEnd = match[3] === undefined ? start : Number(match[3]);
+    tokens.push({
+      kind: 'citation',
+      file: match[1],
+      start,
+      end: Number.isInteger(rawEnd) && rawEnd > start ? rawEnd : start,
+      index: match.index,
+      length: match[0].length,
+    });
+  }
+  return tokens;
+}
+
+/**
+ * Deterministic re-anchor of one finding against the file's current content.
+ *
+ * - `ok`: a quoted snippet (paired with its nearest citation for the same file) still lies
+ *   inside the cited range.
+ * - `moved`: the snippet exists elsewhere in the file; the line (preserving its offset in
+ *   the old citation) and the citation text in `problem` are moved onto the snippet.
+ * - `missing`: the cited file has quoted snippets, but none of them is in the content.
+ * - `skipped`: nothing to anchor (whole-PR finding, line 0, no same-file citation pair, no content).
+ */
+export function reanchorFinding(finding, content) {
+  if (finding === null || typeof finding !== 'object') return { status: 'skipped' };
+  const file = typeof finding.file === 'string' ? finding.file : '';
+  const line = Number.isInteger(finding.line) && finding.line > 0 ? finding.line : 0;
+  if (file === '' || line === 0) return { status: 'skipped' };
+  if (typeof content !== 'string' || content === '') return { status: 'skipped' };
+  const tokens = evidenceTokensOf(finding.problem);
+  const citations = tokens.filter((token) => token.kind === 'citation');
+  const snippets = tokens.filter((token) => token.kind === 'snippet');
+  if (citations.length === 0 || snippets.length === 0) return { status: 'skipped' };
+  if (!citations.some((citation) => samePath(citation.file, file))) return { status: 'skipped' };
+  const pairs = [];
+  for (const snippet of snippets) {
+    let nearest = null;
+    let best = Number.POSITIVE_INFINITY;
+    for (const citation of citations) {
+      const distance = Math.abs(citation.index - snippet.index);
+      if (distance < best) {
+        best = distance;
+        nearest = citation;
+      }
+    }
+    if (nearest !== null && samePath(nearest.file, file)) pairs.push({ snippet, citation: nearest });
+  }
+  if (pairs.length === 0) return { status: 'skipped' };
+  let moved = null;
+  for (const pair of pairs) {
+    const occurrences = locateSnippetLines(content, pair.snippet.value);
+    if (occurrences.length === 0) continue;
+    for (const occurrence of occurrences) {
+      // Still inside the cited range: the current line is valid.
+      if (occurrence.start <= pair.citation.end && occurrence.end >= pair.citation.start) {
+        return { status: 'ok' };
+      }
+      const offset = Math.max(0, line - pair.citation.start);
+      const span = Math.max(0, occurrence.end - occurrence.start);
+      const target = occurrence.start + Math.min(offset, span);
+      const distance = Math.abs(target - line);
+      if (moved === null || distance < moved.distance) moved = { distance, occurrence, target, pair };
+    }
+  }
+  if (moved === null) return { status: 'missing' };
+  const occurrence = moved.occurrence;
+  const range = occurrence.end > occurrence.start ? `${occurrence.start}-${occurrence.end}` : String(occurrence.start);
+  const replacement = `${moved.pair.citation.file}:${range}`;
+  const problem = typeof finding.problem === 'string'
+    ? `${finding.problem.slice(0, moved.pair.citation.index)}${replacement}${finding.problem.slice(moved.pair.citation.index + moved.pair.citation.length)}`
+    : finding.problem;
+  return { status: 'moved', line: moved.target, problem };
+}
+
+/** 结论前复核：file finding 的 block 必须点名自己的文件、行号被引用范围覆盖，并贴有代码片段。 */
+export function blockEvidenceProblem(finding) {
+  if (finding?.severity !== 'block' || finding.file === '') return null;
+  const { citations, snippets } = evidencePartsOf(finding.problem);
+  const cites = citations.filter((citation) => samePath(citation.file, finding.file));
+  if (cites.length === 0) {
+    return `必须在 problem 里写「${finding.file}${finding.line > 0 ? `:${finding.line}` : ''}」`;
+  }
+  const line = Number.isInteger(finding.line) && finding.line > 0 ? finding.line : 0;
+  if (line > 0 && !cites.some((citation) => citationCovers(citation, line))) {
+    return `引用行范围没有覆盖 finding 行号 ${finding.file}:${line}`;
+  }
+  if (snippets.length === 0) return '必须用反引号贴出该文件里真实存在的代码片段';
+  return null;
+}
+
+/** 撞上已否决墓碑：同 id，或同文件同 problem（规范化后）。 */
+export function dismissedCollision(finding, dismissed) {
+  return (Array.isArray(dismissed) ? dismissed : []).find((item) => {
+    if (item === null || typeof item !== 'object') return false;
+    if (item.id === finding?.id) return true;
+    const left = String(item.file ?? '');
+    const right = String(finding?.file ?? '');
+    if (left !== right) return false;
+    return normalizeProblem(item.problem) === normalizeProblem(finding?.problem);
+  });
 }
 
 /** Stable content id: same file + same normalized problem -> same id. */

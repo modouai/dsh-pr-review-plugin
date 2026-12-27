@@ -401,6 +401,18 @@ pnpm test    # chunk contract + stamp check + unit tests
 pnpm stamp   # rewrite the entry's chunk stamp after editing a chunk, then commit client.js
 ```
 
+### Benchmark and replay
+
+`benchmark.js` computes quality proxy metrics from local review caches or sanitized fixtures (finding precision proxy, coverage, failure rate, resolution rate, re-reported dismissed findings, average duration) and compares two runs:
+
+```sh
+node scripts/benchmark.js summarize [~/.dsh/pr-review/<slug>.json ...]
+node scripts/benchmark.js extract [cache.json ...] --out fixture.json   # sanitized fixture (drops repo/PR prose, redacts URLs and emails)
+node scripts/benchmark.js compare baseline.json candidate.json          # metric comparison table
+```
+
+Without file arguments, `summarize` / `extract` read every cache under `~/.dsh/pr-review/`; `benchmarks/sample-fixture.json` shows the fixture shape. Metric definitions live at the top of `benchmark.js`: `precisionProxy` uses human dismissed tombstones as negatives against current findings, so it is a proxy rather than labelled ground truth.
+
 ## License
 
 [MIT](LICENSE)
