@@ -38,11 +38,13 @@ import { loadPrompt } from './prompts.js';
 import { createReviewRunner } from './review-runner.js';
 import {
   allPublished,
+  blockEvidenceProblem,
   citationCovers,
   conclusionViewOf,
   coverageOf,
   currentFeedback,
   deltaOf,
+  dismissedCollision,
   evidencePartsOf,
   fileVerdictsOf,
   findingId,
@@ -51,6 +53,7 @@ import {
   matchFindings,
   ModelError,
   normalizeProblem,
+  reanchorFinding,
   resolveEntries,
   samePath,
   snippetInLines,
@@ -1449,6 +1452,80 @@ export function apply(ctx, config) {
     if (problem !== null) throw toolError(TOOL_ERROR.invalidArgs, `block finding 证据不足：${problem}`);
   }
 
+  /**
+   * 结论前复核（发布前也会再跑一次）：
+   * - block finding 的「路径:行 + 反引号代码片段」按当前 head 内容重锚：片段飘移就修正行号
+   *   与引用，引用的代码在当前 head 找不到则拒绝（陈旧证据不能进结论）。散文里的反引号
+   *   标识符与非 block finding 不参与重锚。
+   * - 撞上已否决 dismissed 墓碑的 finding 拒绝。
+   * - 审查 Agent 写的 block 必须满足证据格式（点名文件、行号被引用覆盖、有反引号片段）。
+   * 文件内容取不到时跳过重锚（与写回证据门一致，不靠网络失败阻断）。
+   */
+  async function verifyFindingsForConclusion(record, findings, { strictEvidence = false } = {}) {
+    const updated = [];
+    const moved = [];
+    const problems = [];
+    for (const finding of Array.isArray(findings) ? findings : []) {
+      let next = finding;
+      if (finding !== null && typeof finding === 'object' && finding.severity === 'block'
+        && finding.file !== '' && Number.isInteger(finding.line) && finding.line > 0) {
+        const parts = evidencePartsOf(finding.problem);
+        const hasFileEvidence = parts.snippets.length > 0
+          && parts.citations.some((citation) => samePath(citation.file, finding.file));
+        if (hasFileEvidence) {
+          let content = '';
+          try {
+            const cached = record.fileContents?.get?.(finding.file);
+            content = typeof cached?.content === 'string'
+              ? cached.content
+              : ((await ensureFileContent(record, finding.file))?.content ?? '');
+          } catch {
+            content = '';
+          }
+          const anchor = reanchorFinding(finding, content);
+          if (anchor.status === 'moved') {
+            next = {
+              ...finding,
+              line: anchor.line,
+              ...(typeof anchor.problem === 'string' ? { problem: anchor.problem } : {}),
+            };
+            moved.push({ id: finding.id, from: finding.line, to: anchor.line });
+          } else if (anchor.status === 'missing') {
+            problems.push({
+              id: finding.id,
+              severity: finding.severity,
+              reason: '引用的代码片段在当前 head 找不到：请用 review_get_file 重读后更新证据，或删除该 finding',
+            });
+          }
+        }
+      }
+      const collision = dismissedCollision(next, record.dismissed);
+      if (collision !== undefined) {
+        problems.push({
+          id: next.id,
+          severity: next.severity,
+          reason: `与已否决的 finding（${collision.id ?? 'dismissed'}）重复`,
+        });
+      }
+      if (strictEvidence && next?.severity === 'block') {
+        const evidenceProblem = blockEvidenceProblem(next);
+        if (evidenceProblem !== null) {
+          problems.push({ id: next.id, severity: next.severity, reason: `证据不足：${evidenceProblem}` });
+        }
+      }
+      updated.push(next);
+    }
+    return { findings: updated, moved, problems };
+  }
+
+  function conclusionVerificationError(problems) {
+    return [
+      '结论前复核未通过：',
+      ...problems.map((item) => `- ${item.id} [${item.severity}] ${item.reason}`),
+      '请修正证据 / 行号 / severity 或删除这些 finding 后重试；未通过复核的 block 不能进入结论。',
+    ].join('\n');
+  }
+
   /** Pull states (lower-cased) that mean the pull request is no longer open. */
   const CLOSED_PULL_STATES = new Set(['closed', 'merged', 'declined', 'rejected', 'cancelled', 'canceled']);
 
@@ -2816,6 +2893,14 @@ export function apply(ctx, config) {
     if (record.run?.analyze !== false && coverage.unanalyzed.length > 0) {
       throw new HarnessError('审查未完成：仍有未分析文件', 'incomplete-review');
     }
+    const anchorCheck = await verifyFindingsForConclusion(record, snapshot.findings);
+    if (anchorCheck.problems.length > 0) {
+      const detail = anchorCheck.problems.map((item) => `${item.id}（${item.reason}）`).join('；');
+      throw new HarnessError(`发布前复核未通过：${detail}`, 'stale-evidence');
+    }
+    if (anchorCheck.moved.length > 0) {
+      throw new HarnessError('finding 引用的代码行号在当前 head 已变化：请重新生成结论或重新冻结后再发布', 'stale-evidence');
+    }
     const view = conclusionViewOf(snapshot.conclusion, snapshot.findings, snapshot.report.order);
     const includeIds = Array.isArray(options.includeIds) ? options.includeIds : null;
     const nonHidden = view.all.filter((entry) => entry.hidden !== true);
@@ -3006,10 +3091,20 @@ export function apply(ctx, config) {
         sendError(res, 404, 'not-found', 'review not found');
         return;
       }
+      const verification = await verifyFindingsForConclusion(record, record.findings);
+      if (verification.problems.length > 0) {
+        sendError(res, 400, 'stale-evidence', conclusionVerificationError(verification.problems));
+        return;
+      }
+      const now = Date.now();
+      // Commit the re-anchored lines only after verification passed.
+      if (verification.moved.length > 0) {
+        record.findings = verification.findings;
+        record.findingsUpdatedAt = now;
+      }
       pruneConclusionEntries(record);
       const round = currentRoundEntry(record);
       const previous = round.snapshots[round.snapshots.length - 1] ?? null;
-      const now = Date.now();
       const snapshot = freezeSnapshot({
         findings: record.findings,
         report: record.report,
@@ -4335,9 +4430,23 @@ export function apply(ctx, config) {
               }
             }
           }
+          const verification = await verifyFindingsForConclusion(record, record.findings, {
+            strictEvidence: isReviewRunnerAgent(record, exec.agent),
+          });
+          // Re-check the optimistic lock after the async content fetches: a concurrent writer
+          // may have bumped the revision while we awaited.
+          assertToolRevision(record, args.revision);
+          if (verification.problems.length > 0) {
+            throw toolError(TOOL_ERROR.invalidArgs, conclusionVerificationError(verification.problems));
+          }
           const conclusion = { ...next, entries };
           const round = currentRoundEntry(record);
           const now = Date.now();
+          // Commit the re-anchored lines only after every validation passed.
+          if (verification.moved.length > 0) {
+            record.findings = verification.findings;
+            record.findingsUpdatedAt = now;
+          }
           const snapshot = freezeSnapshot({
             findings: record.findings,
             report: record.report,

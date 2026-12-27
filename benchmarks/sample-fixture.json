@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "cases": [
+    {
+      "id": "sample-1",
+      "status": "done",
+      "round": 1,
+      "filesTotal": 2,
+      "filesAnalyzed": 2,
+      "durationMs": 120000,
+      "findings": [
+        {
+          "id": "f-1",
+          "file": "src/a.ts",
+          "line": 10,
+          "severity": "block",
+          "problem": "src/a.ts:10 的 `eval(input)` 会让外部输入执行任意代码",
+          "fix": "改用 JSON.parse"
+        },
+        {
+          "id": "f-2",
+          "file": "src/b.ts",
+          "line": 4,
+          "severity": "suggest",
+          "problem": "变量命名不清晰",
+          "fix": "按用途改名"
+        }
+      ],
+      "dismissed": [
+        {
+          "id": "f-old",
+          "file": "src/a.ts",
+          "line": 8,
+          "severity": "suggest",
+          "problem": "旧建议",
+          "fix": ""
+        }
+      ],
+      "rounds": [
+        {
+          "round": 1,
+          "headSha": "sample",
+          "startedAt": 0,
+          "finishedAt": 120000,
+          "resolutions": []
+        }
+      ]
+    }
+  ]
+}

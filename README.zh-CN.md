@@ -401,6 +401,18 @@ pnpm test    # 区域 chunk 契约 + 戳校验 + 单元测试
 pnpm stamp   # 改动 chunk 后重写入口里的戳，然后提交 client.js
 ```
 
+### 基准与回放
+
+`benchmark.js` 从本地审查缓存或脱敏 fixture 计算质量代理指标（finding 精确率代理、覆盖率、失败率、已修复判定率、重复上报已否决、平均耗时），并对比两组结果：
+
+```sh
+node scripts/benchmark.js summarize [~/.dsh/pr-review/<slug>.json ...]
+node scripts/benchmark.js extract [cache.json ...] --out fixture.json   # 脱敏导出 fixture（去掉仓库/PR 文案，URL 与邮箱替换为占位符）
+node scripts/benchmark.js compare baseline.json candidate.json          # 输出指标对比表
+```
+
+不传文件时 `summarize` / `extract` 读取 `~/.dsh/pr-review/` 下的全部缓存；`benchmarks/sample-fixture.json` 是 fixture 形状示例。指标口径见 `benchmark.js` 顶部注释：`precisionProxy` 以人工 dismissed 墓碑为负例、当前 findings 为未决样本，是代理指标而非标注真值。
+
 ## License
 
 [MIT](LICENSE)
