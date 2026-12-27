@@ -12,10 +12,12 @@ import { fileURLToPath } from 'node:url';
 import {
   FRAGMENT_NAMES,
   PROMPT_NAMES,
+  RULE_PACK_NAMES,
   fragment,
   loadPrompt,
   renderPrompt,
   renderTemplate,
+  rulePack,
 } from '../prompts.js';
 
 function markdownFiles(dir) {
@@ -31,6 +33,7 @@ function markdownFiles(dir) {
 test('prompts: every prompt and fragment file loads and is non-empty', () => {
   for (const name of PROMPT_NAMES) assert.notEqual(loadPrompt(name).trim(), '', name);
   for (const name of FRAGMENT_NAMES) assert.notEqual(fragment(name).trim(), '', name);
+  for (const name of RULE_PACK_NAMES) assert.notEqual(rulePack(name).trim(), '', name);
 });
 
 test('prompts: the review framework and data guide describe id-based findings', () => {
@@ -96,16 +99,22 @@ test('prompts: every Markdown file on disk is covered by the test lists', () => 
     .filter((file) => file.startsWith('fragments/'))
     .map((file) => file.slice('fragments/'.length, -3))
     .sort();
+  const rules = files
+    .filter((file) => file.startsWith('rules/'))
+    .map((file) => file.slice('rules/'.length, -3))
+    .sort();
   const stray = files
-    .filter((file) => file.includes('/') && !file.startsWith('fragments/'))
+    .filter((file) => file.includes('/') && !file.startsWith('fragments/') && !file.startsWith('rules/'))
     .sort();
   assert.deepEqual(top, [...PROMPT_NAMES].sort());
   assert.deepEqual(fragments, [...FRAGMENT_NAMES].sort());
+  assert.deepEqual(rules, [...RULE_PACK_NAMES].sort());
   assert.deepEqual(stray, []);
 });
 
-test('prompts: package files ship prompts.js and the Markdown tree', () => {
+test('prompts: package files ship prompts.js, rules.js and the Markdown tree', () => {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   assert.ok(pkg.files.includes('prompts.js'));
+  assert.ok(pkg.files.includes('rules.js'));
   assert.ok(pkg.files.includes('prompts/**/*.md'));
 });

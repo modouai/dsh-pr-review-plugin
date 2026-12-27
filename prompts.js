@@ -36,6 +36,9 @@ export const FRAGMENT_NAMES = [
   'chat-file-contract', 'chat-overview-contract',
 ];
 
+/** Path-matched rule pack stems; `go` loads `prompts/rules/go.md`. */
+export const RULE_PACK_NAMES = ['default', 'go', 'js-ts', 'json', 'workflow'];
+
 /** Load one task/system prompt by file stem (`report` → `prompts/report.md`). */
 export function loadPrompt(name) {
   return read(`./prompts/${name}.md`);
@@ -46,9 +49,15 @@ export function fragment(name) {
   return read(`./prompts/fragments/${name}.md`);
 }
 
+/** Load one path-matched rule pack by stem (`go` → `prompts/rules/go.md`). */
+export function rulePack(name) {
+  return read(`./prompts/rules/${name}.md`);
+}
+
 // Read every shipped file now so a missing one fails at import time.
 for (const name of PROMPT_NAMES) loadPrompt(name);
 for (const name of FRAGMENT_NAMES) fragment(name);
+for (const name of RULE_PACK_NAMES) rulePack(name);
 
 const PLACEHOLDER = /\{\{([A-Za-z][A-Za-z0-9_]*)\}\}/g;
 

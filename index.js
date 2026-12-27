@@ -18,7 +18,7 @@ import { execFile } from 'node:child_process';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { mkdir, mkdtemp, lstat, readFile, readdir, realpath, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, lstat, readFile, readdir, realpath, rename, rm, rmdir, unlink, utimes, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -95,8 +95,14 @@ const REVIEW_WORKTREE_PREFIX = 'dsh-pr-review-head-';
 /** Sidecar next to a temporary PR head worktree, recording its owning host process. */
 const REVIEW_WORKTREE_LOCK_SUFFIX = '.lock';
 
-/** Idle time before startup sweeps a markerless (pre-sidecar) worktree as orphaned. */
-const ORPHAN_WORKTREE_AGE_MS = 10 * 60 * 1000;
+/** Heartbeat interval that keeps a live worktree's sidecar lock fresh. */
+const WORKTREE_LOCK_HEARTBEAT_MS = 30 * 1000;
+
+/** A sidecar lock whose heartbeat is older than this is treated as orphaned even if its pid is alive. */
+const WORKTREE_LOCK_STALE_MS = 10 * 60 * 1000;
+
+/** How long a confirmed-open PR beyond the list cap is trusted before re-querying its detail. */
+const OPEN_DETAIL_RECHECK_MS = 5 * 60 * 1000;
 
 /** Whether cwd is one of this plugin's temporary PR head worktrees. */
 async function isReviewWorktreeCwd(cwd) {
@@ -133,9 +139,9 @@ const DEFAULTS = {
   pollSeconds: 60,
   autoReview: true,
   autoAnalyze: true,
-  // Above this many changed files a round skips per-file analysis and writes only the
-  // report and conclusion (0 disables the automatic skip).
-  autoAnalyzeMaxFiles: 100,
+  // Per-file analysis is issued in batches of this many changed files (0 = skip per-file
+  // analysis and write only the report and conclusion).
+  autoAnalyzeMaxFiles: 25,
   provider: '',
   model: '',
   reasoningEffort: 'off',
@@ -1480,23 +1486,43 @@ export function apply(ctx, config) {
     }
   }
 
+  /** Whether a detail failure means the PR itself is permanently gone (404/410/NOT_FOUND). */
+  function pullMissingFromError(error) {
+    if (error?.code === 'NOT_FOUND') return true;
+    const message = error instanceof Error ? error.message : String(error ?? '');
+    return /HTTP (?:404|410)\b/.test(message);
+  }
+
   /**
    * Remove review records whose PR is no longer open. A PR missing from the open list is
-   * confirmed with its detail endpoint first: open PRs beyond the list cap survive, and a
-   * failed detail check keeps the record for the next poll.
+   * confirmed with its detail endpoint first: open PRs beyond the list cap survive (and are
+   * not re-queried until OPEN_DETAIL_RECHECK_MS passes), permanent 404/410 deletes the
+   * record, and a transient detail failure keeps it for the next poll. `isCurrent` fences
+   * stale polls after a bucket identity reset or retirement.
    */
-  async function dropClosedReviews(client, openNumbers) {
-    const candidates = [...state.reviews.values()].filter((record) => !openNumbers.has(record.number));
+  async function dropClosedReviews(client, openNumbers, isCurrent) {
+    const now = Date.now();
+    const candidates = [...state.reviews.values()].filter((record) => !openNumbers.has(record.number)
+      && now - (Number.isFinite(record.openDetailAt) ? record.openDetailAt : 0) >= OPEN_DETAIL_RECHECK_MS);
     for (const record of candidates) {
+      if (!isCurrent()) return;
       let detail;
       try {
         detail = await client.pullDetail(record.number);
-      } catch {
+      } catch (error) {
+        if (!isCurrent()) return;
+        if (!pullMissingFromError(error)) continue;
+        deleteReviewRecord(record);
+        console.log(`[pr-review] PR #${record.number} 已不存在，删除审查记录`);
         continue;
       }
-      if (!pullIsClosed(detail)) continue;
-      deleteReviewRecord(record);
-      console.log(`[pr-review] PR #${record.number} 已关闭或合并，删除审查记录`);
+      if (!isCurrent()) return;
+      if (pullIsClosed(detail)) {
+        deleteReviewRecord(record);
+        console.log(`[pr-review] PR #${record.number} 已关闭或合并，删除审查记录`);
+        continue;
+      }
+      record.openDetailAt = Date.now();
     }
   }
 
@@ -1540,9 +1566,12 @@ export function apply(ctx, config) {
       const fetched = await client.listOpenPulls();
       if (bucket.retired === true || (bucket.refreshGeneration ?? 0) !== generation) return;
       const prs = fetched.slice(0, MAX_LISTED_PRS);
+      const prsTruncated = fetched.length > MAX_LISTED_PRS;
+      const isCurrent = () => bucket.retired !== true && (bucket.refreshGeneration ?? 0) === generation;
+      await dropClosedReviews(client, new Set(prs.map((pr) => pr.number)), isCurrent);
+      if (!isCurrent()) return;
       state.prs = prs;
-      state.prsTruncated = fetched.length > MAX_LISTED_PRS;
-      await dropClosedReviews(client, new Set(prs.map((pr) => pr.number)));
+      state.prsTruncated = prsTruncated;
       state.lastPollAt = Date.now();
       state.lastPollError = null;
       if (currentSettings().autoReview !== false) {
@@ -1861,9 +1890,11 @@ export function apply(ctx, config) {
 
   /**
    * Startup sweep for PR head worktrees left behind by a crashed or killed host process.
-   * Worktrees owned by a live host (via the sidecar lock) are kept; markerless legacy
-   * directories are only swept after ORPHAN_WORKTREE_AGE_MS of idleness so another
-   * running host using an older build is not disturbed.
+   * Only worktrees with a valid sidecar lock are swept: same-pid locks not owned by this
+   * instance are stale, dead pids are stale, and a live pid whose lock heartbeat is older
+   * than WORKTREE_LOCK_STALE_MS is stale (guards pid reuse and container PID 1). Markerless
+   * directories from older builds are left alone: there is no reliable way to tell a live
+   * long-running review from an orphan.
    */
   async function sweepOrphanReviewWorktrees() {
     let entries;
@@ -1885,26 +1916,24 @@ export function apply(ctx, config) {
         continue;
       }
       if (activeWorktreeDirs.has(full)) continue;
+      const lockPath = `${full}${REVIEW_WORKTREE_LOCK_SUFFIX}`;
       let lock = null;
+      let lockStat = null;
       try {
-        lock = JSON.parse(await readFile(`${full}${REVIEW_WORKTREE_LOCK_SUFFIX}`, 'utf8'));
+        lock = JSON.parse(await readFile(lockPath, 'utf8'));
+        lockStat = await lstat(lockPath);
       } catch {
-        lock = null;
+        continue;
       }
-      if (lock !== null) {
-        if (processAlive(lock?.pid)) continue;
-      } else {
-        let stat;
-        try {
-          stat = await lstat(full);
-        } catch {
-          continue;
-        }
-        if (Date.now() - stat.mtimeMs < ORPHAN_WORKTREE_AGE_MS) continue;
-      }
-      let workspace = typeof lock?.workspace === 'string' ? lock.workspace : '';
+      // A lock without a dependency list cannot be removed safely (Windows junctions).
+      if (lock === null || typeof lock !== 'object' || !Array.isArray(lock.linked)) continue;
+      const ownerAlive = lock.pid === process.pid
+        ? false
+        : processAlive(lock.pid) && lockStat !== null && Date.now() - lockStat.mtimeMs < WORKTREE_LOCK_STALE_MS;
+      if (ownerAlive) continue;
+      let workspace = typeof lock.workspace === 'string' ? lock.workspace : '';
       if (workspace === '') workspace = await workspaceOfWorktree(full);
-      await removeOrphanWorktree(full, workspace, lock?.linked);
+      await removeOrphanWorktree(full, workspace, lock.linked);
       console.log(`[pr-review] 已清理遗留的 PR head 临时工作区 ${entry.name}`);
     }
   }
@@ -1953,12 +1982,18 @@ export function apply(ctx, config) {
       console.warn(`[pr-review] 主工作区没有可复用的依赖目录；PR #${record.number} 的 review_run_tests 会报环境不可用`);
     }
     activeWorktreeDirs.add(dir);
+    let lockHeartbeat = null;
     try {
       await writeFile(
         `${dir}${REVIEW_WORKTREE_LOCK_SUFFIX}`,
         JSON.stringify({ pid: process.pid, workspace, linked }),
         'utf8',
       );
+      lockHeartbeat = setInterval(() => {
+        const now = new Date();
+        void utimes(`${dir}${REVIEW_WORKTREE_LOCK_SUFFIX}`, now, now).catch(() => {});
+      }, WORKTREE_LOCK_HEARTBEAT_MS);
+      lockHeartbeat.unref?.();
     } catch (error) {
       // 锁文件只服务于崩溃后的孤儿清理，写失败不阻塞审查。
       console.warn(`[pr-review] 写入 PR #${record.number} 的 head 工作区锁文件失败`, error);
@@ -1992,6 +2027,7 @@ export function apply(ctx, config) {
           console.warn(`[pr-review] 清理 PR #${record.number} 的 head worktree 目录失败`, error);
         });
         activeWorktreeDirs.delete(dir);
+        if (lockHeartbeat !== null) clearInterval(lockHeartbeat);
         await rm(`${dir}${REVIEW_WORKTREE_LOCK_SUFFIX}`, { force: true }).catch(() => {});
       },
     };
@@ -2163,10 +2199,11 @@ export function apply(ctx, config) {
     const maxAnalyzeFiles = Number.isFinite(rawMaxAnalyzeFiles) && rawMaxAnalyzeFiles >= 0
       ? Math.floor(rawMaxAnalyzeFiles)
       : DEFAULTS.autoAnalyzeMaxFiles;
-    const skippedForSize = analyzeSetting && maxAnalyzeFiles > 0 && fileCount > maxAnalyzeFiles;
-    const analyze = analyzeSetting && !skippedForSize;
-    const analyzeNote = skippedForSize
-      ? `本轮变更文件共 ${fileCount} 个，超过自动逐文件分析上限 ${maxAnalyzeFiles} 个（autoAnalyzeMaxFiles），已自动跳过逐文件分析：只写总体报告与结论，不需要调用 review_update_analysis。`
+    // autoAnalyzeMaxFiles is the per-batch size; 0 explicitly skips per-file analysis.
+    const skippedForConfig = analyzeSetting && maxAnalyzeFiles === 0;
+    const analyze = analyzeSetting && !skippedForConfig;
+    const analyzeNote = skippedForConfig
+      ? `本轮变更文件共 ${fileCount} 个，但 autoAnalyzeMaxFiles=0 已关闭逐文件分析：只写总体报告与结论，不需要调用 review_update_analysis。`
       : '';
     let carriedFiles = [];
     if (analyze) {
@@ -2204,7 +2241,8 @@ export function apply(ctx, config) {
             },
             analyze,
             analyzeNote,
-            analysisSkipped: skippedForSize ? 'autoAnalyzeMaxFiles' : null,
+            analysisSkipped: skippedForConfig ? 'autoAnalyzeMaxFiles' : null,
+            analyzeBatchSize: analyze ? maxAnalyzeFiles : null,
             carriedFiles,
             onChange: () => scheduleSave(),
           });
@@ -2773,8 +2811,8 @@ export function apply(ctx, config) {
       throw new HarnessError('结论已过期：请重新冻结后再发布', 'stale-conclusion');
     }
     const coverage = coverageOf(record.analyses, record.files);
-    // A round that intentionally skipped per-file analysis (autoAnalyze off, or a large PR
-    // over autoAnalyzeMaxFiles) publishes on report + conclusion; normal rounds keep the gate.
+    // A round that intentionally skipped per-file analysis (autoAnalyze off, or
+    // autoAnalyzeMaxFiles=0) publishes on report + conclusion; normal rounds keep the gate.
     if (record.run?.analyze !== false && coverage.unanalyzed.length > 0) {
       throw new HarnessError('审查未完成：仍有未分析文件', 'incomplete-review');
     }
