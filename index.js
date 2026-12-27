@@ -18,7 +18,7 @@ import { execFile } from 'node:child_process';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { mkdir, mkdtemp, lstat, readFile, realpath, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, lstat, readFile, readdir, realpath, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -91,6 +91,12 @@ const PREFIX = '/pr-review-api';
 
 /** mkdtemp prefix of the temporary PR head worktrees; removed when the review run ends. */
 const REVIEW_WORKTREE_PREFIX = 'dsh-pr-review-head-';
+
+/** Sidecar next to a temporary PR head worktree, recording its owning host process. */
+const REVIEW_WORKTREE_LOCK_SUFFIX = '.lock';
+
+/** Idle time before startup sweeps a markerless (pre-sidecar) worktree as orphaned. */
+const ORPHAN_WORKTREE_AGE_MS = 10 * 60 * 1000;
 
 /** Whether cwd is one of this plugin's temporary PR head worktrees. */
 async function isReviewWorktreeCwd(cwd) {
@@ -1437,6 +1443,63 @@ export function apply(ctx, config) {
     if (problem !== null) throw toolError(TOOL_ERROR.invalidArgs, `block finding 证据不足：${problem}`);
   }
 
+  /** Pull states (lower-cased) that mean the pull request is no longer open. */
+  const CLOSED_PULL_STATES = new Set(['closed', 'merged', 'declined', 'rejected', 'cancelled', 'canceled']);
+
+  function pullIsClosed(pull) {
+    if (pull === null || pull === undefined || typeof pull !== 'object') return false;
+    if (pull.merged === true) return true;
+    const state = typeof pull.state === 'string' ? pull.state.trim().toLowerCase() : '';
+    return CLOSED_PULL_STATES.has(state);
+  }
+
+  /** Drop every host-side reference this session has to a deleted review. */
+  function releaseRecordBindings(record) {
+    const repoKey = record.repoKey ?? state.repoKey;
+    for (const [sessionId, binding] of agentReviewBinding) {
+      if (binding?.repoKey === repoKey && binding?.number === record.number) agentReviewBinding.delete(sessionId);
+    }
+    for (const [sessionId, binding] of activeReviewBySession) {
+      if (binding?.repoKey === repoKey && binding?.number === record.number) activeReviewBySession.delete(sessionId);
+    }
+  }
+
+  /** Delete one review record entirely; a running round is fenced and cancelled. */
+  function deleteReviewRecord(record) {
+    record.reviewGeneration = (record.reviewGeneration ?? 0) + 1;
+    const runKey = runKeyFor(record);
+    const runner = agentRuns.get(runKey);
+    if (agentRuns.get(runKey) === runner) agentRuns.delete(runKey);
+    state.reviews.delete(record.number);
+    releaseRecordBindings(record);
+    scheduleSave();
+    if (runner !== undefined) {
+      void runner.cancel().catch((error) => {
+        console.warn(`[pr-review] 取消已关闭 PR #${record.number} 的审查失败`, error);
+      });
+    }
+  }
+
+  /**
+   * Remove review records whose PR is no longer open. A PR missing from the open list is
+   * confirmed with its detail endpoint first: open PRs beyond the list cap survive, and a
+   * failed detail check keeps the record for the next poll.
+   */
+  async function dropClosedReviews(client, openNumbers) {
+    const candidates = [...state.reviews.values()].filter((record) => !openNumbers.has(record.number));
+    for (const record of candidates) {
+      let detail;
+      try {
+        detail = await client.pullDetail(record.number);
+      } catch {
+        continue;
+      }
+      if (!pullIsClosed(detail)) continue;
+      deleteReviewRecord(record);
+      console.log(`[pr-review] PR #${record.number} 已关闭或合并，删除审查记录`);
+    }
+  }
+
   function pruneReviews() {
     if (state.reviews.size <= MAX_REVIEWS) return;
     const candidates = [...state.reviews.entries()]
@@ -1479,6 +1542,7 @@ export function apply(ctx, config) {
       const prs = fetched.slice(0, MAX_LISTED_PRS);
       state.prs = prs;
       state.prsTruncated = fetched.length > MAX_LISTED_PRS;
+      await dropClosedReviews(client, new Set(prs.map((pr) => pr.number)));
       state.lastPollAt = Date.now();
       state.lastPollError = null;
       if (currentSettings().autoReview !== false) {
@@ -1738,6 +1802,113 @@ export function apply(ctx, config) {
     return { ok: false, detail };
   }
 
+  /** Temporary PR head worktrees this process currently owns. */
+  const activeWorktreeDirs = new Set();
+
+  /** Whether a process with this pid is still alive. */
+  function processAlive(pid) {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      return error?.code === 'EPERM';
+    }
+  }
+
+  /** Workspace path derived from a worktree's `.git` file; '' when it cannot be derived. */
+  async function workspaceOfWorktree(dir) {
+    try {
+      const text = await readFile(path.join(dir, '.git'), 'utf8');
+      const match = /^gitdir:\s*(.+)\s*$/m.exec(text);
+      if (match === null) return '';
+      let gitDir = path.resolve(dir, match[1].trim());
+      const parent = path.dirname(gitDir);
+      if (path.basename(parent) === 'worktrees') gitDir = path.dirname(parent);
+      return path.basename(gitDir) === '.git' ? path.dirname(gitDir) : '';
+    } catch {
+      return '';
+    }
+  }
+
+  /** Remove one orphaned PR head worktree, its dependency links and its git registration. */
+  async function removeOrphanWorktree(dir, workspace, linked) {
+    // 先摘软链再删目录：只删链接本身，绝不跟随到主工作区的依赖树。
+    for (const rel of Array.isArray(linked) ? linked : []) {
+      if (typeof rel !== 'string' || rel === '') continue;
+      const linkPath = path.join(dir, rel);
+      try {
+        const stat = await lstat(linkPath);
+        if (!stat.isSymbolicLink()) continue;
+        await unlink(linkPath).catch(() => rmdir(linkPath).catch(() => {}));
+      } catch {
+        // 链接已不在（或目录已被清理）。
+      }
+    }
+    if (workspace !== '') {
+      try {
+        await runGitLong(workspace, ['worktree', 'remove', '--force', dir]);
+      } catch {
+        // Fall through to rm + prune.
+      }
+    }
+    await rm(dir, { recursive: true, force: true }).catch((error) => {
+      console.warn('[pr-review] 清理遗留的 PR head 临时工作区失败', error);
+    });
+    if (workspace !== '') await runGitLong(workspace, ['worktree', 'prune']);
+    await rm(`${dir}${REVIEW_WORKTREE_LOCK_SUFFIX}`, { force: true }).catch(() => {});
+  }
+
+  /**
+   * Startup sweep for PR head worktrees left behind by a crashed or killed host process.
+   * Worktrees owned by a live host (via the sidecar lock) are kept; markerless legacy
+   * directories are only swept after ORPHAN_WORKTREE_AGE_MS of idleness so another
+   * running host using an older build is not disturbed.
+   */
+  async function sweepOrphanReviewWorktrees() {
+    let entries;
+    try {
+      entries = await readdir(tmpdir(), { withFileTypes: true });
+    } catch {
+      return;
+    }
+    const dirNames = new Set(entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name));
+    for (const entry of entries) {
+      if (!entry.name.startsWith(REVIEW_WORKTREE_PREFIX)) continue;
+      const full = path.join(tmpdir(), entry.name);
+      if (!entry.isDirectory()) {
+        // A sidecar whose directory is already gone.
+        if (entry.name.endsWith(REVIEW_WORKTREE_LOCK_SUFFIX)
+          && !dirNames.has(entry.name.slice(0, -REVIEW_WORKTREE_LOCK_SUFFIX.length))) {
+          await rm(full, { force: true }).catch(() => {});
+        }
+        continue;
+      }
+      if (activeWorktreeDirs.has(full)) continue;
+      let lock = null;
+      try {
+        lock = JSON.parse(await readFile(`${full}${REVIEW_WORKTREE_LOCK_SUFFIX}`, 'utf8'));
+      } catch {
+        lock = null;
+      }
+      if (lock !== null) {
+        if (processAlive(lock?.pid)) continue;
+      } else {
+        let stat;
+        try {
+          stat = await lstat(full);
+        } catch {
+          continue;
+        }
+        if (Date.now() - stat.mtimeMs < ORPHAN_WORKTREE_AGE_MS) continue;
+      }
+      let workspace = typeof lock?.workspace === 'string' ? lock.workspace : '';
+      if (workspace === '') workspace = await workspaceOfWorktree(full);
+      await removeOrphanWorktree(full, workspace, lock?.linked);
+      console.log(`[pr-review] 已清理遗留的 PR head 临时工作区 ${entry.name}`);
+    }
+  }
+
   /**
    * A detached worktree at the PR head, so the review agent's native read/grep see the same
    * tree as review_get_file/review_get_diff. Without it the agent reads the local checkout,
@@ -1781,6 +1952,17 @@ export function apply(ctx, config) {
     if (linked.length === 0) {
       console.warn(`[pr-review] 主工作区没有可复用的依赖目录；PR #${record.number} 的 review_run_tests 会报环境不可用`);
     }
+    activeWorktreeDirs.add(dir);
+    try {
+      await writeFile(
+        `${dir}${REVIEW_WORKTREE_LOCK_SUFFIX}`,
+        JSON.stringify({ pid: process.pid, workspace, linked }),
+        'utf8',
+      );
+    } catch (error) {
+      // 锁文件只服务于崩溃后的孤儿清理，写失败不阻塞审查。
+      console.warn(`[pr-review] 写入 PR #${record.number} 的 head 工作区锁文件失败`, error);
+    }
     return {
       cwd: dir,
       note: linked.length > 0
@@ -1809,6 +1991,8 @@ export function apply(ctx, config) {
         await rm(dir, { recursive: true, force: true }).catch((error) => {
           console.warn(`[pr-review] 清理 PR #${record.number} 的 head worktree 目录失败`, error);
         });
+        activeWorktreeDirs.delete(dir);
+        await rm(`${dir}${REVIEW_WORKTREE_LOCK_SUFFIX}`, { force: true }).catch(() => {});
       },
     };
   }
@@ -4433,6 +4617,9 @@ export function apply(ctx, config) {
 
   // ---------- lifecycle ----------
 
+  void sweepOrphanReviewWorktrees().catch((error) => {
+    console.warn('[pr-review] 启动时清理遗留 PR head 工作区失败', error);
+  });
   initialBucket.loaded = loadCache(initialBucket);
   void initialBucket.loaded.then(() => refreshPullsIn(initialBucket));
 
