@@ -2005,12 +2005,12 @@ test('polling cancels a running review and removes its worktree when the PR clos
   }
 });
 
-test('startup sweeps an orphaned legacy PR head worktree from a crashed run', async () => {
+test('startup sweep leaves a markerless legacy worktree alone', async () => {
   const workspace = await makeGitWorkspace();
-  const orphan = await mkdtemp(path.join(tmpdir(), 'dsh-pr-review-head-'));
-  await execFileAsync('git', ['-C', workspace.dir, 'worktree', 'add', '--detach', orphan, workspace.headSha]);
+  const legacy = await mkdtemp(path.join(tmpdir(), 'dsh-pr-review-head-'));
+  await execFileAsync('git', ['-C', workspace.dir, 'worktree', 'add', '--detach', legacy, workspace.headSha]);
   const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
-  await utimes(orphan, old, old);
+  await utimes(legacy, old, old);
   const plugin = await setup({
     reviews: {},
     skipLoadedCheck: true,
@@ -2021,22 +2021,13 @@ test('startup sweeps an orphaned legacy PR head worktree from a crashed run', as
     },
   });
   try {
-    let gone = false;
-    for (let attempt = 0; attempt < 200; attempt += 1) {
-      try {
-        lstatSync(orphan);
-      } catch {
-        gone = true;
-      }
-      if (gone) break;
-      await delay(10);
-    }
-    assert.equal(gone, true, 'orphan worktree directory is removed');
+    await delay(150);
+    assert.doesNotThrow(() => lstatSync(legacy), 'markerless legacy worktree is not auto-removed');
     const { stdout } = await execFileAsync('git', ['-C', workspace.dir, 'worktree', 'list', '--porcelain']);
-    assert.equal(stdout.includes('dsh-pr-review-head-'), false, 'git worktree registration is pruned');
+    assert.equal(stdout.includes('dsh-pr-review-head-'), true, 'legacy git registration is left intact');
   } finally {
     await plugin.dispose();
-    await rm(orphan, { recursive: true, force: true });
+    await rm(legacy, { recursive: true, force: true });
     await execFileAsync('git', ['-C', workspace.dir, 'worktree', 'prune']);
     await rm(workspace.dir, { recursive: true, force: true });
   }
@@ -2086,13 +2077,86 @@ test('startup sweep removes a fresh worktree whose owning process is gone', asyn
   }
 });
 
+test('startup sweep removes a stale lock owned by the current pid', async () => {
+  const workspace = await makeGitWorkspace();
+  const orphan = await mkdtemp(path.join(tmpdir(), 'dsh-pr-review-head-'));
+  await execFileAsync('git', ['-C', workspace.dir, 'worktree', 'add', '--detach', orphan, workspace.headSha]);
+  await writeFile(`${orphan}.lock`, JSON.stringify({ pid: process.pid, workspace: workspace.dir, linked: [] }), 'utf8');
+  const plugin = await setup({
+    reviews: {},
+    skipLoadedCheck: true,
+    config: { autoReview: false },
+    fetch: async (url) => {
+      if (String(url).includes('/pulls?state=open')) return jsonResponse(200, []);
+      throw new Error(`unexpected fetch in test: ${String(url)}`);
+    },
+  });
+  try {
+    let gone = false;
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      try {
+        lstatSync(orphan);
+      } catch {
+        gone = true;
+      }
+      if (gone) break;
+      await delay(10);
+    }
+    assert.equal(gone, true, 'stale same-pid worktree is removed');
+  } finally {
+    await plugin.dispose();
+    await rm(orphan, { recursive: true, force: true });
+    await rm(`${orphan}.lock`, { force: true });
+    await execFileAsync('git', ['-C', workspace.dir, 'worktree', 'prune']);
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('startup sweep removes a lock whose owner pid is alive but heartbeat is stale', async () => {
+  const workspace = await makeGitWorkspace();
+  const orphan = await mkdtemp(path.join(tmpdir(), 'dsh-pr-review-head-'));
+  await execFileAsync('git', ['-C', workspace.dir, 'worktree', 'add', '--detach', orphan, workspace.headSha]);
+  await writeFile(`${orphan}.lock`, JSON.stringify({ pid: process.ppid, workspace: workspace.dir, linked: [] }), 'utf8');
+  const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+  await utimes(orphan, old, old);
+  await utimes(`${orphan}.lock`, old, old);
+  const plugin = await setup({
+    reviews: {},
+    skipLoadedCheck: true,
+    config: { autoReview: false },
+    fetch: async (url) => {
+      if (String(url).includes('/pulls?state=open')) return jsonResponse(200, []);
+      throw new Error(`unexpected fetch in test: ${String(url)}`);
+    },
+  });
+  try {
+    let gone = false;
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      try {
+        lstatSync(orphan);
+      } catch {
+        gone = true;
+      }
+      if (gone) break;
+      await delay(10);
+    }
+    assert.equal(gone, true, 'stale-heartbeat worktree is removed');
+  } finally {
+    await plugin.dispose();
+    await rm(orphan, { recursive: true, force: true });
+    await rm(`${orphan}.lock`, { force: true });
+    await execFileAsync('git', ['-C', workspace.dir, 'worktree', 'prune']);
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
 test('startup sweep keeps a worktree owned by a live process', async () => {
   const workspace = await makeGitWorkspace();
   const dir = await mkdtemp(path.join(tmpdir(), 'dsh-pr-review-head-'));
   const stale = await mkdtemp(path.join(tmpdir(), 'dsh-pr-review-head-'));
   await execFileAsync('git', ['-C', workspace.dir, 'worktree', 'add', '--detach', dir, workspace.headSha]);
   await execFileAsync('git', ['-C', workspace.dir, 'worktree', 'add', '--detach', stale, workspace.headSha]);
-  await writeFile(`${dir}.lock`, JSON.stringify({ pid: process.pid, workspace: workspace.dir, linked: [] }), 'utf8');
+  await writeFile(`${dir}.lock`, JSON.stringify({ pid: process.ppid, workspace: workspace.dir, linked: [] }), 'utf8');
   const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
   await utimes(dir, old, old);
   await utimes(stale, old, old);
@@ -2106,19 +2170,10 @@ test('startup sweep keeps a worktree owned by a live process', async () => {
     },
   });
   try {
-    let staleGone = false;
-    for (let attempt = 0; attempt < 200; attempt += 1) {
-      try {
-        lstatSync(stale);
-      } catch {
-        staleGone = true;
-      }
-      if (staleGone) break;
-      await delay(10);
-    }
-    assert.equal(staleGone, true, 'stale sibling is swept');
+    await delay(150);
     assert.doesNotThrow(() => lstatSync(dir), 'live worktree is kept');
     assert.doesNotThrow(() => lstatSync(`${dir}.lock`), 'live lock file is kept');
+    assert.doesNotThrow(() => lstatSync(stale), 'markerless sibling is kept');
   } finally {
     await plugin.dispose();
     await rm(dir, { recursive: true, force: true });
@@ -2189,6 +2244,145 @@ test('a failed poll keeps existing review records', async () => {
     }
     assert.equal(refreshed.lastPollError, 'network down');
     assert.notEqual(await plugin.review(1), null, 'a failed list request deletes nothing');
+  } finally {
+    await plugin.dispose();
+  }
+});
+test('polling deletes a record when its PR detail is permanently missing', async () => {
+  let resolveDetail;
+  const detailSeen = new Promise((resolve) => {
+    resolveDetail = resolve;
+  });
+  const plugin = await setup({
+    reviews: { 1: legacyReview() },
+    skipLoadedCheck: true,
+    config: { autoReview: false },
+    fetch: async (url) => {
+      const target = String(url);
+      if (target.includes('/pulls?state=open')) return jsonResponse(200, []);
+      if (/\/pulls\/1(?:\?.*)?$/.test(target)) {
+        resolveDetail();
+        return textResponse(404, 'not found');
+      }
+      throw new Error(`unexpected fetch in test: ${target}`);
+    },
+  });
+  try {
+    await detailSeen;
+    let deleted = false;
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      if ((await plugin.review(1)) === null) {
+        deleted = true;
+        break;
+      }
+      await delay(10);
+    }
+    assert.equal(deleted, true, 'a permanently missing PR deletes its review record');
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('polling throttles detail checks for PRs confirmed open beyond the list cap', async () => {
+  let detailCalls = 0;
+  const plugin = await setup({
+    reviews: { 1: legacyReview() },
+    skipLoadedCheck: true,
+    config: { autoReview: false },
+    fetch: async (url) => {
+      const target = String(url);
+      if (target.includes('/pulls?state=open')) return jsonResponse(200, []);
+      if (/\/pulls\/1(?:\?.*)?$/.test(target)) {
+        detailCalls += 1;
+        return jsonResponse(200, {
+          number: 1,
+          title: 'PR 标题',
+          body: '',
+          user: { login: 'dev' },
+          state: 'open',
+          merged: false,
+          additions: 1,
+          deletions: 0,
+          changed_files: 1,
+          head: { ref: 'feature', sha: 'abc123' },
+          base: { ref: 'main', sha: 'def456' },
+          html_url: 'https://git.example/acme/demo/pulls/1',
+        });
+      }
+      throw new Error(`unexpected fetch in test: ${target}`);
+    },
+  });
+  try {
+    let list = null;
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      list = (await plugin.call('/pr-review-api/prs')).json;
+      if (list.lastPollAt > 0) break;
+      await delay(10);
+    }
+    assert.equal(detailCalls, 1, 'the initial poll confirms the PR state once');
+    await plugin.call('/pr-review-api/refresh', 'POST');
+    await plugin.call('/pr-review-api/refresh', 'POST');
+    assert.equal(detailCalls, 1, 'confirmed-open PRs are not re-queried every poll');
+    assert.notEqual(await plugin.review(1), null, 'the open PR record is kept');
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('a poll that resumes after an identity reset does not write stale state', async () => {
+  let releaseDetail;
+  let resolveDetailStarted;
+  const detailStarted = new Promise((resolve) => {
+    resolveDetailStarted = resolve;
+  });
+  let detailRequests = 0;
+  const fetchHandler = async (url) => {
+    const target = String(url);
+    if (target.includes('/pulls?state=open')) return jsonResponse(200, []);
+    if (/\/pulls\/1(?:\?.*)?$/.test(target)) {
+      detailRequests += 1;
+      if (detailRequests === 1) {
+        resolveDetailStarted();
+        await new Promise((resolve) => {
+          releaseDetail = resolve;
+        });
+      }
+      return jsonResponse(200, {
+        number: 1,
+        title: 'PR 标题',
+        body: '',
+        user: { login: 'dev' },
+        state: 'closed',
+        merged: false,
+        additions: 1,
+        deletions: 0,
+        changed_files: 1,
+        head: { ref: 'feature', sha: 'abc123' },
+        base: { ref: 'main', sha: 'def456' },
+        html_url: 'https://git.example/acme/demo/pulls/1',
+      });
+    }
+    throw new Error(`unexpected fetch in test: ${target}`);
+  };
+  const plugin = await setup({
+    reviews: { 1: legacyReview() },
+    skipLoadedCheck: true,
+    config: { autoReview: false },
+    fetch: fetchHandler,
+  });
+  try {
+    await detailStarted;
+    const query = '?repo=acme/demo&platform=forgejo&baseUrl=https%3A%2F%2Fgit.example';
+    const saved = await plugin.call(`/pr-review-api/settings${query}`, 'POST', {
+      scope: 'project',
+      overrides: { baseUrl: 'https://other.example' },
+    });
+    assert.equal(saved.status, 200);
+    releaseDetail();
+    await delay(100);
+    const list = (await plugin.call('/pr-review-api/prs')).json;
+    assert.equal(list.lastPollAt, 0, 'the stale poll does not record a poll time after reset');
+    assert.deepEqual(list.reviews, {}, 'the stale poll does not resurrect the deleted record');
   } finally {
     await plugin.dispose();
   }
@@ -2339,7 +2533,7 @@ test('Config schema fills defaults and rejects invalid values', async () => {
   assert.throws(() => Config({ reasoningEffort: 'ultra' }), /reasoningEffort/);
   assert.equal(Config({}).autoPublish, false);
   assert.throws(() => Config({ autoPublish: 'yes' }), /autoPublish/);
-  assert.equal(Config({}).autoAnalyzeMaxFiles, 100);
+  assert.equal(Config({}).autoAnalyzeMaxFiles, 25);
   assert.throws(() => Config({ autoAnalyzeMaxFiles: -1 }), /autoAnalyzeMaxFiles/);
 });
 
@@ -5477,14 +5671,65 @@ test('autoAnalyze off rounds publish without per-file analyses', async () => {
   }
 });
 
-test('large PRs skip per-file analysis above autoAnalyzeMaxFiles', async () => {
+test('large PRs analyze per-file analysis in batches of autoAnalyzeMaxFiles', async () => {
+  const workspace = await makeGitWorkspace();
+  const prompts = [];
+  const plugin = await setup({
+    reviews: {},
+    skipLoadedCheck: true,
+    config: { autoAnalyze: true, autoAnalyzeMaxFiles: 1 },
+    fetch: agentFetch(workspace.headSha),
+    onAgentFollowup: async ({ message, agent, executeTool }) => {
+      const text = message.content[0].text;
+      prompts.push(text);
+      if (text.includes('- src/a.js')) {
+        await executeTool('review_update_analysis', {
+          path: 'src/a.js',
+          revision: revisionOf(await executeTool('review_get', {}, agent)),
+          summary: '分析完成',
+          findings: [],
+        }, agent);
+      }
+      if (text.includes('- src/b.js')) {
+        await executeTool('review_update_analysis', {
+          path: 'src/b.js',
+          revision: revisionOf(await executeTool('review_get', {}, agent)),
+          summary: '分析完成',
+          findings: [],
+        }, agent);
+      }
+      if (text.includes('这是最后一批')) await writeReportAndConclusion(executeTool, agent);
+    },
+  });
+  try {
+    await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
+    await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
+    const done = await plugin.waitFor(1, (review) => review.status === 'done', 8000);
+    assert.equal(done.run.analyze, true);
+    assert.equal(done.run.analysisSkipped, null);
+    assert.equal(done.analyses.length, 2);
+    assert.equal(prompts.length, 2);
+    assert.match(prompts[0], /本批文件（第 1\/2 批，共 1 个文件）/);
+    assert.match(prompts[0], /- src\/a\.js/);
+    assert.doesNotMatch(prompts[0], /- src\/b\.js/);
+    assert.match(prompts[0], /全部批次完成前不要调用 `review_update_report`/);
+    assert.match(prompts[1], /继续逐文件分析：第 2\/2 批（共 1 个文件）/);
+    assert.match(prompts[1], /- src\/b\.js/);
+    assert.match(prompts[1], /这是最后一批/);
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('autoAnalyzeMaxFiles=0 skips per-file analysis and publishes without analyses', async () => {
   const workspace = await makeGitWorkspace();
   const prompts = [];
   let publishedBody = '';
   const plugin = await setup({
     reviews: {},
     skipLoadedCheck: true,
-    config: { autoAnalyze: true, autoAnalyzeMaxFiles: 1 },
+    config: { autoAnalyze: true, autoAnalyzeMaxFiles: 0 },
     fetch: async (url, init) => {
       if (String(url).includes('/issues/1/comments') && init?.method === 'POST') {
         publishedBody = String(init.body ?? '');
@@ -5504,8 +5749,7 @@ test('large PRs skip per-file analysis above autoAnalyzeMaxFiles', async () => {
     assert.equal(done.run.analyze, false);
     assert.equal(done.run.analysisSkipped, 'autoAnalyzeMaxFiles');
     assert.equal(done.analyses.length, 0);
-    assert.match(prompts[0], /已自动跳过逐文件分析/);
-    assert.match(prompts[0], /autoAnalyzeMaxFiles/);
+    assert.match(prompts[0], /autoAnalyzeMaxFiles=0 已关闭逐文件分析/);
     const summary = await plugin.runTool('review_get', { number: 1 });
     assert.match(summary, /已跳过逐文件分析/);
     const published = await plugin.runTool('review_publish');

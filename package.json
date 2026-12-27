@@ -63,6 +63,7 @@
     "llm.js",
     "review-model.js",
     "review-runner.js",
+    "rules.js",
     "diagram-model.js",
     "test-runner.js",
     "prompts.js",

@@ -823,3 +823,124 @@ test('the task prompt allows chaining the revision returned by write tools', asy
   assert.match(prompts[0], /写回工具成功的结果会返回最新 revision/);
   assert.doesNotMatch(prompts[0], /每次写回前如果 revision 可能已变/);
 });
+
+test('the task prompt includes rule packs matched by changed file paths', async () => {
+  const record = fakeRecord(['src/a.ts', 'pkg/b.go', 'README.md']);
+  const prompts = [];
+  const ctx = fakeCtx((message) => {
+    prompts.push(message.content[0].text);
+    for (const file of record.files) record.analyses.set(file.path, { status: 'done', updatedAt: Date.now() });
+    completeReview(record);
+  });
+  await runnerFor(record, ctx).start();
+  assert.match(prompts[0], /## 路径专项规则/);
+  assert.match(prompts[0], /### JS\/TS 与 React（1 个文件）\n命中文件：src\/a\.ts/);
+  assert.match(prompts[0], /### Go（1 个文件）\n命中文件：pkg\/b\.go/);
+  assert.match(prompts[0], /### 通用（1 个文件）\n命中文件：README\.md/);
+  assert.doesNotMatch(prompts[0], /### GitHub Actions 工作流/);
+  assert.doesNotMatch(prompts[0], /### JSON/);
+  assert.match(prompts[0], /不要为了规则包凑 finding/);
+});
+
+test('files over the batch size are analyzed in sequential batches; report and conclusion wait for the last one', async () => {
+  const record = fakeRecord(['src/a.js', 'src/b.js', 'src/c.js']);
+  const prompts = [];
+  const ctx = fakeCtx((message) => {
+    const text = message.content[0].text;
+    prompts.push(text);
+    for (const file of ['src/a.js', 'src/b.js', 'src/c.js']) {
+      if (text.includes(`- ${file}`)) record.analyses.set(file, { status: 'done', updatedAt: Date.now() });
+    }
+    if (text.includes('这是最后一批')) completeReview(record);
+  });
+  await runnerFor(record, ctx, {}, { analyzeBatchSize: 2 }).start();
+  assert.equal(record.run.status, 'done');
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[0], /本批文件（第 1\/2 批，共 2 个文件）/);
+  assert.match(prompts[0], /- src\/a\.js/);
+  assert.match(prompts[0], /- src\/b\.js/);
+  assert.doesNotMatch(prompts[0], /- src\/c\.js/);
+  assert.match(prompts[0], /全部批次完成前不要调用 `review_update_report`/);
+  assert.match(prompts[1], /继续逐文件分析：第 2\/2 批（共 1 个文件）/);
+  assert.match(prompts[1], /- src\/c\.js/);
+  assert.match(prompts[1], /这是最后一批/);
+  assert.match(prompts[1], /review_update_conclusion/);
+});
+
+test('batch gaps are chased per batch before moving on', async () => {
+  const record = fakeRecord(['src/a.js', 'src/b.js']);
+  const prompts = [];
+  const ctx = fakeCtx((message) => {
+    const text = message.content[0].text;
+    prompts.push(text);
+    if (text.includes('以下文件还没有完成 `review_update_analysis`：')) {
+      if (text.includes('- src/a.js')) record.analyses.set('src/a.js', { status: 'done', updatedAt: Date.now() });
+      return;
+    }
+    if (text.includes('继续逐文件分析：第 2/2 批')) {
+      record.analyses.set('src/b.js', { status: 'done', updatedAt: Date.now() });
+      completeReview(record);
+    }
+  });
+  await runnerFor(record, ctx, { reviewCoverageRetries: 1 }, { analyzeBatchSize: 1 }).start();
+  assert.equal(record.run.status, 'done');
+  assert.equal(prompts.length, 3, 'task + batch-1 gap + batch-2');
+  assert.match(prompts[1], /以下文件还没有完成 `review_update_analysis`/);
+  assert.match(prompts[1], /- src\/a\.js/);
+  assert.match(prompts[2], /第 2\/2 批/);
+});
+
+test('a batch file that stays missing marks the round incomplete', async () => {
+  const record = fakeRecord(['src/a.js', 'src/b.js']);
+  const prompts = [];
+  const ctx = fakeCtx((message) => {
+    const text = message.content[0].text;
+    prompts.push(text);
+    if (text.includes('继续逐文件分析：第 2/2 批')) {
+      record.analyses.set('src/b.js', { status: 'done', updatedAt: Date.now() });
+      completeReview(record);
+    }
+  });
+  await runnerFor(record, ctx, { reviewCoverageRetries: 1 }, { analyzeBatchSize: 1 }).start();
+  assert.equal(record.run.status, 'incomplete');
+  assert.deepEqual(record.run.missingFiles, ['src/a.js']);
+  assert.ok(prompts.some((text) => text.includes('以下文件还没有完成 `review_update_analysis`：') && text.includes('- src/a.js')));
+});
+
+test('a same-round retry in batch mode keeps the reused files in the task prompt', async () => {
+  const record = fakeRecord(['src/a.js', 'src/b.js', 'src/c.js']);
+  record.round = 3;
+  record.run = { round: 3, headSha: 'abc', status: 'error' };
+  record.analyses.set('src/a.js', { status: 'done', updatedAt: 100 });
+  const prompts = [];
+  const ctx = fakeCtx((message) => {
+    const text = message.content[0].text;
+    prompts.push(text);
+    for (const file of ['src/b.js', 'src/c.js']) {
+      if (text.includes(`- ${file}`)) record.analyses.set(file, { status: 'done', updatedAt: Date.now() });
+    }
+    if (text.includes('这是最后一批')) completeReview(record);
+  });
+  await runnerFor(record, ctx, { reviewCoverageRetries: 0 }, { analyzeBatchSize: 1 }).start();
+  assert.equal(record.run.status, 'done');
+  assert.match(prompts[0], /其中 1 个自上轮以来未变更、沿用上一轮分析/);
+  assert.match(prompts[0], /需分析的 2 个文件分 2 批进行/);
+});
+
+test('a batch gap that succeeds clears the stale missing file before a later agent error', async () => {
+  const record = fakeRecord(['src/a.js', 'src/b.js']);
+  const prompts = [];
+  const ctx = fakeCtx((message) => {
+    const text = message.content[0].text;
+    prompts.push(text);
+    if (text.includes('以下文件还没有完成 `review_update_analysis`：') && text.includes('- src/a.js')) {
+      record.analyses.set('src/a.js', { status: 'done', updatedAt: Date.now() });
+      return;
+    }
+    if (text.includes('继续逐文件分析：第 2/2 批')) throw new Error('agent failed');
+  });
+  await runnerFor(record, ctx, { reviewCoverageRetries: 1 }, { analyzeBatchSize: 1 }).start();
+  assert.equal(record.run.status, 'error');
+  assert.match(record.run.error, /agent failed/);
+  assert.deepEqual(record.run.missingFiles, []);
+});

@@ -6,6 +6,7 @@
 import { randomUUID } from 'node:crypto';
 
 import { fragment, renderPrompt } from './prompts.js';
+import { rulePacksPrompt } from './rules.js';
 import { diagramSatisfied } from './diagram-model.js';
 import { latestSnapshotOf } from './review-model.js';
 
@@ -98,30 +99,58 @@ function diagramSectionOf(record) {
   ].join('\n');
 }
 
+function reportStepsText(pullNumber) {
+  return [
+    `5. 调用 \`review_update_report\`（\`number: ${pullNumber}\`）写改动概述、阅读顺序与整体性 findings（\`file: ''\`）。`,
+    `6. 调用 \`review_update_conclusion\`（\`number: ${pullNumber}\`）写最终判断（summary / nextSteps / 可选 entries / resolutions）。首次写结论必须带 summary。`,
+  ].join('\n');
+}
+
+function chunkFiles(files, size) {
+  const chunks = [];
+  for (let index = 0; index < files.length; index += size) chunks.push(files.slice(index, index + size));
+  return chunks;
+}
+
 function taskPrompt(record, cwd, analyzeFiles, cwdNote, retryNote = '', runTests = true, options = {}) {
   const files = allFiles(record);
   const reused = new Set(analyzeFiles && Array.isArray(options.reusedFiles) ? options.reusedFiles : []);
   const toAnalyze = files.filter((path) => !reused.has(path));
   const hasReuse = analyzeFiles && reused.size > 0;
   const analyzeNote = typeof options.analyzeNote === 'string' ? options.analyzeNote : '';
-  const scope = hasReuse
-    ? `本轮变更文件共 ${files.length} 个，其中 ${toAnalyze.length} 个需要重新分析，${reused.size} 个自上轮以来未变更、沿用上一轮分析`
-    : `全部变更文件（${files.length} 个）`;
+  const batch = options.batch !== null && typeof options.batch === 'object' ? options.batch : null;
+  const pullNumber = record.pull?.number ?? record.number;
+  const scope = batch !== null
+    ? `本轮变更文件共 ${files.length} 个${hasReuse ? `，其中 ${reused.size} 个自上轮以来未变更、沿用上一轮分析` : ''}；需分析的 ${toAnalyze.length} 个文件分 ${batch.total} 批进行，本次是第 ${batch.index} 批（${batch.files.length} 个文件）`
+    : hasReuse
+      ? `本轮变更文件共 ${files.length} 个，其中 ${toAnalyze.length} 个需要重新分析，${reused.size} 个自上轮以来未变更、沿用上一轮分析`
+      : `全部变更文件（${files.length} 个）`;
   const baseline = currentBaseline(record);
   const reuseSection = (() => {
     if (!hasReuse) return '';
     const lines = [
       `上一轮以来未变更的文件（${reused.size} 个）已沿用上一轮分析，不需要对它们调用 \`review_update_analysis\`；覆盖率检查已把它们算作已分析。`,
-      `本轮需要重新分析的文件（${toAnalyze.length} 个）：`,
-      ...toAnalyze.slice(0, 100).map((path) => `- ${path}`),
     ];
-    if (toAnalyze.length > 100) lines.push(`…（还有 ${toAnalyze.length - 100} 个文件，用 review_list_files 分页查看）`);
+    if (batch !== null) {
+      lines.push(`本轮需要重新分析的文件共 ${toAnalyze.length} 个，分 ${batch.total} 批下发；本批文件见下方「本批文件」清单。`);
+    } else {
+      lines.push(`本轮需要重新分析的文件（${toAnalyze.length} 个）：`);
+      for (const path of toAnalyze.slice(0, 100)) lines.push(`- ${path}`);
+      if (toAnalyze.length > 100) lines.push(`…（还有 ${toAnalyze.length - 100} 个文件，用 review_list_files 分页查看）`);
+    }
     lines.push('已沿用的未变更文件的上一轮 finding 已自动保留在本轮：确认仍存在的，resolution 写 still-open、currentFindingId 填同一个 finding id 并附 evidence；确认已由其他文件的改动修复的，先用 `review_remove_finding` 删除该 finding，再写 fixed 并附 evidence。');
     lines.push('整体性 finding（file 为空）不会自动沿用：需要在本轮 `review_update_report` 里重新写入，resolution 的 currentFindingId 应关联本轮新 finding id。');
     return lines.join('\n');
   })();
+  const batchFiles = batch !== null ? batch.files : files;
+  const batchSection = batch !== null
+    ? [
+        `本批文件（第 ${batch.index}/${batch.total} 批，共 ${batch.files.length} 个文件）：`,
+        ...batch.files.map((path) => `- ${path}`),
+      ].join('\n')
+    : '';
   return renderPrompt('review-task', {
-    pullNumber: record.pull?.number ?? record.number,
+    pullNumber,
     repo: record.pull?.repo ?? '',
     headSha: record.headSha ?? record.pull?.headSha ?? '',
     pullTitle: record.pull?.title ?? '',
@@ -136,6 +165,8 @@ function taskPrompt(record, cwd, analyzeFiles, cwdNote, retryNote = '', runTests
     diagramSection: diagramSectionOf(record),
     retrySection: typeof retryNote === 'string' ? retryNote : '',
     reuseSection,
+    batchSection,
+    rulePacksSection: rulePacksPrompt(batchFiles),
     fileAnalysisStep: analyzeFiles
       ? '对每个需要重新分析的文件：`review_get_diff` 获取该文件 diff（大文件用 offset 分页）；按需读取调用方、定义、测试；分析后调用 `review_update_analysis` 写回叙述与 findings。'
       : (analyzeNote !== '' ? analyzeNote : '本轮只写总体报告与结论，不逐文件分析；用户点开文件时再分析。'),
@@ -157,13 +188,18 @@ function taskPrompt(record, cwd, analyzeFiles, cwdNote, retryNote = '', runTests
           '   - 没有发现问题时 findings 写空数组，并在 summary 里说明依据。',
         ].join('\n')
       : '   - 本轮跳过逐文件分析，不需要调用 `review_update_analysis`。',
+    reportStepsSection: batch !== null
+      ? `5–6. 本轮逐文件分析分批进行（第 ${batch.index}/${batch.total} 批）：全部批次完成前不要调用 \`review_update_report\` 或 \`review_update_conclusion\`；最后一批完成后会提示写回。`
+      : reportStepsText(pullNumber),
     coverageRequirement: [
       analyzeFiles
-        ? (hasReuse
-            ? `除已沿用的 ${reused.size} 个未变更文件外，本轮需要重新分析的每个文件都必须有新的 \`review_update_analysis\`。无法读取的文件写进 summary；不要猜测。`
-            : '上面范围内的每个文件都必须有 `review_update_analysis`。无法读取的文件写进 summary；不要猜测。')
+        ? (batch !== null
+            ? `本批列出的 ${batch.files.length} 个文件都必须有新的 \`review_update_analysis\`。无法读取的文件写进 summary；不要猜测。`
+            : hasReuse
+              ? `除已沿用的 ${reused.size} 个未变更文件外，本轮需要重新分析的每个文件都必须有新的 \`review_update_analysis\`。无法读取的文件写进 summary；不要猜测。`
+              : '上面范围内的每个文件都必须有 `review_update_analysis`。无法读取的文件写进 summary；不要猜测。')
         : '本轮只要求 `review_update_report` 与 `review_update_conclusion` 写回；逐文件分析由用户后续触发。',
-      diagramPending(record) ? '本轮还要求 `review_update_diagram` 写回变更图。' : '',
+      diagramPending(record) && (batch === null || batch.index === batch.total) ? '本轮还要求 `review_update_diagram` 写回变更图。' : '',
     ].filter((line) => line !== '').join(' '),
   });
 }
@@ -221,6 +257,26 @@ function gapPrompt(files, sections, failed = [], diagramRules = '') {
   return lines.join('\n');
 }
 
+/** Follow-up task for the next per-file batch in a large PR. */
+function batchPrompt(files, index, total, isLast, pullNumber, diagramPending) {
+  const lines = [
+    `继续逐文件分析：第 ${index}/${total} 批（共 ${files.length} 个文件）。只分析本批文件，不要重复分析已完成或已沿用的文件：`,
+    ...files.map((path) => `- ${path}`),
+  ];
+  const ruleSection = rulePacksPrompt(files);
+  if (ruleSection !== '') lines.push('', ruleSection);
+  lines.push('', '对每个文件：用 `review_get_diff` 读 diff 与相关代码，分析完立即调用 `review_update_analysis` 写回；写回规则（walkthrough / logic / findings / 证据与复现要求）同任务书。');
+  if (isLast) {
+    lines.push(`这是最后一批：完成本批分析后，调用 \`review_update_report\` 与 \`review_update_conclusion\` 写回总体报告与结论（\`number: ${pullNumber}\`）。`);
+    if (diagramPending) lines.push('本轮还要求 `review_update_diagram` 写回变更图，按任务书里的出图规范提交。');
+    lines.push('请用最近一次写回返回的 revision 继续写回；若不确定或收到 revision 过期错误，再调用 `review_get`。首次写结论必须带 summary。');
+  } else {
+    lines.push('本批完成后等待下一条批次指令；暂不要调用 `review_update_report` 或 `review_update_conclusion`。');
+  }
+  lines.push('不要修改代码、不要发布评论。');
+  return lines.join('\n');
+}
+
 /** Files with a completed analysis from the previous attempt in this same round. */
 function reusedFilesOf(record) {
   return allFiles(record).filter((path) => {
@@ -240,6 +296,18 @@ function missingFilesOf(record, before, reused = new Set()) {
     const updated = typeof entry.updatedAt === 'number' ? entry.updatedAt : 0;
     return updated <= (before.get(path) ?? 0);
   });
+}
+
+/** Pending paths among one batch (same coverage rule as missingFilesOf). */
+function missingAmong(record, before, reused, paths) {
+  const pending = new Set(missingFilesOf(record, before, reused));
+  return paths.filter((path) => pending.has(path));
+}
+
+/** Failed writes among one batch. */
+function failedAmong(record, paths) {
+  const scoped = new Set(paths);
+  return failedFilesOf(record).filter((item) => scoped.has(item.path));
 }
 
 /** Global tools the review agent must never inherit, even when a preset or profile adds them. */
@@ -312,7 +380,7 @@ function agentErrorText(error) {
   return typeof error === 'string' ? error : String(error ?? '');
 }
 
-export function createReviewRunner({ ctx, settings, record, selection, cwd, analyze = true, analyzeNote = '', analysisSkipped = null, carriedFiles = [], cwdNote = '', headIsolated = false, priorRun, onAgent, onChange }) {
+export function createReviewRunner({ ctx, settings, record, selection, cwd, analyze = true, analyzeNote = '', analysisSkipped = null, analyzeBatchSize = null, carriedFiles = [], cwdNote = '', headIsolated = false, priorRun, onAgent, onChange }) {
   const agents = typeof ctx?.get === 'function' ? ctx.get('agents') : undefined;
   const service = agents ?? ctx?.agents;
   let handle = null;
@@ -465,9 +533,13 @@ export function createReviewRunner({ ctx, settings, record, selection, cwd, anal
           `上次未完成：${[...previousMissing, ...previousSections].join('、') || '无'}。只补缺口，并重新写 report/conclusion（本轮必须重新写，不能沿用上次时间戳）。`,
         ].join('\n');
       }
+      const toAnalyze = analyze ? allFiles(record).filter((path) => !reusedSet.has(path)) : [];
+      const batchSize = Number.isInteger(analyzeBatchSize) && analyzeBatchSize > 0 ? analyzeBatchSize : 0;
+      const batches = analyze && batchSize > 0 && toAnalyze.length > batchSize ? chunkFiles(toAnalyze, batchSize) : null;
       agent.followup(userMessage(taskPrompt(record, cwd, analyze, cwdNote, retryNote, settings.runTests !== false, {
-        reusedFiles: sameRoundRetry ? [] : reusedFiles,
+        reusedFiles,
         analyzeNote,
+        batch: batches === null ? null : { index: 1, total: batches.length, files: batches[0] },
       })));
       await waitIdle(agent);
       if (cancelled) return;
@@ -498,6 +570,45 @@ export function createReviewRunner({ ctx, settings, record, selection, cwd, anal
           sections.length === 0 ? null : `审查未完成：${sections.join('、')}未写回`,
         );
         return;
+      }
+
+      if (batches !== null) {
+        const pullNumber = record.pull?.number ?? record.number;
+        let batchMissingTotal = [];
+        for (let index = 0; index < batches.length; index += 1) {
+          if (index > 0) {
+            agent.followup(userMessage(batchPrompt(
+              batches[index],
+              index + 1,
+              batches.length,
+              index === batches.length - 1,
+              pullNumber,
+              diagramPending(record),
+            )));
+            await waitIdle(agent);
+            if (cancelled) return;
+            if (agentError !== null) {
+              finish('error', activeRun.missingFiles, activeRun.missingSections, `审查 Agent 运行失败：${agentError}`);
+              return;
+            }
+          }
+          let batchMissing = missingAmong(record, before, reusedSet, batches[index]);
+          for (let attempt = 0; attempt < retries && batchMissing.length > 0; attempt += 1) {
+            activeRun.missingFiles = [...new Set([...batchMissingTotal, ...batchMissing])];
+            changed();
+            agent.followup(userMessage(gapPrompt(batchMissing, [], failedAmong(record, batches[index]), '')));
+            await waitIdle(agent);
+            if (cancelled) return;
+            if (agentError !== null) {
+              finish('error', activeRun.missingFiles, activeRun.missingSections, `审查 Agent 运行失败：${agentError}`);
+              return;
+            }
+            batchMissing = missingAmong(record, before, reusedSet, batches[index]);
+          }
+          if (batchMissing.length > 0) batchMissingTotal = [...new Set([...batchMissingTotal, ...batchMissing])];
+          activeRun.missingFiles = [...batchMissingTotal];
+          changed();
+        }
       }
 
       let files = missingFilesOf(record, before, reusedSet);
