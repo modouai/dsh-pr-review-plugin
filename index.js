@@ -1454,8 +1454,9 @@ export function apply(ctx, config) {
 
   /**
    * 结论前复核（发布前也会再跑一次）：
-   * - 按当前 head 内容重锚每个 finding 的「路径:行 + 反引号片段」：片段飘移就修正行号与引用，
-   *   引用的片段在文件里找不到则拒绝（陈旧证据不能进结论）。
+   * - block finding 的「路径:行 + 反引号代码片段」按当前 head 内容重锚：片段飘移就修正行号
+   *   与引用，引用的代码在当前 head 找不到则拒绝（陈旧证据不能进结论）。散文里的反引号
+   *   标识符与非 block finding 不参与重锚。
    * - 撞上已否决 dismissed 墓碑的 finding 拒绝。
    * - 审查 Agent 写的 block 必须满足证据格式（点名文件、行号被引用覆盖、有反引号片段）。
    * 文件内容取不到时跳过重锚（与写回证据门一致，不靠网络失败阻断）。
@@ -1466,8 +1467,8 @@ export function apply(ctx, config) {
     const problems = [];
     for (const finding of Array.isArray(findings) ? findings : []) {
       let next = finding;
-      if (finding !== null && typeof finding === 'object' && finding.file !== ''
-        && Number.isInteger(finding.line) && finding.line > 0) {
+      if (finding !== null && typeof finding === 'object' && finding.severity === 'block'
+        && finding.file !== '' && Number.isInteger(finding.line) && finding.line > 0) {
         const parts = evidencePartsOf(finding.problem);
         const hasFileEvidence = parts.snippets.length > 0
           && parts.citations.some((citation) => samePath(citation.file, finding.file));
@@ -3090,19 +3091,20 @@ export function apply(ctx, config) {
         sendError(res, 404, 'not-found', 'review not found');
         return;
       }
-      pruneConclusionEntries(record);
       const verification = await verifyFindingsForConclusion(record, record.findings);
-      if (verification.moved.length > 0) {
-        record.findings = verification.findings;
-        record.findingsUpdatedAt = Date.now();
-      }
       if (verification.problems.length > 0) {
         sendError(res, 400, 'stale-evidence', conclusionVerificationError(verification.problems));
         return;
       }
+      const now = Date.now();
+      // Commit the re-anchored lines only after verification passed.
+      if (verification.moved.length > 0) {
+        record.findings = verification.findings;
+        record.findingsUpdatedAt = now;
+      }
+      pruneConclusionEntries(record);
       const round = currentRoundEntry(record);
       const previous = round.snapshots[round.snapshots.length - 1] ?? null;
-      const now = Date.now();
       const snapshot = freezeSnapshot({
         findings: record.findings,
         report: record.report,
@@ -4392,17 +4394,6 @@ export function apply(ctx, config) {
             && (typeof args.summary !== 'string' || args.summary.trim() === '')) {
             throw toolError(TOOL_ERROR.invalidArgs, '首次写结论需要 summary');
           }
-          const verification = await verifyFindingsForConclusion(record, record.findings, {
-            strictEvidence: isReviewRunnerAgent(record, exec.agent),
-          });
-          if (verification.moved.length > 0) {
-            record.findings = verification.findings;
-            record.findingsUpdatedAt = Date.now();
-          }
-          if (verification.problems.length > 0) {
-            if (verification.moved.length > 0) scheduleSave();
-            throw toolError(TOOL_ERROR.invalidArgs, conclusionVerificationError(verification.problems));
-          }
           const next = {
             summary: args.summary ?? before.summary,
             nextSteps: args.nextSteps === undefined
@@ -4439,9 +4430,23 @@ export function apply(ctx, config) {
               }
             }
           }
+          const verification = await verifyFindingsForConclusion(record, record.findings, {
+            strictEvidence: isReviewRunnerAgent(record, exec.agent),
+          });
+          // Re-check the optimistic lock after the async content fetches: a concurrent writer
+          // may have bumped the revision while we awaited.
+          assertToolRevision(record, args.revision);
+          if (verification.problems.length > 0) {
+            throw toolError(TOOL_ERROR.invalidArgs, conclusionVerificationError(verification.problems));
+          }
           const conclusion = { ...next, entries };
           const round = currentRoundEntry(record);
           const now = Date.now();
+          // Commit the re-anchored lines only after every validation passed.
+          if (verification.moved.length > 0) {
+            record.findings = verification.findings;
+            record.findingsUpdatedAt = now;
+          }
           const snapshot = freezeSnapshot({
             findings: record.findings,
             report: record.report,

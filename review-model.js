@@ -162,14 +162,30 @@ function evidenceTokensOf(text) {
 }
 
 /**
+ * Whether a backticked string is quoted code rather than a prose mention of an identifier,
+ * dotted name or file path (`fetchJson`, `JSON.parse`, `src/b.js` are prose mentions).
+ */
+function looksLikeCodeSnippet(value) {
+  const text = String(value ?? '').trim();
+  if (text.length < 4) return false;
+  if (/^[A-Za-z0-9_@./+~-]+$/.test(text)) return false;
+  return /[\s(){}[\];=<>+*&|!?:,]/.test(text);
+}
+
+/**
  * Deterministic re-anchor of one finding against the file's current content.
  *
- * - `ok`: a quoted snippet (paired with its nearest citation for the same file) still lies
- *   inside the cited range.
- * - `moved`: the snippet exists elsewhere in the file; the line (preserving its offset in
- *   the old citation) and the citation text in `problem` are moved onto the snippet.
- * - `missing`: the cited file has quoted snippets, but none of them is in the content.
- * - `skipped`: nothing to anchor (whole-PR finding, line 0, no same-file citation pair, no content).
+ * Only quoted code (see `looksLikeCodeSnippet`) paired with its nearest same-file citation
+ * counts as evidence; prose backticks are ignored. Every code pair is checked:
+ *
+ * - `ok`: each quoted snippet lies fully inside its cited range and `finding.line` is inside
+ *   one of those cited ranges.
+ * - `moved`: snippets exist elsewhere in the file; every drifted citation in `problem` is
+ *   rewritten (right to left) onto the snippet, and `line` keeps its offset in the old
+ *   citation. A line outside its cited range is pinned into the anchored snippet.
+ * - `missing`: at least one quoted code snippet paired with this file is not in the content.
+ * - `skipped`: nothing to anchor (whole-PR finding, line 0, no code quote + same-file citation
+ *   pair, or no content).
  */
 export function reanchorFinding(finding, content) {
   if (finding === null || typeof finding !== 'object') return { status: 'skipped' };
@@ -179,47 +195,71 @@ export function reanchorFinding(finding, content) {
   if (typeof content !== 'string' || content === '') return { status: 'skipped' };
   const tokens = evidenceTokensOf(finding.problem);
   const citations = tokens.filter((token) => token.kind === 'citation');
-  const snippets = tokens.filter((token) => token.kind === 'snippet');
+  const snippets = tokens.filter((token) => token.kind === 'snippet' && looksLikeCodeSnippet(token.value));
   if (citations.length === 0 || snippets.length === 0) return { status: 'skipped' };
   if (!citations.some((citation) => samePath(citation.file, file))) return { status: 'skipped' };
   const pairs = [];
   for (const snippet of snippets) {
-    let nearest = null;
-    let best = Number.POSITIVE_INFINITY;
-    for (const citation of citations) {
-      const distance = Math.abs(citation.index - snippet.index);
-      if (distance < best) {
-        best = distance;
-        nearest = citation;
-      }
-    }
-    if (nearest !== null && samePath(nearest.file, file)) pairs.push({ snippet, citation: nearest });
+    // A snippet belongs to the nearest citation before it; a snippet written first pairs
+    // with the nearest citation after it. Only same-file citations count.
+    const before = citations.filter((citation) => citation.index < snippet.index);
+    const citation = before.length > 0
+      ? before[before.length - 1]
+      : (citations.find((item) => item.index > snippet.index) ?? null);
+    if (citation !== null && samePath(citation.file, file)) pairs.push({ snippet, citation });
   }
   if (pairs.length === 0) return { status: 'skipped' };
-  let moved = null;
+  const anchors = [];
+  const movedPairs = [];
+  let missing = false;
   for (const pair of pairs) {
     const occurrences = locateSnippetLines(content, pair.snippet.value);
-    if (occurrences.length === 0) continue;
+    if (occurrences.length === 0) {
+      missing = true;
+      continue;
+    }
+    // Only an occurrence fully inside the cited range keeps the citation valid.
+    const inside = occurrences.find((occurrence) => (
+      occurrence.start >= pair.citation.start && occurrence.end <= pair.citation.end
+    ));
+    if (inside !== undefined) {
+      anchors.push({ pair, occurrence: inside });
+      continue;
+    }
+    let best = null;
     for (const occurrence of occurrences) {
-      // Still inside the cited range: the current line is valid.
-      if (occurrence.start <= pair.citation.end && occurrence.end >= pair.citation.start) {
-        return { status: 'ok' };
-      }
       const offset = Math.max(0, line - pair.citation.start);
       const span = Math.max(0, occurrence.end - occurrence.start);
       const target = occurrence.start + Math.min(offset, span);
       const distance = Math.abs(target - line);
-      if (moved === null || distance < moved.distance) moved = { distance, occurrence, target, pair };
+      if (best === null || distance < best.distance) best = { distance, occurrence, target };
     }
+    movedPairs.push({ pair, occurrence: best.occurrence, target: best.target, distance: best.distance });
   }
-  if (moved === null) return { status: 'missing' };
-  const occurrence = moved.occurrence;
-  const range = occurrence.end > occurrence.start ? `${occurrence.start}-${occurrence.end}` : String(occurrence.start);
-  const replacement = `${moved.pair.citation.file}:${range}`;
-  const problem = typeof finding.problem === 'string'
-    ? `${finding.problem.slice(0, moved.pair.citation.index)}${replacement}${finding.problem.slice(moved.pair.citation.index + moved.pair.citation.length)}`
-    : finding.problem;
-  return { status: 'moved', line: moved.target, problem };
+  if (missing) return { status: 'missing' };
+  if (movedPairs.length > 0) {
+    let problem = typeof finding.problem === 'string' ? finding.problem : '';
+    const ordered = [...movedPairs].sort((left, right) => right.pair.citation.index - left.pair.citation.index);
+    for (const item of ordered) {
+      const { occurrence, pair } = item;
+      const range = occurrence.end > occurrence.start ? `${occurrence.start}-${occurrence.end}` : String(occurrence.start);
+      const replacement = `${pair.citation.file}:${range}`;
+      problem = `${problem.slice(0, pair.citation.index)}${replacement}${problem.slice(pair.citation.index + pair.citation.length)}`;
+    }
+    const best = movedPairs.reduce((left, right) => (left.distance <= right.distance ? left : right));
+    // Keep the original line when an anchored pair still covers it; only drifted pairs move.
+    const anchoredAtLine = anchors.find((item) => (
+      line >= item.pair.citation.start && line <= item.pair.citation.end
+    ));
+    return { status: 'moved', line: anchoredAtLine !== undefined ? line : best.target, problem };
+  }
+  const anchor = anchors.find((item) => line >= item.pair.citation.start && line <= item.pair.citation.end) ?? anchors[0];
+  if (line >= anchor.pair.citation.start && line <= anchor.pair.citation.end) return { status: 'ok' };
+  const offset = Math.max(0, line - anchor.pair.citation.start);
+  const span = Math.max(0, anchor.occurrence.end - anchor.occurrence.start);
+  const target = anchor.occurrence.start + Math.min(offset, span);
+  if (target === line) return { status: 'ok' };
+  return { status: 'moved', line: target, problem: finding.problem };
 }
 
 /** 结论前复核：file finding 的 block 必须点名自己的文件、行号被引用范围覆盖，并贴有代码片段。 */
@@ -238,15 +278,18 @@ export function blockEvidenceProblem(finding) {
   return null;
 }
 
-/** 撞上已否决墓碑：同 id，或同文件同 problem（规范化后）。 */
+/** 撞上已否决墓碑：非空同 id，或同文件（忽略 ./ 前缀）且规范化后 problem 相同且非空。 */
 export function dismissedCollision(finding, dismissed) {
+  const id = typeof finding?.id === 'string' ? finding.id : '';
   return (Array.isArray(dismissed) ? dismissed : []).find((item) => {
     if (item === null || typeof item !== 'object') return false;
-    if (item.id === finding?.id) return true;
+    if (id !== '' && item.id === id) return true;
     const left = String(item.file ?? '');
     const right = String(finding?.file ?? '');
-    if (left !== right) return false;
-    return normalizeProblem(item.problem) === normalizeProblem(finding?.problem);
+    const sameFile = (left === '' && right === '') || samePath(left, right);
+    if (!sameFile) return false;
+    const leftProblem = normalizeProblem(item.problem);
+    return leftProblem !== '' && leftProblem === normalizeProblem(finding?.problem);
   });
 }
 

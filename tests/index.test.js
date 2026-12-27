@@ -5986,7 +5986,7 @@ test('write tools return the latest revision for chained writes', async () => {
 
 test('review_update_conclusion re-anchors a drifted finding line before freezing', async () => {
   const content = ['const a = 1;', 'const b = 2;', 'const c = 3;', 'const moved = 2;'].join('\n');
-  const finding = { id: 'f-moved', file: 'src/a.js', line: 2, severity: 'suggest', problem: 'src/a.js:2 的 `const moved = 2;` 有问题', fix: '' };
+  const finding = { id: 'f-moved', file: 'src/a.js', line: 2, severity: 'block', problem: 'src/a.js:2 的 `const moved = 2;` 有问题', fix: '' };
   const plugin = await setup({
     reviews: { 1: newShapeRecord({ revision: 0, findings: [finding] }) },
     fetch: async (url) => {
@@ -6111,6 +6111,64 @@ test('review_publish refuses a snapshot whose quoted snippet is gone from the he
   });
   try {
     await assert.rejects(() => plugin.runTool('review_publish', { number: 1 }), /发布前复核未通过[\s\S]*找不到/);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('prose backticks in findings are not re-anchored or rejected', async () => {
+  const content = 'const a = 1;\nPromise.resolve();\n';
+  const findings = [
+    { id: 'f-s', file: 'src/a.js', line: 10, severity: 'suggest', problem: 'src/a.js:10 建议用 `fetchJson` 包装，避免 `Promise` 泄漏', fix: '' },
+    { id: 'f-b', file: 'src/a.js', line: 10, severity: 'block', problem: 'src/a.js:10 这里用 `fetchJson` 替代裸 fetch', fix: '' },
+  ];
+  const plugin = await setup({
+    reviews: { 1: newShapeRecord({ revision: 0, findings }) },
+    fetch: async (url) => {
+      if (String(url).includes('/contents/src/a.js')) {
+        return jsonResponse(200, { encoding: 'base64', content: Buffer.from(content, 'utf8').toString('base64'), size: content.length });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    const before = await plugin.review();
+    const text = await plugin.runTool('review_update_conclusion', { number: 1, revision: before.revision, summary: '结论' });
+    assert.match(text, /已写入结论/);
+    const after = await plugin.review();
+    assert.equal(after.findings[0].line, 10);
+    assert.equal(after.findings[0].problem, findings[0].problem);
+    assert.equal(after.findings[1].line, 10);
+    assert.equal(after.findings[1].problem, findings[1].problem);
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('/refreeze rejects stale evidence without mutating drifted findings', async () => {
+  const content = ['const a = 1;', 'const b = 2;', 'const c = 3;', 'const moved = 2;'].join('\n');
+  const findings = [
+    { id: 'f-moved', file: 'src/a.js', line: 2, severity: 'block', problem: 'src/a.js:2 的 `const moved = 2;` 有问题', fix: '' },
+    { id: 'f-gone', file: 'src/a.js', line: 1, severity: 'block', problem: 'src/a.js:1 的 `const gone = 9;` 会抛错', fix: '' },
+  ];
+  const plugin = await setup({
+    reviews: { 1: newShapeRecord({ revision: 0, findings }) },
+    fetch: async (url) => {
+      if (String(url).includes('/contents/src/a.js')) {
+        return jsonResponse(200, { encoding: 'base64', content: Buffer.from(content, 'utf8').toString('base64'), size: content.length });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    },
+  });
+  try {
+    const result = await plugin.call('/pr-review-api/refreeze', 'POST', { number: 1 });
+    assert.equal(result.status, 400);
+    assert.equal(result.json.error.code, 'stale-evidence');
+    const after = await plugin.review();
+    assert.equal(after.findings[0].line, 2);
+    assert.equal(after.findings[0].problem, findings[0].problem);
+    assert.equal(after.findings[1].line, 1);
+    assert.equal(after.rounds[0].snapshots.length, 0);
   } finally {
     await plugin.dispose();
   }

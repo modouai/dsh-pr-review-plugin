@@ -119,6 +119,56 @@ test('extractFixtures drops repository prose and redacts URLs and emails', () =>
   assert.equal(after.repeatedDismissed, before.repeatedDismissed);
   assert.equal(after.coverageRate, before.coverageRate);
   assert.equal(after.precisionProxy, before.precisionProxy);
+  assert.deepEqual(after.resolutions, before.resolutions);
+  assert.equal(after.resolutionRate, before.resolutionRate);
+});
+
+test('extractFixtures keeps resolution judgements and snapshot-only legacy findings', () => {
+  const record = {
+    number: 9,
+    status: 'done',
+    files: [{ path: 'src/a.js' }],
+    analyses: [{ file: 'src/a.js', status: 'done' }],
+    // Legacy shape: no live findings array, only the latest snapshot has findings.
+    rounds: [{
+      round: 1,
+      startedAt: 1,
+      finishedAt: 2,
+      snapshots: [{
+        findings: [{ id: 'f-snap', file: 'src/a.js', line: 1, severity: 'block', problem: '快照里的问题' }],
+        resolutions: [{ status: 'fixed' }, { status: 'still-open' }],
+      }],
+    }],
+  };
+  const before = summarize({ reviews: { 9: record } });
+  assert.equal(before.findings, 1);
+  assert.deepEqual(before.resolutions, { fixed: 1, stillOpen: 1, undetermined: 0 });
+  assert.equal(before.resolutionRate, 0.5);
+
+  const fixture = extractFixtures({ reviews: { 9: record } });
+  const after = summarize(fixture);
+  assert.equal(after.findings, 1);
+  assert.deepEqual(after.resolutions, before.resolutions);
+  assert.equal(after.resolutionRate, 0.5);
+
+  const again = summarize(extractFixtures(fixture));
+  assert.deepEqual(again.resolutions, before.resolutions);
+  assert.equal(again.resolutionRate, 0.5);
+});
+
+test('repeatedDismissed ignores empty ids and matches normalized file paths', () => {
+  const noIds = {
+    findings: [{ file: 'src/a.ts', line: 1, severity: 'suggest', problem: 'p' }],
+    dismissed: [{ file: 'src/b.ts', line: 1, severity: 'suggest', problem: 'q' }],
+  };
+  assert.equal(metricsOfCase(noIds).repeatedDismissed, 0);
+  const prefixed = {
+    findings: [{ file: './src/a.ts', line: 1, severity: 'suggest', problem: '旧  问题' }],
+    dismissed: [{ file: 'src/a.ts', line: 1, severity: 'suggest', problem: '旧 问题' }],
+  };
+  assert.equal(metricsOfCase(prefixed).repeatedDismissed, 1);
+  const fixture = extractFixtures({ reviews: { 1: noIds } });
+  assert.equal(summarize(fixture).repeatedDismissed, 0);
 });
 
 test('compareSummaries reports per-metric deltas as rows and text', () => {

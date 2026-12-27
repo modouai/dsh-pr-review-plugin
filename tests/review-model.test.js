@@ -480,6 +480,51 @@ test('reanchorFinding reports missing when the cited file no longer contains the
   assert.deepEqual(reanchorFinding(finding, 'const other = 1;\n'), { status: 'missing' });
 });
 
+test('reanchorFinding ignores prose backticks such as identifiers, dotted names and paths', () => {
+  const problem = 'src/a.js:10 建议用 `fetchJson` 包装请求，避免 `undefined`、`Promise`、`JSON.parse` 与 `src/b.js` 泄漏';
+  assert.equal(reanchorFinding({ file: 'src/a.js', line: 10, problem }, 'const a = 1;\n').status, 'skipped');
+});
+
+test('reanchorFinding requires the snippet to be fully inside the cited range', () => {
+  const content = ['a', 'foo()', 'bar()', 'c'].join('\n');
+  const finding = { file: 'src/a.js', line: 2, problem: 'src/a.js:2 的 `foo()\n  bar()` 越界' };
+  const result = reanchorFinding(finding, content);
+  assert.equal(result.status, 'moved');
+  assert.equal(result.line, 2);
+  assert.match(result.problem, /src\/a\.js:2-3/);
+});
+
+test('reanchorFinding pins a finding line that falls outside its anchored citation range', () => {
+  const content = ['x', 'foo()', 'y'].join('\n');
+  const finding = { file: 'src/a.js', line: 10, problem: 'src/a.js:2 的 `foo()` 有问题' };
+  const result = reanchorFinding(finding, content);
+  assert.equal(result.status, 'moved');
+  assert.equal(result.line, 2);
+  assert.equal(result.problem, finding.problem);
+});
+
+test('reanchorFinding rewrites every drifted citation across multiple code snippets', () => {
+  const content = ['l1', 'l2', 'l3', 'l4', 'l5', 'alpha()', 'l7', 'beta()'].join('\n');
+  const finding = { file: 'src/a.js', line: 2, problem: 'src/a.js:2 的 `alpha()` 与 src/a.js:4 的 `beta()` 都有问题' };
+  const result = reanchorFinding(finding, content);
+  assert.equal(result.status, 'moved');
+  assert.equal(result.line, 6);
+  assert.match(result.problem, /src\/a\.js:6 的 `alpha\(\)`/);
+  assert.match(result.problem, /src\/a\.js:8 的 `beta\(\)`/);
+});
+
+test('reanchorFinding reports missing when any paired code snippet is gone', () => {
+  const content = ['l1', 'l2', 'l3', 'l4', 'alpha()', 'l6', 'l7', 'beta()'].join('\n');
+  const missing = { file: 'src/a.js', line: 5, problem: 'src/a.js:1-5 的 `alpha()` 与 src/a.js:9 的 `gamma();` 有问题' };
+  assert.deepEqual(reanchorFinding(missing, content), { status: 'missing' });
+  const anchored = { file: 'src/a.js', line: 5, problem: 'src/a.js:1-5 的 `alpha()` 与 src/a.js:9 的 `beta()` 有问题' };
+  const result = reanchorFinding(anchored, content);
+  assert.equal(result.status, 'moved');
+  assert.equal(result.line, 5, 'a line covered by an anchored pair stays put');
+  assert.match(result.problem, /src\/a\.js:1-5 的 `alpha\(\)`/);
+  assert.match(result.problem, /src\/a\.js:8 的 `beta\(\)`/);
+});
+
 test('reanchorFinding skips findings without same-file quoted evidence or content', () => {
   const content = 'const value = 1;\n';
   assert.equal(reanchorFinding({ file: '', line: 1, problem: 'src/a.js:1 `const value = 1;`' }, content).status, 'skipped');
@@ -504,6 +549,11 @@ test('dismissedCollision matches by id or by same file and normalized problem', 
   const dismissed = [{ id: 'f-old', file: 'src/a.js', line: 1, problem: '旧  问题' }];
   assert.ok(dismissedCollision({ id: 'f-old', file: 'src/b.js', problem: '不同' }, dismissed));
   assert.ok(dismissedCollision({ id: 'f-new', file: 'src/a.js', problem: '旧 问题' }, dismissed));
+  assert.ok(dismissedCollision({ id: 'f-new', file: './src/a.js', problem: '旧 问题' }, dismissed), './ prefix is the same file');
   assert.equal(dismissedCollision({ id: 'f-new', file: 'src/b.js', problem: '旧 问题' }, dismissed), undefined);
   assert.equal(dismissedCollision({ id: 'f-new', file: 'src/a.js', problem: '新问题' }, dismissed), undefined);
+  // Missing or empty ids on both sides must not collide.
+  assert.equal(dismissedCollision({ file: 'src/b.js', problem: 'q' }, [{ file: 'src/a.js', problem: 'r' }]), undefined);
+  assert.equal(dismissedCollision({ id: '', file: 'src/a.js', problem: 'q' }, [{ id: '', file: 'src/a.js', problem: 'r' }]), undefined);
+  assert.equal(dismissedCollision({ id: '', file: 'src/a.js', problem: '' }, [{ id: '', file: 'src/a.js', problem: '' }]), undefined);
 });

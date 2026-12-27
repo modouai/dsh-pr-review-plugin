@@ -14,8 +14,9 @@
  * - durations are summed/averaged only when the cache carries timing fields.
  */
 
-const RATIO_KEYS = new Set(['precisionProxy', 'coverageRate', 'failureRate', 'resolutionRate']);
+import { dismissedCollision } from './review-model.js';
 
+const RATIO_KEYS = new Set(['precisionProxy', 'coverageRate', 'failureRate', 'resolutionRate']);
 const METRICS = [
   ['cases', '病例数'],
   ['rounds', '轮次数'],
@@ -30,10 +31,6 @@ const METRICS = [
   ['resolutionRate', '已修复判定率'],
   ['averageDurationMs', '平均耗时(ms)'],
 ];
-
-function normalizeProblem(text) {
-  return String(text ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
-}
 
 /** Accept a cache payload, a sanitized fixture, a single record, or a plain array of cases. */
 export function casesOf(input) {
@@ -72,11 +69,9 @@ export function metricsOfCase(raw) {
   const dismissed = Array.isArray(record.dismissed) ? record.dismissed : [];
   const blocks = findings.filter((item) => item?.severity === 'block').length;
   const suggests = findings.filter((item) => item?.severity === 'suggest').length;
-  const repeatedDismissed = findings.filter((finding) => dismissed.some((item) => (
-    item?.id === finding?.id
-    || (String(item?.file ?? '') === String(finding?.file ?? '')
-      && normalizeProblem(item?.problem) === normalizeProblem(finding?.problem))
-  ))).length;
+  const repeatedDismissed = findings.filter((finding) => (
+    dismissed.some((item) => dismissedCollision(finding, [item]) !== undefined)
+  )).length;
 
   const filesTotal = Number.isFinite(record.filesTotal)
     ? record.filesTotal
@@ -88,7 +83,9 @@ export function metricsOfCase(raw) {
 
   const resolutions = Array.isArray(record.resolutions)
     ? record.resolutions
-    : (Array.isArray(latestSnapshot?.resolutions) ? latestSnapshot.resolutions : []);
+    : (Array.isArray(latestSnapshot?.resolutions)
+      ? latestSnapshot.resolutions
+      : (Array.isArray(latestRound?.resolutions) ? latestRound.resolutions : []));
   const counts = { fixed: 0, stillOpen: 0, undetermined: 0 };
   for (const item of resolutions) {
     if (item?.status === 'fixed') counts.fixed += 1;
@@ -238,18 +235,27 @@ export function extractFixtures(input) {
     cases: casesOf(input).map(({ id, case: record }) => {
       const source = record !== null && typeof record === 'object' ? record : {};
       const metrics = metricsOfCase(source);
-      const rounds = (Array.isArray(source.rounds) ? source.rounds : []).map((round, index) => {
+      const sourceRounds = Array.isArray(source.rounds) ? source.rounds : [];
+      const latestRound = sourceRounds.length > 0 ? sourceRounds[sourceRounds.length - 1] : null;
+      const latestSnapshots = Array.isArray(latestRound?.snapshots) ? latestRound.snapshots : [];
+      const latestSnapshot = latestSnapshots.length > 0 ? latestSnapshots[latestSnapshots.length - 1] : null;
+      const rounds = sourceRounds.map((round, index) => {
         const snapshots = Array.isArray(round?.snapshots) ? round.snapshots : [];
         const snapshot = snapshots.length > 0 ? snapshots[snapshots.length - 1] : null;
+        const rawResolutions = Array.isArray(round?.resolutions)
+          ? round.resolutions
+          : (Array.isArray(snapshot?.resolutions) ? snapshot.resolutions : []);
         return {
           round: round?.round ?? index + 1,
           headSha: typeof round?.headSha === 'string' ? round.headSha : '',
           startedAt: Number.isFinite(round?.startedAt) ? round.startedAt : 0,
           finishedAt: Number.isFinite(round?.finishedAt) ? round.finishedAt : 0,
-          resolutions: (Array.isArray(snapshot?.resolutions) ? snapshot.resolutions : [])
-            .map((item) => ({ status: item?.status ?? 'undetermined' })),
+          resolutions: rawResolutions.map((item) => ({ status: item?.status ?? 'undetermined' })),
         };
       });
+      const sourceFindings = Array.isArray(source.findings)
+        ? source.findings
+        : (Array.isArray(latestSnapshot?.findings) ? latestSnapshot.findings : []);
       return {
         id,
         status: metrics.status,
@@ -257,7 +263,7 @@ export function extractFixtures(input) {
         filesTotal: metrics.filesTotal,
         filesAnalyzed: metrics.filesAnalyzed,
         durationMs: metrics.durationMs,
-        findings: (Array.isArray(source.findings) ? source.findings : []).map(sanitizeFinding).filter(Boolean),
+        findings: sourceFindings.map(sanitizeFinding).filter(Boolean),
         dismissed: (Array.isArray(source.dismissed) ? source.dismissed : []).map(sanitizeFinding).filter(Boolean),
         rounds,
       };
