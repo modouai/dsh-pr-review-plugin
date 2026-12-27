@@ -13,7 +13,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { lstatSync } from 'node:fs';
-import { mkdtemp, mkdir, writeFile, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { PassThrough } from 'node:stream';
 import path from 'node:path';
@@ -1874,6 +1874,321 @@ test('the cache prunes the oldest unpublished reviews and keeps published histor
     assert.equal(kept.includes(3), false);
     assert.equal(kept.includes(52), true, 'newest record survives');
     assert.equal(kept.includes(100), true, 'published history is never pruned');
+  } finally {
+    await plugin.dispose();
+  }
+});
+test('polling deletes closed and merged PR reviews entirely, including published ones', async () => {
+  const basePull = legacyReview().pull;
+  const reviews = {
+    1: legacyReview({ number: 1, pull: { ...basePull, number: 1 } }),
+    2: legacyReview({ number: 2, pull: { ...basePull, number: 2 } }),
+    3: legacyReview({ number: 3, pull: { ...basePull, number: 3 } }),
+    4: legacyReview({ number: 4, pull: { ...basePull, number: 4 } }),
+  };
+  const detailState = {
+    1: { state: 'closed', merged: false },
+    2: { state: 'closed', merged: true },
+    3: { state: 'open', merged: false },
+  };
+  const fetchHandler = async (url) => {
+    const target = String(url);
+    if (target.includes('/pulls?state=open')) return jsonResponse(200, []);
+    const detail = /\/pulls\/(\d+)(?:\?.*)?$/.exec(target);
+    if (detail !== null) {
+      const number = Number(detail[1]);
+      if (detailState[number] === undefined) throw new Error(`pull ${number} detail unavailable`);
+      return jsonResponse(200, {
+        number,
+        title: `PR ${number}`,
+        body: '',
+        user: { login: 'dev' },
+        state: detailState[number].state,
+        merged: detailState[number].merged,
+        additions: 1,
+        deletions: 0,
+        changed_files: 1,
+        head: { ref: 'feature', sha: 'abc123' },
+        base: { ref: 'main', sha: 'def456' },
+        html_url: `https://git.example/acme/demo/pulls/${number}`,
+      });
+    }
+    throw new Error(`unexpected fetch in test: ${target}`);
+  };
+  const plugin = await setup({
+    reviews,
+    fetch: fetchHandler,
+    skipLoadedCheck: true,
+    config: { autoReview: false },
+  });
+  try {
+    let list = null;
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      list = (await plugin.call('/pr-review-api/prs')).json;
+      if (list.lastPollAt > 0) break;
+      await delay(10);
+    }
+    assert.equal(list.reviews['1'], undefined, 'closed PR review is deleted');
+    assert.equal(list.reviews['2'], undefined, 'merged PR review is deleted');
+    assert.notEqual(list.reviews['3'], undefined, 'open PR review is kept');
+    assert.notEqual(list.reviews['4'], undefined, 'PR whose state cannot be verified is kept');
+    await delay(950);
+    const cached = JSON.parse(await readFile(path.join(plugin.home, '.dsh', 'pr-review', CACHE_SLUG), 'utf8'));
+    assert.deepEqual(Object.keys(cached.reviews).sort(), ['3', '4'], 'the deletion is persisted');
+  } finally {
+    await plugin.dispose();
+  }
+});
+
+test('polling cancels a running review and removes its worktree when the PR closes', async () => {
+  const workspace = await makeGitWorkspace();
+  const baseFetch = agentFetch(workspace.headSha);
+  const fetchHandler = async (url) => {
+    const target = String(url);
+    if (/\/pulls\/1(?:\?.*)?$/.test(target)) {
+      return jsonResponse(200, {
+        number: 1,
+        title: 'PR 标题',
+        body: '',
+        user: { login: 'dev' },
+        state: 'closed',
+        merged: false,
+        additions: 1,
+        deletions: 0,
+        changed_files: 1,
+        head: { ref: 'feature', sha: workspace.headSha },
+        base: { ref: 'main', sha: 'def456' },
+        html_url: 'https://git.example/acme/demo/pulls/1',
+      });
+    }
+    return baseFetch(url);
+  };
+  let resolveFollowup;
+  const followupStarted = new Promise((resolve) => {
+    resolveFollowup = resolve;
+  });
+  const plugin = await setup({
+    fetch: fetchHandler,
+    skipLoadedCheck: true,
+    config: { autoReview: false },
+    onAgentFollowup: async () => {
+      resolveFollowup();
+      await new Promise(() => {});
+    },
+  });
+  try {
+    await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
+    const started = await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
+    assert.equal(started.json.started, true);
+    await followupStarted;
+    const agentId = plugin.agentState.createOptions.sessionId;
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      await plugin.call('/pr-review-api/refresh', 'POST');
+      if ((await plugin.review(1)) === null) break;
+      await delay(20);
+    }
+    assert.equal(await plugin.review(1), null, 'closed PR record is deleted');
+    for (let attempt = 0; attempt < 200 && !plugin.agentState.disposed.includes(agentId); attempt += 1) {
+      await delay(10);
+    }
+    assert.ok(plugin.agentState.disposed.includes(agentId), 'running agent is disposed');
+    let worktrees = '';
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      ({ stdout: worktrees } = await execFileAsync('git', ['-C', workspace.dir, 'worktree', 'list', '--porcelain']));
+      if (!worktrees.includes('dsh-pr-review-head-')) break;
+      await delay(20);
+    }
+    assert.equal(worktrees.includes('dsh-pr-review-head-'), false, 'temporary worktree is removed');
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('startup sweeps an orphaned legacy PR head worktree from a crashed run', async () => {
+  const workspace = await makeGitWorkspace();
+  const orphan = await mkdtemp(path.join(tmpdir(), 'dsh-pr-review-head-'));
+  await execFileAsync('git', ['-C', workspace.dir, 'worktree', 'add', '--detach', orphan, workspace.headSha]);
+  const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+  await utimes(orphan, old, old);
+  const plugin = await setup({
+    reviews: {},
+    skipLoadedCheck: true,
+    config: { autoReview: false },
+    fetch: async (url) => {
+      if (String(url).includes('/pulls?state=open')) return jsonResponse(200, []);
+      throw new Error(`unexpected fetch in test: ${String(url)}`);
+    },
+  });
+  try {
+    let gone = false;
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      try {
+        lstatSync(orphan);
+      } catch {
+        gone = true;
+      }
+      if (gone) break;
+      await delay(10);
+    }
+    assert.equal(gone, true, 'orphan worktree directory is removed');
+    const { stdout } = await execFileAsync('git', ['-C', workspace.dir, 'worktree', 'list', '--porcelain']);
+    assert.equal(stdout.includes('dsh-pr-review-head-'), false, 'git worktree registration is pruned');
+  } finally {
+    await plugin.dispose();
+    await rm(orphan, { recursive: true, force: true });
+    await execFileAsync('git', ['-C', workspace.dir, 'worktree', 'prune']);
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('startup sweep removes a fresh worktree whose owning process is gone', async () => {
+  const workspace = await makeGitWorkspace();
+  const orphan = await mkdtemp(path.join(tmpdir(), 'dsh-pr-review-head-'));
+  await execFileAsync('git', ['-C', workspace.dir, 'worktree', 'add', '--detach', orphan, workspace.headSha]);
+  const deadPid = 2147483646;
+  assert.throws(() => process.kill(deadPid, 0));
+  await writeFile(`${orphan}.lock`, JSON.stringify({ pid: deadPid, workspace: workspace.dir, linked: [] }), 'utf8');
+  const plugin = await setup({
+    reviews: {},
+    skipLoadedCheck: true,
+    config: { autoReview: false },
+    fetch: async (url) => {
+      if (String(url).includes('/pulls?state=open')) return jsonResponse(200, []);
+      throw new Error(`unexpected fetch in test: ${String(url)}`);
+    },
+  });
+  try {
+    let gone = false;
+    let lockGone = false;
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      try {
+        lstatSync(orphan);
+      } catch {
+        gone = true;
+      }
+      try {
+        lstatSync(`${orphan}.lock`);
+      } catch {
+        lockGone = true;
+      }
+      if (gone && lockGone) break;
+      await delay(10);
+    }
+    assert.equal(gone, true, 'dead-owner worktree directory is removed');
+    assert.equal(lockGone, true, 'lock file is removed');
+  } finally {
+    await plugin.dispose();
+    await rm(orphan, { recursive: true, force: true });
+    await rm(`${orphan}.lock`, { force: true });
+    await execFileAsync('git', ['-C', workspace.dir, 'worktree', 'prune']);
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('startup sweep keeps a worktree owned by a live process', async () => {
+  const workspace = await makeGitWorkspace();
+  const dir = await mkdtemp(path.join(tmpdir(), 'dsh-pr-review-head-'));
+  const stale = await mkdtemp(path.join(tmpdir(), 'dsh-pr-review-head-'));
+  await execFileAsync('git', ['-C', workspace.dir, 'worktree', 'add', '--detach', dir, workspace.headSha]);
+  await execFileAsync('git', ['-C', workspace.dir, 'worktree', 'add', '--detach', stale, workspace.headSha]);
+  await writeFile(`${dir}.lock`, JSON.stringify({ pid: process.pid, workspace: workspace.dir, linked: [] }), 'utf8');
+  const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+  await utimes(dir, old, old);
+  await utimes(stale, old, old);
+  const plugin = await setup({
+    reviews: {},
+    skipLoadedCheck: true,
+    config: { autoReview: false },
+    fetch: async (url) => {
+      if (String(url).includes('/pulls?state=open')) return jsonResponse(200, []);
+      throw new Error(`unexpected fetch in test: ${String(url)}`);
+    },
+  });
+  try {
+    let staleGone = false;
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      try {
+        lstatSync(stale);
+      } catch {
+        staleGone = true;
+      }
+      if (staleGone) break;
+      await delay(10);
+    }
+    assert.equal(staleGone, true, 'stale sibling is swept');
+    assert.doesNotThrow(() => lstatSync(dir), 'live worktree is kept');
+    assert.doesNotThrow(() => lstatSync(`${dir}.lock`), 'live lock file is kept');
+  } finally {
+    await plugin.dispose();
+    await rm(dir, { recursive: true, force: true });
+    await rm(`${dir}.lock`, { force: true });
+    await rm(stale, { recursive: true, force: true });
+    await execFileAsync('git', ['-C', workspace.dir, 'worktree', 'prune']);
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('a finished review removes its worktree lock file', async () => {
+  const workspace = await makeGitWorkspace();
+  let worktreeCwd = '';
+  const plugin = await setup({
+    fetch: agentFetch(workspace.headSha),
+    onAgentFollowup: async ({ agent, executeTool }) => {
+      worktreeCwd = plugin.agentState.createOptions.meta.cwd;
+      assert.doesNotThrow(() => lstatSync(`${worktreeCwd}.lock`), 'worktree lock exists while running');
+      await writeReportAndConclusion(executeTool, agent);
+    },
+  });
+  try {
+    await plugin.call(`/pr-review-api/context?cwd=${encodeURIComponent(workspace.dir)}`);
+    const started = await plugin.call('/pr-review-api/review', 'POST', { number: 1, force: true });
+    assert.equal(started.json.started, true);
+    const done = await plugin.waitFor(1, (review) => review.status !== 'reviewing', 8000);
+    assert.equal(done.status, 'done', JSON.stringify(done.run));
+    assert.ok(worktreeCwd.includes('dsh-pr-review-head-'));
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      try {
+        lstatSync(worktreeCwd);
+      } catch {
+        break;
+      }
+      await delay(10);
+    }
+    assert.throws(() => lstatSync(worktreeCwd), 'worktree is removed');
+    assert.throws(() => lstatSync(`${worktreeCwd}.lock`), 'worktree lock file is removed');
+  } finally {
+    await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
+  }
+});
+
+test('a failed poll keeps existing review records', async () => {
+  const plugin = await setup({
+    reviews: { 1: legacyReview() },
+    skipLoadedCheck: true,
+    config: { autoReview: false },
+    fetch: async (url) => {
+      if (String(url).includes('/pulls?state=open')) throw new Error('network down');
+      throw new Error(`unexpected fetch in test: ${String(url)}`);
+    },
+  });
+  try {
+    let loaded = null;
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      loaded = await plugin.review(1);
+      if (loaded !== null) break;
+      await delay(10);
+    }
+    assert.notEqual(loaded, null, 'legacy record loaded');
+    let refreshed = null;
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      refreshed = (await plugin.call('/pr-review-api/refresh', 'POST')).json;
+      if (refreshed.lastPollError === 'network down') break;
+      await delay(10);
+    }
+    assert.equal(refreshed.lastPollError, 'network down');
+    assert.notEqual(await plugin.review(1), null, 'a failed list request deletes nothing');
   } finally {
     await plugin.dispose();
   }
@@ -4927,6 +5242,7 @@ test('autoPublish publishes the conclusion once a round finishes done', async ()
     await assert.rejects(() => plugin.runTool('review_publish'), /已经发布过/);
   } finally {
     await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
   }
 });
 
@@ -4953,6 +5269,7 @@ test('autoPublish stays off by default and does not publish incomplete rounds', 
     assert.equal(done.published.length, 0, 'default autoPublish is false');
   } finally {
     await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
   }
 
   const incomplete = await setup({
@@ -5035,6 +5352,7 @@ test('autoPublish failure is recorded without changing round status and clears a
     assert.equal(second.autoPublishError, null);
   } finally {
     await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
   }
 });
 
@@ -5155,6 +5473,7 @@ test('autoAnalyze off rounds publish without per-file analyses', async () => {
     assert.match(text, /902/);
   } finally {
     await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
   }
 });
 
@@ -5196,6 +5515,7 @@ test('large PRs skip per-file analysis above autoAnalyzeMaxFiles', async () => {
     assert.doesNotMatch(comment, /个未分析/);
   } finally {
     await plugin.dispose();
+    await rm(workspace.dir, { recursive: true, force: true });
   }
 });
 
